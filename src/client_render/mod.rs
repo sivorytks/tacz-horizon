@@ -73,6 +73,8 @@ pub struct ClientRenderState {
     pub tracers: TracerPool,
     pub shells: ShellPool,
     pub hand_shells: HandShellPool,
+    /// Shell texture id -> uploaded sprite id.
+    pub shell_sprites: std::collections::HashMap<String, String>,
     pub bullet_holes: BulletHolePool,
     pub dust: shells_decals::DustPool,
     pub world_fx: WorldMuzzleFx,
@@ -140,6 +142,7 @@ impl Default for ClientRenderState {
             tracers: TracerPool::default(),
             shells: ShellPool::default(),
             hand_shells: HandShellPool::default(),
+            shell_sprites: Default::default(),
             bullet_holes: BulletHolePool::default(),
             dust: shells_decals::DustPool::default(),
             world_fx: WorldMuzzleFx::default(),
@@ -203,6 +206,7 @@ impl ClientRenderState {
     /// Uploads the textures of all particle definitions (client tick: needs a mutable host).
     pub fn upload_fx_textures(&mut self, host: &mut dyn ClientHost) {
         self.ensure_fx_defs();
+        self.upload_shell_textures(host);
         for (i, def) in self.fx.defs.clone().iter().enumerate() {
             if self.fx_sprites.contains_key(&(i, 0)) || self.fx_sprites.contains_key(&(i, usize::MAX)) {
                 continue;
@@ -239,6 +243,28 @@ impl ClientRenderState {
                     }
                     Err(e) => log::warn!("[tacz] particle texture '{id}' upload failed: {e:?}"),
                 }
+            }
+        }
+    }
+
+    /// Casing textures are a few pixels wide, so all of them are uploaded once.
+    fn upload_shell_textures(&mut self, host: &mut dyn ClientHost) {
+        let wanted: Vec<ResourceId> = self
+            .assets
+            .ammo_displays
+            .values()
+            .filter_map(|a| a.shell.as_ref().and_then(|s| s.texture.clone()))
+            .filter(|t| !self.shell_sprites.contains_key(&t.to_string()))
+            .collect();
+        for res in wanted {
+            let Some(tex) = self.assets.get_texture(&res) else { continue };
+            let id = format!("tacz:shell/{}", res.to_string().replace([':', '/'], "_"));
+            let Ok(ident) = Identifier::parse(&id) else { continue };
+            match host.create_dynamic_texture(&ident, tex.width, tex.height, &tex.rgba) {
+                Ok(()) | Err(DynamicTextureError::NameTaken) => {
+                    self.shell_sprites.insert(res.to_string(), id);
+                }
+                Err(e) => log::warn!("[tacz] shell texture '{id}' upload failed: {e:?}"),
             }
         }
     }

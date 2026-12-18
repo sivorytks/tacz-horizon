@@ -19,7 +19,7 @@ pub const DAMAGE_TYPE_BULLET_VOID: &str = "tacz:bullet_void";
 pub const DAMAGE_TYPE_BULLET_VOID_IGNORE_ARMOR: &str = "tacz:bullet_void_ignore_armor";
 
 /// Default fire duration (in seconds) applied when `ignite.ignite_entity` is active.
-pub const DEFAULT_IGNITE_SECONDS: u32 = 5;
+pub const DEFAULT_IGNITE_SECONDS: u32 = 2;
 
 /// Minimum non-zero damage threshold required to emit a `hurt` phase call.
 const MIN_HURT_EPSILON: f32 = 1e-6;
@@ -516,7 +516,7 @@ mod tests {
             backend.ops,
             vec![
                 RecordedOp::SetKnockback(Some(0.35)),
-                RecordedOp::Ignite(5),
+                RecordedOp::Ignite(2),
                 RecordedOp::ResetCooldown,
                 RecordedOp::Hurt(DAMAGE_TYPE_BULLET.to_owned(), 6.0),
                 RecordedOp::ResetCooldown,

@@ -33,7 +33,10 @@ pub struct BulletSpawnSpec {
     pub armor_ignore: f32,
     pub head_shot_multiplier: f32,
     pub pierce: u32,
+    /// TaCZ inaccuracy of the shooter's current stance.
     pub spread: f32,
+    pub damage_adjust: Vec<crate::gunpack::gun_data::DistanceDamagePair>,
+    pub effective_range: f32,
     pub is_silenced: bool,
 }
 
@@ -353,19 +356,30 @@ impl GunFsmService {
     }
 }
 
+/// TaCZ `InaccuracyType.getInaccuracyType`: aim (only when fully aimed), lie, sneak, move, stand.
+/// `UseHipFireInaccuracyWhileAirborne` defaults to `false`.
+fn stance_inaccuracy(cache: &AttachmentCacheProperty, state: &ShooterState) -> f32 {
+    let (key, default) = if state.aiming_progress >= 1.0 {
+        ("aim", 0.15)
+    } else if state.is_crawling {
+        ("lie", 2.5)
+    } else if state.is_sneaking {
+        ("sneak", 3.5)
+    } else if state.is_moving {
+        ("move", 5.75)
+    } else {
+        ("stand", 5.0)
+    };
+    cache.inaccuracy.get(key).copied().unwrap_or(default).max(0.0)
+}
+
 fn build_shot_outputs(
     gun_data: &GunData,
     cache: &AttachmentCacheProperty,
     item: &GunItemState,
     state: &ShooterState,
 ) -> Vec<FsmOutput> {
-    let spread = if state.aiming_progress >= 0.9 {
-        cache.inaccuracy.get("aim").copied().unwrap_or(0.1)
-    } else if state.is_crawling {
-        cache.inaccuracy.get("lie").copied().unwrap_or(1.0)
-    } else {
-        cache.inaccuracy.get("stand").copied().unwrap_or(3.0)
-    };
+    let spread = stance_inaccuracy(cache, state);
 
     let spec = BulletSpawnSpec {
         gun_id: item.gun_id.clone(),
@@ -378,6 +392,8 @@ fn build_shot_outputs(
         head_shot_multiplier: cache.head_shot_multiplier,
         pierce: cache.pierce,
         spread,
+        damage_adjust: cache.damage_adjust.clone(),
+        effective_range: cache.effective_range,
         is_silenced: cache.use_silence_sound,
     };
 

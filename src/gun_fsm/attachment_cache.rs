@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use crate::gun_fsm::item_state::GunItemState;
 use crate::gunpack::GunPackError;
-use crate::gunpack::gun_data::{ExplosionData, GunData, IgniteData};
+use crate::gunpack::gun_data::{DistanceDamagePair, ExplosionData, GunData, IgniteData};
 use crate::gunpack::item_data::{AttachmentData, ModifierValue};
 use crate::gunpack::lua_sandbox::LuaSandbox;
 use crate::gunpack::store::GunPackStore;
@@ -30,6 +30,8 @@ pub struct AttachmentCacheProperty {
     pub armor_ignore: f32,
     /// 4. `Damage`: base projectile damage.
     pub damage: f32,
+    /// `damage_adjust` pairs with the fire-mode addend and attachment modifiers applied.
+    pub damage_adjust: Vec<DistanceDamagePair>,
     /// 5. `EffectiveRange`: first distance threshold of `damage_adjust` in blocks.
     pub effective_range: f32,
     /// 6. `Explosion`: optional explosive payload override.
@@ -159,6 +161,18 @@ impl AttachmentCacheProperty {
         let dmg_mods: Vec<&ModifierValue> =
             equipped.iter().filter_map(|a| a.damage.as_ref()).collect();
         let damage = aggregate_numeric(base_damage, &dmg_mods, sandbox.as_deref_mut())?.max(0.0);
+
+        // TaCZ `DamageModifier`: every falloff step gets the addend and the modifiers.
+        let mut damage_adjust = Vec::new();
+        if let Some(extra) = &gun_data.bullet.extra_damage {
+            for pair in &extra.damage_adjust {
+                let base = pair.damage + mode_adj.map_or(0.0, |a| a.damage);
+                damage_adjust.push(DistanceDamagePair {
+                    distance: pair.distance,
+                    damage: aggregate_numeric(base, &dmg_mods, sandbox.as_deref_mut())?.max(0.0),
+                });
+            }
+        }
 
         // 5. EffectiveRange
         let base_range = gun_data
@@ -345,6 +359,7 @@ impl AttachmentCacheProperty {
         .max(-1.0);
 
         Ok(Self {
+            damage_adjust,
             ads_time,
             ammo_speed,
             armor_ignore,

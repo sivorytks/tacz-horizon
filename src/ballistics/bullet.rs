@@ -13,7 +13,6 @@ use crate::registry::KINETIC_BULLET_PAYLOAD_VERSION;
 pub const KINETIC_BULLET_PAYLOAD_LIMIT: usize = 65_536;
 
 /// Fixed forward Z component used when offsetting `(spread_x, spread_y, 8.0)` before rotation.
-pub const SPREAD_BASE_Z: f64 = 8.0;
 
 /// Fixed drag factor applied while a kinetic bullet travels through water.
 pub const WATER_FRICTION: f64 = 0.4;
@@ -293,50 +292,31 @@ pub fn compute_initial_spawn_pos(old_pos: [f64; 3], pos: [f64; 3], eye_height: f
     ]
 }
 
-/// Computes the initial velocity vector (blocks/tick) matching TaCZ `EntityKineticBullet.shoot`:
-///
-/// 1. Starts from `(spread_x, spread_y, 8.0)`.
-/// 2. Rotates around X by `pitch_deg` and around Y by `-yaw_deg`.
-/// 3. Normalizes and scales by `velocity_bpt`.
-/// 4. Adds `shooter_vel` (with `shooter_vel[1] = 0.0` when `shooter_on_ground` is `true`).
+/// Vanilla `Projectile.shootFromRotation` as used by TaCZ: the unit look vector plus a
+/// per-axis triangular error, scaled by the speed, plus the shooter's own velocity.
 pub fn compute_initial_velocity(
     pitch_deg: f32,
     yaw_deg: f32,
-    spread_x: f64,
-    spread_y: f64,
+    error: [f64; 3],
     velocity_bpt: f64,
     shooter_vel: [f64; 3],
     shooter_on_ground: bool,
 ) -> [f64; 3] {
-    let pitch_rad = (pitch_deg as f64).to_radians();
-    let neg_yaw_rad = (-yaw_deg as f64).to_radians();
-
-    let (sin_p, cos_p) = pitch_rad.sin_cos();
-    let x1 = spread_x;
-    let y1 = spread_y * cos_p - SPREAD_BASE_Z * sin_p;
-    let z1 = spread_y * sin_p + SPREAD_BASE_Z * cos_p;
-
-    let (sin_y, cos_y) = neg_yaw_rad.sin_cos();
-    let x2 = x1 * cos_y + z1 * sin_y;
-    let y2 = y1;
-    let z2 = -x1 * sin_y + z1 * cos_y;
-
-    let norm = (x2 * x2 + y2 * y2 + z2 * z2).sqrt();
-    let (dx, dy, dz) = if norm > 1e-12 {
-        (x2 / norm, y2 / norm, z2 / norm)
-    } else {
-        (0.0, 0.0, 1.0)
-    };
-
+    let pitch = (pitch_deg as f64).to_radians();
+    let yaw = (yaw_deg as f64).to_radians();
+    let look = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
     let speed = velocity_bpt.max(0.0);
     let shooter_vy = if shooter_on_ground { 0.0 } else { shooter_vel[1] };
 
     [
-        dx * speed + shooter_vel[0],
-        dy * speed + shooter_vy,
-        dz * speed + shooter_vel[2],
+        (look[0] + error[0]) * speed + shooter_vel[0],
+        (look[1] + error[1]) * speed + shooter_vy,
+        (look[2] + error[2]) * speed + shooter_vel[2],
     ]
 }
+
+/// Vanilla `Projectile.getMovementToShoot` error scale per inaccuracy unit.
+pub const INACCURACY_SCALE: f64 = 0.0172275;
 
 /// Derives entity `(pitch_deg, yaw_deg)` angles in Minecraft convention from a 3D velocity vector.
 pub fn velocity_to_rotation_deg(vel: [f64; 3]) -> (f32, f32) {
@@ -623,28 +603,26 @@ mod tests {
         assert!((pos[2] - 22.0).abs() < 1e-9);
 
         // Zero pitch, zero yaw (South +Z), zero spread, shooter on ground (shooter_vel.y ignored).
-        let v_south = compute_initial_velocity(0.0, 0.0, 0.0, 0.0, 10.0, [0.5, -0.08, 0.0], true);
+        let v_south = compute_initial_velocity(0.0, 0.0, [0.0; 3], 10.0, [0.5, -0.08, 0.0], true);
         assert!((v_south[0] - 0.5).abs() < 1e-9);
         assert!(v_south[1].abs() < 1e-9);
         assert!((v_south[2] - 10.0).abs() < 1e-9);
 
         // Airborne shooter preserves vertical velocity.
-        let v_air = compute_initial_velocity(0.0, 0.0, 0.0, 0.0, 10.0, [0.0, 0.42, 0.0], false);
+        let v_air = compute_initial_velocity(0.0, 0.0, [0.0; 3], 10.0, [0.0, 0.42, 0.0], false);
         assert!((v_air[1] - 0.42).abs() < 1e-9);
 
         // Yaw = +90 deg (West -X), Pitch = +90 deg (Down -Y).
-        let v_west = compute_initial_velocity(0.0, 90.0, 0.0, 0.0, 10.0, [0.0; 3], true);
+        let v_west = compute_initial_velocity(0.0, 90.0, [0.0; 3], 10.0, [0.0; 3], true);
         assert!((v_west[0] - (-10.0)).abs() < 1e-9);
         assert!(v_west[2].abs() < 1e-9);
 
-        let v_down = compute_initial_velocity(90.0, 0.0, 0.0, 0.0, 10.0, [0.0; 3], true);
+        let v_down = compute_initial_velocity(90.0, 0.0, [0.0; 3], 10.0, [0.0; 3], true);
         assert!((v_down[1] - (-10.0)).abs() < 1e-9);
         assert!(v_down[2].abs() < 1e-9);
 
-        // Non-zero horizontal spread deflects trajectory while preserving speed magnitude.
-        let v_spread = compute_initial_velocity(0.0, 0.0, 2.0, -1.0, 16.0, [0.0; 3], true);
-        let mag = (v_spread[0].powi(2) + v_spread[1].powi(2) + v_spread[2].powi(2)).sqrt();
-        assert!((mag - 16.0).abs() < 1e-9);
+        // Non-zero horizontal spread deflects the trajectory; like vanilla, the vector is not renormalised.
+        let v_spread = compute_initial_velocity(0.0, 0.0, [0.1, -0.05, 0.0], 16.0, [0.0; 3], true);
         assert!(v_spread[0] > 0.0 && v_spread[1] < 0.0 && v_spread[2] > 0.0);
     }
 

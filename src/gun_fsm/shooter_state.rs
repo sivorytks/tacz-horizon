@@ -63,6 +63,8 @@ pub struct ShooterState {
     pub melee_prep_ticks: i32,
     pub charge_progress: f32,
     pub is_crawling: bool,
+    pub is_sneaking: bool,
+    pub is_moving: bool,
 
     /// Remaining shots queued in an active burst cycle and next scheduled burst shot timestamp (ms).
     pub burst_remaining: u32,
@@ -90,6 +92,8 @@ impl Default for ShooterState {
             melee_prep_ticks: 0,
             charge_progress: 0.0,
             is_crawling: false,
+            is_sneaking: false,
+            is_moving: false,
             burst_remaining: 0,
             burst_next_shot_ms: -1,
         }

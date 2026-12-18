@@ -3,6 +3,10 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// TaCZ `SoundPlayManager.DRY_SOUND_TRACK`: the empty-gun click plays once per trigger press
+/// and is re-armed when the attack key is released.
+pub static DRY_FIRE_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 use mod_api::{
     ClickInput, ClientClickInputEvent, ClientHost, Flow, Hand, InteractionKey,
     InteractionKeyMappingTriggeredEvent, ItemKey, KeyConflictContext, KeyRegistration, Registrar,
@@ -37,6 +41,7 @@ pub struct ClientGunInputState {
     pub is_aiming: bool,
     pub is_crawling: bool,
     pub was_attack_down: bool,
+    pub attack_up_streak: u32,
     pub last_auto_send_ms: i64,
     pub use_up_streak: u32,
 }
@@ -144,6 +149,15 @@ pub fn handle_client_click_input(
     }
 
     input_state.was_attack_down = vanilla.attack_down;
+    // Single "up" readings happen while the button is held (see `use_up_streak`).
+    if vanilla.attack_down {
+        input_state.attack_up_streak = 0;
+    } else {
+        input_state.attack_up_streak = input_state.attack_up_streak.saturating_add(1);
+    }
+    if input_state.attack_up_streak >= 4 {
+        DRY_FIRE_ARMED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 
     // Suppress vanilla attack/use clicks so the player does not punch blocks or swing arm.
     Some(ClickInput {

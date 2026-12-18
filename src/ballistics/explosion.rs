@@ -20,7 +20,7 @@ pub const EXPLOSION_RAY_STEP: f64 = 0.3;
 pub const EXPLOSION_STEP_ATTENUATION: f32 = 0.22500001;
 
 /// Damage type identifier used for explosive projectile blasts.
-pub const DAMAGE_TYPE_EXPLOSION: &str = "minecraft:explosion.player";
+pub const DAMAGE_TYPE_EXPLOSION: &str = "minecraft:player_explosion";
 
 /// Entity candidate within the blast query box of [`execute_projectile_explosion`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -139,6 +139,19 @@ pub fn compute_15_point_exposure(
     (visible as f32) / (OCCLUSION_POINT_COUNT as f32)
 }
 
+/// Distance from `center` to the closest of the 15 sample points that no block hides.
+pub fn nearest_visible_distance(
+    world: &dyn ExplosionWorldBackend,
+    center: [f64; 3],
+    bbox: &Aabb,
+) -> Option<f64> {
+    sample_15_occlusion_points(bbox)
+        .into_iter()
+        .filter(|p| !world.has_block_occlusion(center, *p))
+        .map(|p| (0..3).map(|i| (p[i] - center[i]).powi(2)).sum::<f64>().sqrt())
+        .min_by(f64::total_cmp)
+}
+
 /// Collects destructible block coordinates via `16x16x16` boundary shell ray marching.
 pub fn collect_affected_blocks(
     world: &dyn ExplosionWorldBackend,
@@ -150,8 +163,13 @@ pub fn collect_affected_blocks(
     }
 
     let mut visited: HashSet<[i32; 3]> = HashSet::new();
+    // Vanilla scales each ray by `0.7 + random * 0.6`.
+    let mut rng = center.iter().fold(0x9E37_79B9_7F4A_7C15_u64, |h, v| (h ^ v.to_bits()).wrapping_mul(0x100_0000_01B3)) | 1;
     for dir in generate_16x16x16_shell_rays() {
-        let mut intensity = radius;
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let mut intensity = radius * (0.7 + ((rng >> 40) as f32 / (1u64 << 24) as f32) * 0.6);
         let mut px = center[0];
         let mut py = center[1];
         let mut pz = center[2];
@@ -207,32 +225,28 @@ pub fn execute_projectile_explosion(
         Vec::new()
     };
 
+    // TaCZ `ProjectileExplosion`: the query box is `radius + 1`, and the damage fraction is
+    // `1 - d / radius` with `d` the nearest of the 15 sample points not hidden behind a block.
     let r = spec.radius as f64;
-    let query_min = [center[0] - r, center[1] - r, center[2] - r];
-    let query_max = [center[0] + r, center[1] + r, center[2] + r];
+    let q = r + 1.0;
+    let query_min = [center[0] - q, center[1] - q, center[2] - q];
+    let query_max = [center[0] + q, center[1] + q, center[2] + q];
     let entities = world.entities_in_aabb(query_min, query_max);
+    let power = spec.damage.max(0.0) as f64;
 
     let mut damaged_entities = Vec::new();
     for ent in entities {
         if ent.immune_to_explosion {
             continue;
         }
-        let target_center = ent.bbox.center();
-        let dx = target_center[0] - center[0];
-        let dy = target_center[1] - center[1];
-        let dz = target_center[2] - center[2];
-        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-        if dist >= r {
+        let Some(nearest) = nearest_visible_distance(world, center, &ent.bbox) else {
+            continue;
+        };
+        if nearest > r {
             continue;
         }
-
-        let exposure = compute_15_point_exposure(world, center, &ent.bbox);
-        if exposure <= 0.0 {
-            continue;
-        }
-
-        let impact = (1.0 - dist / r) * (exposure as f64);
-        let damage = ((spec.damage.max(0.0) as f64) * impact) as f32;
+        let fraction = 1.0 - nearest / r;
+        let damage = (power * fraction) as f32;
 
         if damage > 1e-4 {
             // Mandatory i-frames reset right before explosion hurt so direct-hit + explosion stack cleanly.
@@ -248,20 +262,13 @@ pub fn execute_projectile_explosion(
             }
         }
 
-        if spec.knockback && impact > 0.0 {
-            let kx = ent.eye_pos[0] - center[0];
-            let ky = ent.eye_pos[1] - center[1];
-            let kz = ent.eye_pos[2] - center[2];
-            let klen = (kx * kx + ky * ky + kz * kz).sqrt();
-            if klen > 1e-9 {
-                world.add_entity_impulse(
-                    ent.entity_id,
-                    [
-                        (kx / klen) * impact,
-                        (ky / klen) * impact,
-                        (kz / klen) * impact,
-                    ],
-                );
+        if spec.knockback && fraction > 0.0 {
+            let target = ent.bbox.center();
+            let k: [f64; 3] = std::array::from_fn(|i| target[i] - center[i]);
+            let len = (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]).sqrt();
+            if len > 1e-9 {
+                let scale = fraction * power * (r * 2.0) / 500.0 / len;
+                world.add_entity_impulse(ent.entity_id, k.map(|v| v * scale));
             }
         }
     }
@@ -407,8 +414,8 @@ mod tests {
         let report = execute_projectile_explosion(&mut world, [0.0, 64.9, 0.0], &spec, Some(10), Some(1));
         assert_eq!(world.cooldown_resets, vec![77]);
         assert_eq!(report.damaged_entities.len(), 1);
-        // dist = 2.0, radius = 4.0, exposure = 1.0 -> impact = 0.5 -> damage = 40.0
-        assert!((report.damaged_entities[0].1 - 40.0).abs() < 1e-4);
+        // Nearest visible sample is the front face centre, 1.7 away: 80 * (1 - 1.7 / 4) = 46.
+        assert!((report.damaged_entities[0].1 - 46.0).abs() < 1e-4);
         assert_eq!(world.impulses.len(), 1);
         assert!(world.impulses[0].1[2] > 0.0);
         assert!(!report.destroyed_blocks.is_empty());

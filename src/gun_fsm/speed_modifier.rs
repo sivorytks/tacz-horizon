@@ -84,6 +84,7 @@ mod tests {
 
     fn cache_with(weight: f32, base: f32, aim: f32, reload: f32) -> AttachmentCacheProperty {
         AttachmentCacheProperty {
+            damage_adjust: Vec::new(),
             ads_time: 0.2,
             ammo_speed: 200.0,
             armor_ignore: 0.0,

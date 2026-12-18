@@ -117,6 +117,7 @@ impl Hooks for TaczMod {
 
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
         registry::register_content(r);
+        let _ = runtime::EXPLOSION_PARTICLE.set(r.particle_key("minecraft:explosion_emitter"));
         let gun_key = r.item_key(ITEM_MODERN_KINETIC_GUN_ID);
         let ammo_key = r.item_key("tacz:ammo");
         let _ = self.gun_item_key.set(gun_key);
@@ -799,6 +800,9 @@ impl Hooks for TaczMod {
                     .and_then(|a| a.shell.as_ref())
                     .and_then(|s| s.texture.clone())
                     .or_else(|| shell_cfg.texture.clone());
+                let sprite = tex_id
+                    .as_ref()
+                    .and_then(|t| cr.shell_sprites.get(&t.to_string()).cloned());
                 let color = tex_id
                     .and_then(|t| cr.assets.get_texture(&t).map(crate::runtime::average_rgb))
                     .unwrap_or(0xD4AF37);
@@ -819,6 +823,9 @@ impl Hooks for TaczMod {
                             1.0,
                         ]);
                     cr.hand_shells.spawn(pose, &shell_cfg, color, shell_model.clone());
+                    if let Some(shell) = cr.hand_shells.shells.back_mut() {
+                        shell.sprite = sprite.clone();
+                    }
                 }
             }
             cr.hand_shells.draw(event.draw, muzzle.depth_scale);

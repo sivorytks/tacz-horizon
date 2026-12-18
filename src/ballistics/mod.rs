@@ -44,8 +44,8 @@ pub struct ShooterLaunchContext {
     pub yaw_deg: f32,
     pub shooter_vel: [f64; 3],
     pub on_ground: bool,
-    /// Per-pellet `(spread_x, spread_y)` offsets around `(0, 0, 8.0)`.
-    pub spread_samples: Vec<(f64, f64)>,
+    /// Per-pellet direction error added to the unit look vector.
+    pub spread_samples: Vec<[f64; 3]>,
     pub shot_damage_multiplier: f32,
     pub effective_range_override: Option<f32>,
     pub is_tracer: bool,
@@ -140,17 +140,12 @@ impl BallisticsService {
 
         let mut spawned_ids = Vec::with_capacity(count);
         for idx in 0..count {
-            let (sx, sy) = launch
-                .spread_samples
-                .get(idx)
-                .copied()
-                .unwrap_or((0.0, 0.0));
+            let error = launch.spread_samples.get(idx).copied().unwrap_or([0.0; 3]);
 
             let init_vel = compute_initial_velocity(
                 launch.pitch_deg,
                 launch.yaw_deg,
-                sx,
-                sy,
+                error,
                 speed_bpt,
                 launch.shooter_vel,
                 launch.on_ground,
@@ -178,6 +173,11 @@ impl BallisticsService {
             entity.head_shot_multiplier_override = Some(spec.head_shot_multiplier.max(0.0));
             entity.shot_damage_multiplier = launch.shot_damage_multiplier.max(0.0);
             entity.effective_range = launch.effective_range_override;
+            if let Some(extra) = entity.extra_damage.as_mut()
+                && !spec.damage_adjust.is_empty()
+            {
+                extra.damage_adjust = spec.damage_adjust.clone();
+            }
 
             self.bullets.insert(bullet_id, entity);
             spawned_ids.push(bullet_id);
@@ -453,6 +453,8 @@ mod tests {
         };
 
         let spec = BulletSpawnSpec {
+            damage_adjust: Vec::new(),
+            effective_range: 50.0,
             gun_id: ResourceId::new("tacz", "m24").unwrap(),
             ammo_id: ResourceId::new("tacz", "308").unwrap(),
             bullet_amount: 1,
@@ -476,7 +478,7 @@ mod tests {
             yaw_deg: 0.0,
             shooter_vel: [0.0; 3],
             on_ground: true,
-            spread_samples: vec![(0.0, 0.0)],
+            spread_samples: vec![[0.0; 3]],
             shot_damage_multiplier: 1.0,
             effective_range_override: None,
             is_tracer: true,

@@ -11,7 +11,7 @@ use mod_api::{
     AttributeModifier, AttributeOperation, BlockFace, ClientHost, EntityRef, Hand, Identifier,
     ItemKey, ItemStack, LevelRef, ModifierLifetime, PlayerRef, ServerHost,
 };
-use mod_api::{ClipBlock, ClipFluid};
+use mod_api::{ClipBlock, ClipFluid, ExplosionInteraction, ExplosionResistance, ParticleOptions, SoundSource};
 
 use crate::ballistics::damage::DamageTargetBackend;
 use crate::ballistics::explosion::{ExplosionEntityCandidate, ExplosionWorldBackend};
@@ -84,6 +84,7 @@ pub struct TaczRuntime {
     in_flight: Mutex<Vec<InFlight>>,
     shooters: Mutex<HashMap<PlayerRef, ShooterState>>,
     last_held_guns: Mutex<HashMap<PlayerRef, ResourceId>>,
+    last_positions: Mutex<HashMap<PlayerRef, [f64; 3]>>,
     rng: AtomicU64,
     pub gun_key: OnceLock<ItemKey>,
     pub ammo_key: OnceLock<ItemKey>,
@@ -336,13 +337,10 @@ impl TaczRuntime {
         let rot = entity.rotation(host).unwrap_or([0.0, 0.0]);
         let eye = entity.eye_height(host).unwrap_or(1.62);
         let vel = entity.velocity(host).unwrap_or([0.0; 3]);
-        let spread = spec.spread as f64;
+        let deviation = crate::ballistics::bullet::INACCURACY_SCALE * spec.spread as f64;
         let samples = (0..spec.bullet_amount.max(1))
             .map(|_| {
-                (
-                    (self.next_rand() * 2.0 - 1.0) * spread,
-                    (self.next_rand() * 2.0 - 1.0) * spread,
-                )
+                std::array::from_fn(|_| deviation * (self.next_rand() - self.next_rand()))
             })
             .collect();
         let launch = ShooterLaunchContext {
@@ -354,10 +352,10 @@ impl TaczRuntime {
             pitch_deg: rot[1],
             yaw_deg: rot[0],
             shooter_vel: vel,
-            on_ground: true,
+            on_ground: entity.on_ground(host).unwrap_or(true),
             spread_samples: samples,
             shot_damage_multiplier: 1.0,
-            effective_range_override: None,
+            effective_range_override: Some(spec.effective_range),
             is_tracer: false,
         };
         let Ok(mut b) = self.ballistics.lock() else {
@@ -445,7 +443,19 @@ impl TaczRuntime {
                     }
                 }
             };
+            // TaCZ counts a player as moving above 0.05 blocks of travel per tick.
+            let entity = player.entity();
+            let sneaking = entity.is_crouching(host).unwrap_or(false);
+            let pos = entity.position(host).unwrap_or([0.0; 3]);
+            let moving = self.last_positions.lock().is_ok_and(|mut last| {
+                last.insert(player, pos).is_some_and(|old| {
+                    let d: f64 = (0..3).map(|i| (pos[i] - old[i]).powi(2)).sum();
+                    d > 0.05 * 0.05
+                })
+            });
             let speed_plan = self.with_gun(host, player, |s, store, gd, cache, item, state| {
+                state.is_sneaking = sneaking;
+                state.is_moving = moving;
                 let out = s.fsm.tick_shooter(
                     ShooterTickInput {
                         now_ms: now,
@@ -552,6 +562,10 @@ impl TaczRuntime {
                 continue;
             };
             let (a, c) = bullet.current_segment();
+            let in_water = b
+                .level
+                .fluid_state(host, a.map(|v| v.floor() as i32))
+                .is_some_and(|f| !f.is_empty() && format!("{:?}", f.fluid).to_ascii_lowercase().contains("water"));
             let min = [a[0].min(c[0]) - 4.0, a[1].min(c[1]) - 4.0, a[2].min(c[2]) - 4.0];
             let max = [a[0].max(c[0]) + 4.0, a[1].max(c[1]) + 4.0, a[2].max(c[2]) + 4.0];
 
@@ -589,17 +603,29 @@ impl TaczRuntime {
                 ents,
                 owner,
             };
+            let mut explosion = Explosion {
+                shared: &shared,
+                found: RefCell::new(Vec::new()),
+            };
             let outcomes = ballistics.tick_bullet(
                 b.bullet_id,
-                false,
+                in_water,
                 0,
                 None,
                 &Clip(&shared),
                 &cands,
                 &mut Damage(&shared),
-                &mut Explosion(&shared),
+                &mut explosion,
             );
+            drop(explosion);
             drop(shared);
+            let exploded = outcomes.iter().find_map(|o| match o {
+                BulletImpactOutcome::Exploded(r) => Some(r.center),
+                _ => None,
+            });
+            if let Some(center) = exploded {
+                explosion_effects(host, b.level, center);
+            }
             if let (Some(p), Some(net)) = (owner_player, self.payloads.get()) {
                 for outcome in outcomes {
                     match outcome {
@@ -643,13 +669,14 @@ impl TaczRuntime {
                                 },
                             );
                         }
+                        // TaCZ leaves no bullet hole where a round explodes.
                         BulletImpactOutcome::HitBlock {
                             ammo_id,
                             block_pos,
                             hit_pos,
                             normal,
                             ..
-                        } => {
+                        } if exploded.is_none() => {
                             let dir = if normal[1] > 0.5 {
                                 1
                             } else if normal[1] < -0.5 {
@@ -776,7 +803,12 @@ impl DamageTargetBackend for Damage<'_, '_> {
         }
     }
     fn set_knockback_strength(&mut self, _target_id: i64, _strength: Option<f32>) {}
-    fn ignite_entity(&mut self, _target_id: i64, _seconds: u32) {}
+    fn ignite_entity(&mut self, target_id: i64, seconds: u32) {
+        if let Some(e) = self.0.entity(target_id) {
+            let mut h = self.0.host.borrow_mut();
+            let _ = e.set_remaining_fire_ticks(&mut **h, seconds as i32 * 20);
+        }
+    }
     fn hurt_entity(
         &mut self,
         target_id: i64,
@@ -814,31 +846,118 @@ impl DamageTargetBackend for Damage<'_, '_> {
     }
 }
 
-/// Explosions are not yet bridged to the world (no block destruction / splash damage).
-struct Explosion<'a, 'b>(&'b Shared<'a>);
+pub static EXPLOSION_PARTICLE: std::sync::OnceLock<mod_api::ParticleKey> = std::sync::OnceLock::new();
+
+/// Vanilla explosion sound and emitter particle (TaCZ sends `ClientboundExplodePacket`).
+fn explosion_effects(host: &mut dyn ServerHost, level: LevelRef, at: [f64; 3]) {
+    let _ = level.play_sound(host, "minecraft:entity.generic.explode", at, SoundSource::Blocks, 4.0, 0.7);
+    if let Some(&key) = EXPLOSION_PARTICLE.get() {
+        let _ = level.send_particles(host, &ParticleOptions::simple(key), None, at, [0.0; 3], 0.0, 1);
+    }
+}
+
+struct Explosion<'a, 'b> {
+    shared: &'b Shared<'a>,
+    /// Entities returned by the last query; candidate ids index into it.
+    found: RefCell<Vec<EntityRef>>,
+}
+
+impl Explosion<'_, '_> {
+    fn found(&self, id: i64) -> Option<EntityRef> {
+        self.found.borrow().get(usize::try_from(id).ok()?).copied()
+    }
+}
+
 impl ExplosionWorldBackend for Explosion<'_, '_> {
-    fn block_blast_resistance(&self, _block_pos: [i32; 3]) -> Option<f32> {
-        None
+    fn block_blast_resistance(&self, pos: [i32; 3]) -> Option<f32> {
+        let mut h = self.shared.host.borrow_mut();
+        let center = pos.map(|v| f64::from(v) + 0.5);
+        match self.shared.level.explosion_resistance(
+            &mut **h,
+            pos,
+            self.shared.owner,
+            center,
+            1.0,
+            false,
+            ExplosionInteraction::Block,
+        ) {
+            Some(ExplosionResistance::Resists(r)) => Some(r),
+            _ => None,
+        }
     }
-    fn has_block_occlusion(&self, _from: [f64; 3], _to: [f64; 3]) -> bool {
-        false
+    fn has_block_occlusion(&self, from: [f64; 3], to: [f64; 3]) -> bool {
+        Clip(self.shared).clip_block(from, to).is_some()
     }
-    fn entities_in_aabb(&self, _min: [f64; 3], _max: [f64; 3]) -> Vec<ExplosionEntityCandidate> {
-        Vec::new()
+    fn entities_in_aabb(&self, min: [f64; 3], max: [f64; 3]) -> Vec<ExplosionEntityCandidate> {
+        let mut h = self.shared.host.borrow_mut();
+        let mut found = self.found.borrow_mut();
+        found.clear();
+        let mut out = Vec::new();
+        for e in self.shared.level.entities_in(&mut **h, min, max).unwrap_or_default() {
+            if h.living(e).is_none() {
+                continue;
+            }
+            let Some(bb) = e.bounding_box(&**h) else {
+                continue;
+            };
+            let pos = e.position(&**h).unwrap_or(bb[0]);
+            out.push(ExplosionEntityCandidate {
+                entity_id: found.len() as i64,
+                pos,
+                eye_pos: [pos[0], pos[1] + e.eye_height(&**h).unwrap_or(0.0), pos[2]],
+                bbox: Aabb::new(bb[0], bb[1]),
+                immune_to_explosion: false,
+            });
+            found.push(e);
+        }
+        out
     }
-    fn destroy_blocks(&mut self, _center: [f64; 3], _radius: f32, _blocks: &[[i32; 3]]) {}
-    fn reset_damage_cooldown(&mut self, _target_id: i64) {}
+    fn destroy_blocks(&mut self, center: [f64; 3], radius: f32, blocks: &[[i32; 3]]) {
+        let mut h = self.shared.host.borrow_mut();
+        let _ = self.shared.level.explosion_destroy_blocks(
+            &mut **h,
+            blocks,
+            self.shared.owner,
+            center,
+            radius,
+            false,
+            ExplosionInteraction::Block,
+        );
+    }
+    fn reset_damage_cooldown(&mut self, target_id: i64) {
+        if let Some(e) = self.found(target_id) {
+            let mut h = self.shared.host.borrow_mut();
+            let _ = e.set_damage_cooldown_time(&mut **h, 0);
+            let _ = e.set_invulnerable_time(&mut **h, 0);
+        }
+    }
     fn hurt_explosion_entity(
         &mut self,
-        _target_id: i64,
-        _damage_type: &str,
-        _amount: f32,
+        target_id: i64,
+        damage_type: &str,
+        amount: f32,
         _bullet_id: Option<u64>,
         _shooter_id: Option<i64>,
     ) -> bool {
-        false
+        let Some(e) = self.found(target_id) else {
+            return false;
+        };
+        let mut h = self.shared.host.borrow_mut();
+        e.hurt(&mut **h, damage_type, amount, None, self.shared.owner)
+            .unwrap_or(false)
     }
-    fn add_entity_impulse(&mut self, _target_id: i64, _delta_vel: [f64; 3]) {}
+    fn add_entity_impulse(&mut self, target_id: i64, delta_vel: [f64; 3]) {
+        if let Some(e) = self.found(target_id) {
+            let mut h = self.shared.host.borrow_mut();
+            // Blast Protection feeds this attribute (0.15 per level).
+            let resist = h
+                .living(e)
+                .and_then(|l| l.attribute_value(&**h, "minecraft:explosion_knockback_resistance"))
+                .unwrap_or(0.0);
+            let keep = (1.0 - resist).clamp(0.0, 1.0);
+            let _ = e.push(&mut **h, delta_vel.map(|v| v * keep));
+        }
+    }
 }
 
 impl NetworkPacketDispatcher for TaczRuntime {
@@ -1149,6 +1268,11 @@ impl NetworkPacketDispatcher for TaczRuntime {
     }
 
     fn on_s2c_sound(&self, host: &mut dyn ClientHost, msg: ServerMessageSound) {
+        if msg.sound_name == "dry_fire"
+            && !crate::gun_fsm::input::DRY_FIRE_ARMED.swap(false, Ordering::Relaxed)
+        {
+            return;
+        }
         let store = self.store.load_full();
         if let Ok(mut cr) = self.client_render.lock() {
             let cr = &mut *cr;
