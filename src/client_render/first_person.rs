@@ -4,6 +4,7 @@ use mod_api::BlockEntityDrawContext;
 
 use super::anim_fsm::GunAnimationStateContext;
 use super::bedrock_geo::{BakedBone, BakedGeoModel, BedrockUv, compute_face_uv, to_horizon_pos};
+use super::sway::WeaponSwayOutput;
 use crate::gunpack::ResourceId;
 
 /// Converts a gunpack UV texture `ResourceId` (e.g. `tacz:gun/uv/ak47`) into
@@ -122,12 +123,26 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-fn should_skip_bone(
+pub(crate) fn shell_bone_index(name: &str) -> Option<usize> {
+    let lower = name.to_ascii_lowercase();
+    if lower == "shell" {
+        Some(0)
+    } else if let Some(rest) = lower.strip_prefix("shell") {
+        rest.parse::<usize>().ok()
+    } else {
+        None
+    }
+}
+
+pub(crate) fn should_skip_bone(
     name: &str,
     muzzle_flash_active: bool,
     ammo_count: u32,
     is_reloading: bool,
 ) -> bool {
+    if shell_bone_index(name).is_some() {
+        return true;
+    }
     let lower = name.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
@@ -148,7 +163,6 @@ fn should_skip_bone(
             | "scope_pos"
             | "grip_pos"
             | "laser_pos"
-            | "shell"
     ) {
         return true;
     }
@@ -190,6 +204,68 @@ fn should_skip_bone(
     false
 }
 
+/// Boosts packed block light during the ~55 ms muzzle flash window (1:1 with TaCZ
+/// `MuzzleParticleManager.getFirstPersonModelLight`), preserving sky light in both Horizon's
+/// `0xBBSS` `(block<<8 | sky)` and vanilla's `(sky<<20 | block<<4)` encodings.
+pub fn boost_muzzle_light(orig: u32, intensity: f32) -> u32 {
+    let k = intensity.clamp(0.0, 1.0);
+    if orig > 0xFFFF {
+        let block = ((orig >> 4) & 0xF) as f32;
+        let sky = (orig >> 20) & 0xF;
+        let new_block = (block + 10.0 * k).min(15.0).round() as u32;
+        (sky << 20) | (new_block << 4)
+    } else {
+        let sky = orig & 0xFF;
+        let block_16 = ((orig >> 8) & 0xFF) as f32;
+        let new_block_16 = (block_16 + 160.0 * k).min(240.0).round() as u32;
+        (new_block_16 << 8) | sky
+    }
+}
+
+fn fullbright_like(orig: u32) -> u32 {
+    if orig > 0xFFFF { 0x00F0_00F0 } else { 0xF0F0 }
+}
+
+/// Renders a static clone of the `magazine` bone subtree (matching TaCZ
+/// `BedrockGunModel.renderAdditionalMagazine`) inside `additional_magazine`'s animated pose.
+fn draw_mag_clone_recursive(
+    draw: &mut TrackedDraw<'_>,
+    model: &BakedGeoModel,
+    bone_idx: usize,
+    ammo_count: u32,
+    gun_sprite: &str,
+    gun_tint: u32,
+) {
+    let bone = &model.bones[bone_idx];
+    if should_skip_bone(&bone.name, false, ammo_count, true) {
+        return;
+    }
+    let pivot_blk = to_horizon_pos(bone.pivot);
+    let [bx, by, bz] = bone.bind_rotation;
+    let has_rot = bx.abs() > 1e-4 || by.abs() > 1e-4 || bz.abs() > 1e-4;
+    if has_rot {
+        draw.push();
+        if bz.abs() > 1e-4 {
+            draw.rotate_about([0.0, 0.0, 1.0], bz, pivot_blk);
+        }
+        if by.abs() > 1e-4 {
+            draw.rotate_about([0.0, 1.0, 0.0], -by, pivot_blk);
+        }
+        if bx.abs() > 1e-4 {
+            draw.rotate_about([1.0, 0.0, 0.0], -bx, pivot_blk);
+        }
+    }
+    for face in &bone.faces {
+        let _ = draw.quad(gun_sprite, face.corners, face.uv, gun_tint);
+    }
+    for &child_idx in &bone.children {
+        draw_mag_clone_recursive(draw, model, child_idx, ammo_count, gun_sprite, gun_tint);
+    }
+    if has_rot {
+        draw.pop();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_bone_recursive(
     draw: &mut TrackedDraw<'_>,
@@ -197,23 +273,25 @@ fn draw_bone_recursive(
     model: &BakedGeoModel,
     bone_idx: usize,
     anim: &GunAnimationStateContext,
+    ads: f32,
     muzzle_flash_active: bool,
     ammo_count: u32,
-    is_reloading: bool,
+    show_additional_mag: bool,
     gun_sprite: &str,
+    gun_tint: u32,
     hand_sprite: Option<(&str, bool)>,
     flash_sprite: &str,
     flash_real: Option<f32>,
 ) {
     let bone = &model.bones[bone_idx];
-    let skip = should_skip_bone(&bone.name, muzzle_flash_active, ammo_count, is_reloading);
+    let skip = should_skip_bone(&bone.name, muzzle_flash_active, ammo_count, show_additional_mag);
     let is_muzzle = bone.name.eq_ignore_ascii_case("muzzle_flash");
-    let is_shell = bone.name.eq_ignore_ascii_case("shell");
-    if skip && !is_muzzle && !is_shell {
+    let shell_idx = shell_bone_index(&bone.name);
+    if skip && !is_muzzle && shell_idx.is_none() {
         return;
     }
 
-    let tf = anim.sample_bone(&bone.name);
+    let tf = anim.sample_bone_with_ads_constraint(&bone.name, ads);
     if tf.scale[0].abs() < 1e-4 || tf.scale[1].abs() < 1e-4 || tf.scale[2].abs() < 1e-4 {
         return;
     }
@@ -227,18 +305,27 @@ fn draw_bone_recursive(
         draw.translate(to_horizon_pos(tf.position));
     }
 
-    // Bind rotation + animated rotation around the bone's pivot (Bedrock Z -> Y -> X in Horizon frame)
-    let rx = bone.bind_rotation[0] + tf.rotation[0];
-    let ry = bone.bind_rotation[1] + tf.rotation[1];
-    let rz = bone.bind_rotation[2] + tf.rotation[2];
-    if rz.abs() > 1e-4 {
-        draw.rotate_about([0.0, 0.0, 1.0], rz, pivot_blk);
+    // Bind rotation first, then animated rotation around the bone's pivot (1:1 with TaCZ
+    // `BedrockPart.translateAndRotateAndScale`: bind Z->Y->X, then additionalQuaternion Z->Y->X).
+    let [bx, by, bz] = bone.bind_rotation;
+    if bz.abs() > 1e-4 {
+        draw.rotate_about([0.0, 0.0, 1.0], bz, pivot_blk);
     }
-    if ry.abs() > 1e-4 {
-        draw.rotate_about([0.0, 1.0, 0.0], -ry, pivot_blk);
+    if by.abs() > 1e-4 {
+        draw.rotate_about([0.0, 1.0, 0.0], -by, pivot_blk);
     }
-    if rx.abs() > 1e-4 {
-        draw.rotate_about([1.0, 0.0, 0.0], -rx, pivot_blk);
+    if bx.abs() > 1e-4 {
+        draw.rotate_about([1.0, 0.0, 0.0], -bx, pivot_blk);
+    }
+    let [tx, ty, tz] = tf.rotation;
+    if tz.abs() > 1e-4 {
+        draw.rotate_about([0.0, 0.0, 1.0], tz, pivot_blk);
+    }
+    if ty.abs() > 1e-4 {
+        draw.rotate_about([0.0, 1.0, 0.0], -ty, pivot_blk);
+    }
+    if tx.abs() > 1e-4 {
+        draw.rotate_about([1.0, 0.0, 0.0], -tx, pivot_blk);
     }
 
     // Animated scale around the bone's pivot
@@ -251,8 +338,16 @@ fn draw_bone_recursive(
     if is_muzzle {
         muzzle_out.muzzle = Some(draw.m.point(pivot_blk));
     }
-    if is_shell {
-        muzzle_out.shell = Some(draw.m.point(pivot_blk));
+    if let Some(sidx) = shell_idx {
+        let p = draw.m.point(pivot_blk);
+        if sidx == 0 {
+            muzzle_out.shell = Some(p);
+        }
+        let pose = draw.m.mul(Mat::translation(pivot_blk)).0;
+        if muzzle_out.shell_poses.len() <= sidx {
+            muzzle_out.shell_poses.resize(sidx + 1, None);
+        }
+        muzzle_out.shell_poses[sidx] = Some(pose);
     }
     if skip {
         draw.pop();
@@ -261,8 +356,12 @@ fn draw_bone_recursive(
 
     let is_hand_mesh = bone.name.eq_ignore_ascii_case("lefthand_pos")
         || bone.name.eq_ignore_ascii_case("righthand_pos");
+    let is_additional_mag = bone.name.eq_ignore_ascii_case("additional_magazine");
+    let is_illuminated = bone.name.to_ascii_lowercase().ends_with("_illuminated");
 
     if bone.name.eq_ignore_ascii_case("muzzle_flash") && muzzle_flash_active {
+        let saved = draw.draw.light();
+        draw.draw.set_light(fullbright_like(saved));
         let [px, py, pz] = pivot_blk;
         let r = match flash_real {
             Some(scale) => 0.6 * scale,
@@ -287,14 +386,44 @@ fn draw_bone_recursive(
             let _ = draw.quad(flash_sprite, q1, [0.0, 0.0, 16.0, 16.0], 0xFFEE88);
             let _ = draw.quad(flash_sprite, q2, [0.0, 0.0, 16.0, 16.0], 0xFFEE88);
         }
+        draw.draw.set_light(saved);
     } else if is_hand_mesh {
         if let Some((skin, slim)) = hand_sprite {
             let left = bone.name.eq_ignore_ascii_case("lefthand_pos");
-            draw_arm(draw, bone, skin, slim, left);
+            draw_arm(draw, bone, skin, slim, left, gun_tint);
         }
     } else {
+        let saved = if is_illuminated {
+            let l = draw.draw.light();
+            draw.draw.set_light(fullbright_like(l));
+            Some(l)
+        } else {
+            None
+        };
+        let tint = if is_illuminated { 0xFFFFFF } else { gun_tint };
         for face in &bone.faces {
-            let _ = draw.quad(gun_sprite, face.corners, face.uv, 0xFFFFFF);
+            let _ = draw.quad(gun_sprite, face.corners, face.uv, tint);
+        }
+        if let Some(l) = saved {
+            draw.draw.set_light(l);
+        }
+        if is_additional_mag
+            && let Some(mag_idx) = model.magazine_bone_idx
+        {
+            // TaCZ `BedrockGunModel$1.render`: render `magazine`'s geometry inside
+            // `additional_magazine`'s transform during reload/inspect so dual-mag swaps work.
+            let mag_piv = to_horizon_pos(model.bones[mag_idx].pivot);
+            let delta = [
+                pivot_blk[0] - mag_piv[0],
+                pivot_blk[1] - mag_piv[1],
+                pivot_blk[2] - mag_piv[2],
+            ];
+            draw.push();
+            if delta[0].abs() > 1e-5 || delta[1].abs() > 1e-5 || delta[2].abs() > 1e-5 {
+                draw.translate(delta);
+            }
+            draw_mag_clone_recursive(draw, model, mag_idx, ammo_count, gun_sprite, gun_tint);
+            draw.pop();
         }
     }
 
@@ -305,10 +434,12 @@ fn draw_bone_recursive(
             model,
             child_idx,
             anim,
+            ads,
             muzzle_flash_active,
             ammo_count,
-            is_reloading,
+            show_additional_mag,
             gun_sprite,
+            gun_tint,
             hand_sprite,
             flash_sprite,
             flash_real,
@@ -318,37 +449,48 @@ fn draw_bone_recursive(
     draw.pop();
 }
 
-/// Draws a hand bone's placeholder cube as the player's arm: base skin layer plus the sleeve overlay.
-fn draw_arm(draw: &mut TrackedDraw<'_>, bone: &BakedBone, skin: &str, slim: bool, left: bool) {
+/// Draws a hand bone's placeholder cube as the player's arm: base skin layer plus the sleeve overlay
+/// using uniform vanilla `CubeDeformation(0.25)` (+0.25 texels along each face axis, no overhang).
+fn draw_arm(
+    draw: &mut TrackedDraw<'_>,
+    bone: &BakedBone,
+    skin: &str,
+    slim: bool,
+    left: bool,
+    tint: u32,
+) {
     let width = if slim { 3.0 } else { 4.0 };
     let (base, sleeve) = if left {
         ([32.0, 48.0], [48.0, 48.0])
     } else {
         ([40.0, 16.0], [40.0, 32.0])
     };
-    // Centre of the cube, to inflate the sleeve layer slightly.
-    let mut centre = [0.0f32; 3];
-    let mut n = 0.0;
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
     for face in &bone.faces {
         for c in &face.corners {
             for i in 0..3 {
-                centre[i] += c[i];
+                min_p[i] = min_p[i].min(c[i]);
+                max_p[i] = max_p[i].max(c[i]);
             }
-            n += 1.0;
         }
     }
-    if n > 0.0 {
-        for c in &mut centre {
-            *c /= n;
-        }
-    }
-    for (origin, inflate) in [(base, 1.0f32), (sleeve, 1.12)] {
+    let centre = [
+        (min_p[0] + max_p[0]) * 0.5,
+        (min_p[1] + max_p[1]) * 0.5,
+        (min_p[2] + max_p[2]) * 0.5,
+    ];
+    // Uniform vanilla sleeve inflation: +0.25 texels (1/64 block) on each axis.
+    let deform_blk = 0.25 / 16.0;
+    for (origin, inflate_blk) in [(base, 0.0f32), (sleeve, deform_blk)] {
         for face in &bone.faces {
             // Standard skin box layout, with the gun hand's flipped orientation: the fist is at the
             // grip and the sleeve runs back toward the camera.
             let mapped = match face.dir {
                 "up" => "down",
                 "down" => "up",
+                "east" => "west",
+                "west" => "east",
                 other => other,
             };
             let Some(mut uv) = compute_face_uv(
@@ -365,23 +507,46 @@ fn draw_arm(draw: &mut TrackedDraw<'_>, bone: &BakedBone, skin: &str, slim: bool
                 uv.swap(1, 3);
             }
             let mut corners = face.corners;
-            if inflate != 1.0 {
+            if inflate_blk > 0.0 {
                 for c in &mut corners {
                     for i in 0..3 {
-                        c[i] = centre[i] + (c[i] - centre[i]) * inflate;
+                        let sign = if c[i] >= centre[i] { 1.0 } else { -1.0 };
+                        c[i] += sign * inflate_blk;
                     }
                 }
             }
-            let _ = draw.quad(skin, corners, uv, 0xFFFFFF);
+            let _ = draw.quad(skin, corners, uv, tint);
         }
     }
 }
 
-/// Positions (view space, blocks) of marker bones found while drawing the gun.
-#[derive(Clone, Copy, Debug, Default)]
+/// Positions and poses of marker bones found while drawing the first-person gun.
+#[derive(Clone, Debug, Default)]
 pub struct FpMarks {
+    /// Unscaled view-space muzzle tip position (blocks, camera at origin looking down -Z).
     pub muzzle: Option<[f32; 3]>,
+    /// Unscaled view-space primary `shell` bone position (blocks).
     pub shell: Option<[f32; 3]>,
+    /// Captured column-major 4×4 hand-space poses (in shrunk `depth_scale` space) for `shell`,
+    /// `shell1`, `shell2`, ... indexed by TaCZ's `popShellFrom(idx)`.
+    pub shell_poses: Vec<Option<[f32; 16]>>,
+    /// The uniform view-model depth scale used for this frame (`0.18` hipfire .. `0.28` ADS).
+    pub depth_scale: f32,
+}
+
+/// Uniform scale of the hipfire view-model space (see `render_first_person_gun`). A vertex at
+/// `z = -1.6` blocks lands at `-0.29` blocks, in front of any wall the player can stand against
+/// (the player's collision box keeps the eye at least 0.3 blocks from a block face).
+pub const VIEWMODEL_DEPTH_SCALE: f32 = 0.18;
+
+/// Slightly larger uniform depth scale while aiming down sights (`ads = 1.0`) so close rear
+/// receiver faces (e.g. AK-47 dust cover at `z = -0.19`) stay safely beyond the `0.05` near clip
+/// plane (`0.19 * 0.28 = 0.0532 > 0.05`) without clipping walls.
+pub const VIEWMODEL_ADS_DEPTH_SCALE: f32 = 0.28;
+
+pub fn viewmodel_depth_scale(ads: f32) -> f32 {
+    let a = ads.clamp(0.0, 1.0);
+    VIEWMODEL_DEPTH_SCALE + (VIEWMODEL_ADS_DEPTH_SCALE - VIEWMODEL_DEPTH_SCALE) * a
 }
 
 /// Renders the baked Bedrock gun model in first-person view space using its exact TaCZ
@@ -393,18 +558,25 @@ pub fn render_first_person_gun(
     anim: &GunAnimationStateContext,
     gun_sprite: Option<&str>,
     ads_progress: f32,
+    ads_zoom: f32,
     recoil_kick: f32,
     recoil_pitch: f32,
-    idle_sway: [f32; 2],
+    sway: WeaponSwayOutput,
     muzzle_flash_active: bool,
+    muzzle_light_intensity: f32,
     ammo_count: u32,
     arm_skin: Option<(&str, bool)>,
     flash_tex: Option<(&str, f32)>,
+    fov_scale: f32,
 ) -> FpMarks {
     let mut tracked = TrackedDraw { draw: raw_draw, m: Mat::IDENTITY, stack: Vec::new() };
     let draw = &mut tracked;
-    let mut muzzle = FpMarks::default();
     let ads = ads_progress.clamp(0.0, 1.0);
+    let depth_scale = viewmodel_depth_scale(ads);
+    let mut muzzle = FpMarks {
+        depth_scale,
+        ..FpMarks::default()
+    };
 
     // Exact TaCZ camera positioning: idle_view / iron_view store the camera pose in model space,
     // so we apply the inverse view transform (plus animated `camera` bone) at 1:1 scale.
@@ -420,23 +592,56 @@ pub fn render_first_person_gun(
 
     let cam_tf = anim.sample_bone("camera");
     let cam_pos = to_horizon_pos(cam_tf.position);
+    let cam_rot_scale = ((1.0 - ads) + ads / ads_zoom.max(1.0).sqrt()).clamp(0.25, 1.0);
     let total_rot = [
-        view_rot[0] + cam_tf.rotation[0],
-        view_rot[1] + cam_tf.rotation[1],
-        view_rot[2] + cam_tf.rotation[2],
+        view_rot[0] + cam_tf.rotation[0] * cam_rot_scale,
+        view_rot[1] + cam_tf.rotation[1] * cam_rot_scale,
+        view_rot[2] + cam_tf.rotation[2] * cam_rot_scale,
     ];
+
+    // Brief warm muzzle-flash illumination on the weapon model (55 ms window, 1:1 with TaCZ).
+    let flash_k = muzzle_light_intensity.clamp(0.0, 1.0);
+    let saved_light = if flash_k > 0.01 {
+        let orig = draw.draw.light();
+        draw.draw.set_light(boost_muzzle_light(orig, flash_k));
+        Some(orig)
+    } else {
+        None
+    };
+    let gun_tint = if flash_k > 0.01 {
+        let g = (255.0 - 10.0 * flash_k).round().clamp(0.0, 255.0) as u32;
+        let b = (255.0 - 28.0 * flash_k).round().clamp(0.0, 255.0) as u32;
+        (0xFF << 16) | (g << 8) | b
+    } else {
+        0xFFFFFF
+    };
 
     draw.push();
 
-    // Subtle hipfire sway + recoil impulse in camera space
-    let sway_scale = 1.0 - ads * 0.85;
+    // Procedural mouse-turn inertia, strafe roll, jump sway, and weapon recoil kick in view space.
+    let recoil_ads_scale = 1.0 - ads * 0.45;
     draw.translate([
-        idle_sway[0] * sway_scale,
-        idle_sway[1] * sway_scale,
-        recoil_kick * 0.045,
+        sway.translation[0],
+        sway.translation[1],
+        sway.translation[2] + recoil_kick * 0.045 * recoil_ads_scale,
     ]);
-    if recoil_pitch.abs() > 1e-4 {
-        draw.rotate_about([1.0, 0.0, 0.0], recoil_pitch * 1.6, [0.0, 0.0, 0.0]);
+    if sway.rotation_deg[1].abs() > 1e-4 {
+        draw.rotate_about([0.0, 1.0, 0.0], sway.rotation_deg[1], [0.0, 0.0, 0.0]);
+    }
+    let total_pitch = sway.rotation_deg[0] + recoil_pitch * 1.6 * recoil_ads_scale;
+    if total_pitch.abs() > 1e-4 {
+        draw.rotate_about([1.0, 0.0, 0.0], total_pitch, [0.0, 0.0, 0.0]);
+    }
+    if sway.rotation_deg[2].abs() > 1e-4 {
+        draw.rotate_about([0.0, 0.0, 1.0], sway.rotation_deg[2], [0.0, 0.0, 0.0]);
+    }
+
+    // The whole view model is drawn in a uniformly shrunk space: its projection on screen is
+    // unchanged, but every vertex sits within a few centimetres of the eye, closer than any
+    // world block can be, so walls never cut the hands or the gun (TaCZ clears the depth buffer).
+    draw.scale([depth_scale, depth_scale, depth_scale]);
+    if (fov_scale - 1.0).abs() > 1e-4 {
+        draw.scale([fov_scale, fov_scale, 1.0]);
     }
 
     // Inverse of (view_rot + camera_anim_rot): inverse of Rz(+rz)*Ry(-ry)*Rx(-rx) is Rx(+rx)*Ry(+ry)*Rz(-rz)
@@ -469,7 +674,8 @@ pub fn render_first_person_gun(
     };
     let hand_sprite = arm_skin;
     let active_sprite = gun_sprite.unwrap_or(fallback_flash);
-    let is_reloading = anim.is_reloading();
+    let show_additional_mag =
+        (anim.is_reloading() || anim.is_inspecting()) && anim.has_bone_anim("additional_magazine");
 
     for &root_idx in &model.root_bones {
         draw_bone_recursive(
@@ -478,10 +684,12 @@ pub fn render_first_person_gun(
             model,
             root_idx,
             anim,
+            ads,
             muzzle_flash_active,
             ammo_count,
-            is_reloading,
+            show_additional_mag,
             active_sprite,
+            gun_tint,
             hand_sprite,
             flash_sprite,
             flash_real,
@@ -489,11 +697,41 @@ pub fn render_first_person_gun(
     }
 
     draw.pop();
+    if let Some(orig) = saved_light {
+        draw.draw.set_light(orig);
+    }
+    // Unscale recorded view-space markers back out of the uniform depth shrink so world-space
+    // tracers, ejected shells, and world-space muzzle FX spawn at true camera distance.
+    let inv_depth = 1.0 / depth_scale;
+    if let Some(m) = &mut muzzle.muzzle {
+        m[0] *= inv_depth;
+        m[1] *= inv_depth;
+        m[2] *= inv_depth;
+    }
+    if let Some(s) = &mut muzzle.shell {
+        s[0] *= inv_depth;
+        s[1] *= inv_depth;
+        s[2] *= inv_depth;
+    }
     muzzle
 }
 
-/// Draws particle billboards (view space, camera at the origin looking down -z).
+/// Draws particle billboards (view space of the shrunk view model, camera at the origin looking
+/// down -z). Particle positions, sizes and speeds are simulated in unscaled space and drawn
+/// under the same uniform shrink as the gun.
 pub fn draw_particles(
+    draw: &mut dyn BlockEntityDrawContext,
+    billboards: &[super::particles::Billboard],
+    defs: &[super::particles::ParticleDef],
+    sprites: &std::collections::HashMap<(usize, usize), (String, f32, f32)>,
+) {
+    draw.push();
+    draw.scale([VIEWMODEL_DEPTH_SCALE, VIEWMODEL_DEPTH_SCALE, VIEWMODEL_DEPTH_SCALE]);
+    draw_particles_unscaled(draw, billboards, defs, sprites);
+    draw.pop();
+}
+
+fn draw_particles_unscaled(
     draw: &mut dyn BlockEntityDrawContext,
     billboards: &[super::particles::Billboard],
     defs: &[super::particles::ParticleDef],
@@ -515,7 +753,8 @@ pub fn draw_particles(
         if sprite.is_empty() {
             continue;
         }
-        let (hw, hh) = (b.width * 0.5, b.height * 0.5);
+        // Snowstorm billboard `size` is already half-extents (matching SBM BillboardHelper).
+        let (hw, hh) = (b.width, b.height);
         let (sn, cs) = b.rot.to_radians().sin_cos();
         let rot = |x: f32, y: f32| [b.pos[0] + x * cs - y * sn, b.pos[1] + x * sn + y * cs, b.pos[2]];
         let corners = [rot(-hw, hh), rot(-hw, -hh), rot(hw, -hh), rot(hw, hh)];
@@ -529,5 +768,37 @@ pub fn draw_particles(
         let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u32;
         let tint = (c(b.rgba[0]) << 16) | (c(b.rgba[1]) << 8) | c(b.rgba[2]);
         let _ = draw.quad(sprite, corners, uv, tint);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depth_scale_keeps_projection_and_stays_in_front_of_walls() {
+        let m = Mat::scaling([VIEWMODEL_DEPTH_SCALE; 3]);
+        let far = [0.12_f32, -0.2, -1.6];
+        let p = m.point(far);
+        // The screen projection (x/z, y/z) is unchanged...
+        assert!((p[0] / p[2] - far[0] / far[2]).abs() < 1e-6);
+        assert!((p[1] / p[2] - far[1] / far[2]).abs() < 1e-6);
+        // ...but the longest barrel is nearer than a wall the player can touch (0.3 blocks),
+        assert!(-p[2] < 0.30);
+        // and the closest sleeve (0.3 blocks in front of the camera) stays beyond the near plane.
+        let near = m.point([0.0, 0.0, -0.3]);
+        assert!(-near[2] > 0.05);
+    }
+
+    #[test]
+    fn hand_fov_scale_ignores_world_fov_and_follows_model_fov() {
+        use crate::hand_fov_scale;
+        // A gun authored for 60 degrees at the hand FOV (70) is scaled by tan(35)/tan(30).
+        let s = hand_fov_scale(Some((60.0, 45.0)), 0.0);
+        assert!((s - (35f32.to_radians().tan() / 30f32.to_radians().tan())).abs() < 1e-5);
+        // Aiming lerps toward `zoom_model_fov`.
+        assert!(hand_fov_scale(Some((60.0, 45.0)), 1.0) > s);
+        // No display data -> default 60.
+        assert!((hand_fov_scale(None, 0.0) - s).abs() < 1e-5);
     }
 }

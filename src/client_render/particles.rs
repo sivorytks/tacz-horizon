@@ -4,8 +4,10 @@
 
 use std::collections::HashMap;
 
+use mod_api::{PipelineQuad, WorldDepth, WorldQuad};
 use serde_json::Value;
 
+use super::display_data::MuzzleFlashDisplay;
 use super::molang::Expr;
 
 #[derive(Clone, Debug)]
@@ -383,6 +385,440 @@ impl ParticleSystem {
     }
 }
 
+const MAX_WORLD_FLASHES: usize = 32;
+const MAX_WORLD_SMOKE: usize = 256;
+
+#[derive(Clone, Copy, Debug)]
+struct WorldFlash {
+    pos: [f64; 3],
+    age: f32,
+    life: f32,
+    radius: f32,
+    spin_rad: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WorldSmokePuff {
+    pos: [f64; 3],
+    vel: [f64; 3],
+    age: f32,
+    life: f32,
+    start_radius: f32,
+    end_radius: f32,
+    spin_rad: f32,
+    spin_rate: f32,
+    seed: u8,
+    peak_alpha: f32,
+    rgb: u32,
+}
+
+fn normalize3(v: [f64; 3]) -> [f64; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1e-9 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        [0.0, 0.0, -1.0]
+    }
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Builds a camera-facing rotated quad `[top_left, bottom_left, bottom_right, top_right]`.
+fn billboard_corners(
+    center: [f64; 3],
+    right: [f64; 3],
+    up: [f64; 3],
+    half_size: f64,
+    spin_rad: f32,
+) -> [[f64; 3]; 4] {
+    let (sn, cs) = (spin_rad as f64).sin_cos();
+    let rx = [
+        (right[0] * cs + up[0] * sn) * half_size,
+        (right[1] * cs + up[1] * sn) * half_size,
+        (right[2] * cs + up[2] * sn) * half_size,
+    ];
+    let uy = [
+        (-right[0] * sn + up[0] * cs) * half_size,
+        (-right[1] * sn + up[1] * cs) * half_size,
+        (-right[2] * sn + up[2] * cs) * half_size,
+    ];
+    let pt = |sx: f64, sy: f64| {
+        [
+            center[0] + rx[0] * sx + uy[0] * sy,
+            center[1] + rx[1] * sx + uy[1] * sy,
+            center[2] + rx[2] * sx + uy[2] * sy,
+        ]
+    };
+    [pt(-1.0, 1.0), pt(-1.0, -1.0), pt(1.0, -1.0), pt(1.0, 1.0)]
+}
+
+/// World-detached additive muzzle flash & soft rising translucent muzzle smoke rendered via
+/// Horizon `RenderPipeline` (`WorldDrawContext::pipeline_quads` in `RenderLevelStage::AfterLevel`).
+#[derive(Clone, Debug, Default)]
+pub struct WorldMuzzleFx {
+    flashes: Vec<WorldFlash>,
+    smoke: Vec<WorldSmokePuff>,
+    rng: u64,
+}
+
+impl WorldMuzzleFx {
+    fn next_f64(&mut self) -> f64 {
+        if self.rng == 0 {
+            self.rng = 0x9E37_79B9_7F4A_7C15;
+        }
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        (x >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn next_range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.next_f64() as f32
+    }
+
+    fn random_cone_dir(&mut self, axis: [f64; 3], spread_deg: f32) -> [f64; 3] {
+        let axis = normalize3(axis);
+        let half_angle = (spread_deg.clamp(0.0, 179.0) as f64).to_radians();
+        if half_angle <= 1e-5 {
+            return axis;
+        }
+        let ref_up = if axis[1].abs() < 0.9 {
+            [0.0, 1.0, 0.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let t1 = normalize3(cross3(axis, ref_up));
+        let t2 = cross3(axis, t1);
+        let cos_max = half_angle.cos();
+        let cos_theta = 1.0 - self.next_f64() * (1.0 - cos_max);
+        let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+        let phi = self.next_f64() * std::f64::consts::TAU;
+        let (sp, cp) = phi.sin_cos();
+        normalize3([
+            axis[0] * cos_theta + (t1[0] * cp + t2[0] * sp) * sin_theta,
+            axis[1] * cos_theta + (t1[1] * cp + t2[1] * sp) * sin_theta,
+            axis[2] * cos_theta + (t1[2] * cp + t2[2] * sp) * sin_theta,
+        ])
+    }
+
+    /// Spawns a world-space muzzle flash burst and rising muzzle smoke puffs at `muzzle_world`.
+    pub fn emit_shot(
+        &mut self,
+        muzzle_world: [f64; 3],
+        cam_right: [f64; 3],
+        cam_up: [f64; 3],
+        cam_fwd: [f64; 3],
+        display: Option<&MuzzleFlashDisplay>,
+        silenced: bool,
+    ) {
+        let right = normalize3(cam_right);
+        let up = normalize3(cam_up);
+        let fwd = normalize3(cam_fwd);
+
+        let smoke_scale = display
+            .and_then(|d| d.smoke_scale)
+            .unwrap_or(1.0)
+            .clamp(0.4, 2.5);
+        let speed_scale = display
+            .and_then(|d| d.initial_speed_scale)
+            .unwrap_or(1.0)
+            .clamp(0.4, 2.2);
+
+        if silenced {
+            let wisp_scale = smoke_scale.min(1.2);
+            for _ in 0..5 {
+                if self.smoke.len() >= MAX_WORLD_SMOKE {
+                    self.smoke.remove(0);
+                }
+                let dir = self.random_cone_dir(fwd, 28.0);
+                let speed = self.next_range(0.55, 1.15) as f64;
+                let jx = (self.next_f64() * 2.0 - 1.0) * 0.015;
+                let jy = (self.next_f64() * 2.0 - 1.0) * 0.015;
+                let jz = (self.next_f64() * 2.0 - 1.0) * 0.015;
+                let seed = ((self.next_f64() * 32.0) as u8) % 32;
+                let life = self.next_range(0.24, 0.42);
+                let start_radius = self.next_range(0.028, 0.042) * wisp_scale;
+                let end_radius = self.next_range(0.09, 0.14) * wisp_scale;
+                let spin_rad = self.next_range(0.0, std::f32::consts::TAU);
+                let spin_rate = self.next_range(-1.4, 1.4);
+                let peak_alpha = self.next_range(0.15, 0.22);
+                self.smoke.push(WorldSmokePuff {
+                    pos: [
+                        muzzle_world[0] + fwd[0] * 0.02 + jx,
+                        muzzle_world[1] + fwd[1] * 0.02 + jy,
+                        muzzle_world[2] + fwd[2] * 0.02 + jz,
+                    ],
+                    vel: [dir[0] * speed, dir[1] * speed, dir[2] * speed],
+                    age: 0.0,
+                    life,
+                    start_radius,
+                    end_radius,
+                    spin_rad,
+                    spin_rate,
+                    seed,
+                    peak_alpha,
+                    rgb: 0xC4_C0_B8,
+                });
+            }
+            return;
+        }
+
+        // Layered muzzle flash burst.
+        let flash_scale = display
+            .map(|d| if d.scale > 0.0 { d.scale } else { 1.0 })
+            .unwrap_or(1.0)
+            .clamp(0.35, 1.6);
+        if self.flashes.len() >= MAX_WORLD_FLASHES {
+            self.flashes.remove(0);
+        }
+        let flash_spin = self.next_range(0.0, std::f32::consts::TAU);
+        self.flashes.push(WorldFlash {
+            pos: muzzle_world,
+            age: 0.0,
+            life: 0.052,
+            radius: 0.22 * flash_scale,
+            spin_rad: flash_spin,
+        });
+
+        // Rising translucent muzzle smoke puffs.
+        let count = display
+            .and_then(|d| d.smoke_particle_count)
+            .unwrap_or(15.0)
+            .clamp(4.0, 24.0)
+            .round() as usize;
+
+        for i in 0..count {
+            if self.smoke.len() >= MAX_WORLD_SMOKE {
+                self.smoke.remove(0);
+            }
+            let dir = if let Some(d) = display
+                && !d.smoke_directions.is_empty()
+            {
+                let entry = &d.smoke_directions[i % d.smoke_directions.len()];
+                let plane = (entry.plane_angle as f64).to_radians();
+                let out = (entry.out_angle as f64).to_radians();
+                let dx = out.cos() * plane.cos();
+                let dy = out.cos() * plane.sin();
+                let dz = -out.sin();
+                let axis = normalize3([
+                    -dx * right[0] - dy * up[0] + dz * fwd[0],
+                    -dx * right[1] - dy * up[1] + dz * fwd[1],
+                    -dx * right[2] - dy * up[2] + dz * fwd[2],
+                ]);
+                let spread_deg = d.smoke_spread_angle.unwrap_or(30.0).clamp(5.0, 85.0);
+                self.random_cone_dir(axis, spread_deg)
+            } else if let Some(d) = display
+                && let Some(sd) = d.smoke_direction
+            {
+                let sp = d.smoke_spread.unwrap_or(0.35).clamp(0.0, 2.0) as f64;
+                let dx = sd[0] as f64 + (self.next_f64() * 2.0 - 1.0) * sp;
+                let dy = sd[1] as f64 + (self.next_f64() * 2.0 - 1.0) * sp;
+                let dz = sd[2] as f64 + (self.next_f64() * 2.0 - 1.0) * sp;
+                normalize3([
+                    -dx * right[0] - dy * up[0] + dz * fwd[0],
+                    -dx * right[1] - dy * up[1] + dz * fwd[1],
+                    -dx * right[2] - dy * up[2] + dz * fwd[2],
+                ])
+            } else if self.next_f64() < 0.65 {
+                // Gentle forward cone
+                self.random_cone_dir(fwd, 45.0)
+            } else {
+                // Soft radial gas burst around the muzzle
+                let phi = self.next_f64() * std::f64::consts::TAU;
+                let (sp, cp) = phi.sin_cos();
+                normalize3([
+                    right[0] * cp + up[0] * sp + fwd[0] * 0.35,
+                    right[1] * cp + up[1] * sp + fwd[1] * 0.35,
+                    right[2] * cp + up[2] * sp + fwd[2] * 0.35,
+                ])
+            };
+
+            let speed = (self.next_range(1.2, 2.8) * speed_scale) as f64;
+            let jx = (self.next_f64() * 2.0 - 1.0) * 0.03;
+            let jy = (self.next_f64() * 2.0 - 1.0) * 0.03;
+            let jz = (self.next_f64() * 2.0 - 1.0) * 0.03;
+            let seed = ((self.next_f64() * 32.0) as u8) % 32;
+            let life = self.next_range(0.28, 0.52);
+            let start_radius = self.next_range(0.04, 0.06) * smoke_scale;
+            let end_radius = self.next_range(0.15, 0.22) * smoke_scale;
+            let spin_rad = self.next_range(0.0, std::f32::consts::TAU);
+            let spin_rate = self.next_range(-2.0, 2.0);
+            self.smoke.push(WorldSmokePuff {
+                pos: [
+                    muzzle_world[0] + fwd[0] * 0.02 + jx,
+                    muzzle_world[1] + fwd[1] * 0.02 + jy,
+                    muzzle_world[2] + fwd[2] * 0.02 + jz,
+                ],
+                vel: [dir[0] * speed, dir[1] * speed, dir[2] * speed],
+                age: 0.0,
+                life,
+                start_radius,
+                end_radius,
+                spin_rad,
+                spin_rate,
+                seed,
+                peak_alpha: 0.42,
+                rgb: 0xB8_B4_AC,
+            });
+        }
+    }
+
+    /// Advances active flashes and smoke puffs by `dt_s` seconds.
+    pub fn tick(&mut self, dt_s: f32) {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return;
+        }
+        for f in &mut self.flashes {
+            f.age += dt_s;
+        }
+        self.flashes.retain(|f| f.age < f.life);
+
+        let dt = dt_s as f64;
+        let drag_factor = (-5.5 * dt).exp();
+        for p in &mut self.smoke {
+            for i in 0..3 {
+                p.vel[i] *= drag_factor;
+            }
+            p.vel[1] += 0.55 * dt;
+            for i in 0..3 {
+                p.pos[i] += p.vel[i] * dt;
+            }
+            p.spin_rad += p.spin_rate * dt_s;
+            p.age += dt_s;
+        }
+        self.smoke.retain(|p| p.age < p.life);
+    }
+
+    pub fn clear(&mut self) {
+        self.flashes.clear();
+        self.smoke.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.flashes.is_empty() && self.smoke.is_empty()
+    }
+
+    /// Builds 2 overlapping camera-facing additive quads per active flash (outer amber-orange
+    /// starburst + smaller golden-white core nudged slightly toward the camera).
+    pub fn flash_pipeline_quads(
+        &self,
+        cam_right: [f64; 3],
+        cam_up: [f64; 3],
+        cam_fwd: [f64; 3],
+    ) -> Vec<PipelineQuad> {
+        if self.flashes.is_empty() {
+            return Vec::new();
+        }
+        let right = normalize3(cam_right);
+        let up = normalize3(cam_up);
+        let fwd = normalize3(cam_fwd);
+        let mut out = Vec::with_capacity(self.flashes.len() * 2);
+        for f in &self.flashes {
+            let t = (f.age / f.life).clamp(0.0, 1.0);
+            let k = (1.0 - t).powf(1.5);
+            let pulse = 0.85 + 0.30 * t;
+
+            // Outer amber-orange starburst
+            let outer_r = (f.radius * pulse) as f64;
+            let outer_corners = billboard_corners(f.pos, right, up, outer_r, f.spin_rad);
+            let outer_a = (k * 235.0).round().clamp(0.0, 255.0) as u32;
+            out.push(PipelineQuad::spanning(outer_corners, (outer_a << 24) | 0xFF_9B_2E));
+
+            // Inner golden-white core nudged -0.01 along cam_fwd (toward camera) for clean layering
+            let core_pos = [
+                f.pos[0] - fwd[0] * 0.01,
+                f.pos[1] - fwd[1] * 0.01,
+                f.pos[2] - fwd[2] * 0.01,
+            ];
+            let core_r = (f.radius * 0.62 * pulse) as f64;
+            let core_corners = billboard_corners(
+                core_pos,
+                right,
+                up,
+                core_r,
+                f.spin_rad + std::f32::consts::FRAC_PI_4,
+            );
+            let core_a = (k * 255.0).round().clamp(0.0, 255.0) as u32;
+            out.push(PipelineQuad::spanning(core_corners, (core_a << 24) | 0xFF_F4_C8));
+        }
+        out
+    }
+
+    /// Builds 1 camera-facing rotated `PipelineQuad` per active smoke puff, encoding the per-puff
+    /// procedural noise `seed` in `uv.x` (`seed + 0.01 .. seed + 0.99`, matching `muzzle_smoke.wgsl`).
+    pub fn smoke_pipeline_quads(
+        &self,
+        cam_right: [f64; 3],
+        cam_up: [f64; 3],
+    ) -> Vec<PipelineQuad> {
+        if self.smoke.is_empty() {
+            return Vec::new();
+        }
+        let right = normalize3(cam_right);
+        let up = normalize3(cam_up);
+        let mut out = Vec::with_capacity(self.smoke.len());
+        for p in &self.smoke {
+            let u = (p.age / p.life).clamp(0.0, 1.0);
+            let expand = 1.0 - (1.0 - u) * (1.0 - u);
+            let r = (p.start_radius + (p.end_radius - p.start_radius) * expand) as f64;
+            let fade_in = 0.35 + 0.65 * (p.age / 0.03).clamp(0.0, 1.0);
+            let fade_out = (1.0 - u) * (1.0 - u);
+            let alpha = (p.peak_alpha * fade_in * fade_out * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u32;
+            let corners = billboard_corners(p.pos, right, up, r, p.spin_rad);
+            let s = p.seed as f32;
+            let uv = [
+                [s + 0.01, 0.0],
+                [s + 0.01, 1.0],
+                [s + 0.99, 1.0],
+                [s + 0.99, 0.0],
+            ];
+            out.push(PipelineQuad::new(corners, uv, (alpha << 24) | (p.rgb & 0x00FF_FFFF)));
+        }
+        out
+    }
+
+    /// Untextured `WorldQuad` fallback for smoke puffs when custom `RenderPipeline` is unavailable.
+    pub fn smoke_fallback_quads(
+        &self,
+        cam_right: [f64; 3],
+        cam_up: [f64; 3],
+    ) -> Vec<WorldQuad> {
+        if self.smoke.is_empty() {
+            return Vec::new();
+        }
+        let right = normalize3(cam_right);
+        let up = normalize3(cam_up);
+        let mut out = Vec::with_capacity(self.smoke.len());
+        for p in &self.smoke {
+            let u = (p.age / p.life).clamp(0.0, 1.0);
+            let expand = 1.0 - (1.0 - u) * (1.0 - u);
+            let r = (p.start_radius + (p.end_radius - p.start_radius) * expand) as f64 * 0.65;
+            let fade_in = 0.35 + 0.65 * (p.age / 0.03).clamp(0.0, 1.0);
+            let fade_out = (1.0 - u) * (1.0 - u);
+            let alpha = (p.peak_alpha * 0.75 * fade_in * fade_out * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u32;
+            let corners = billboard_corners(p.pos, right, up, r, p.spin_rad);
+            out.push(WorldQuad::new(
+                corners,
+                (alpha << 24) | (p.rgb & 0x00FF_FFFF),
+                WorldDepth::Tested,
+            ));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,5 +848,64 @@ mod tests {
         assert!(b.iter().filter(|q| q.def == smoke).count() >= 4);
         sys.tick(1.0);
         assert!(sys.is_empty());
+    }
+
+    #[test]
+    fn world_muzzle_fx_emits_flash_and_smoke_and_decays_to_empty() {
+        use crate::client_render::display_data::SmokeDirectionEntry;
+
+        let mut disp = MuzzleFlashDisplay::default();
+        disp.scale = 1.0;
+        disp.smoke_scale = Some(1.2);
+        disp.smoke_particle_count = Some(12.0);
+        disp.initial_speed_scale = Some(1.1);
+        disp.smoke_directions = vec![
+            SmokeDirectionEntry { plane_angle: 0.0, out_angle: 0.0 },
+            SmokeDirectionEntry { plane_angle: 180.0, out_angle: 0.0 },
+        ];
+        disp.smoke_spread_angle = Some(30.0);
+
+        let right = [1.0, 0.0, 0.0];
+        let up = [0.0, 1.0, 0.0];
+        let fwd = [0.0, 0.0, -1.0];
+
+        let mut fx = WorldMuzzleFx::default();
+        assert!(fx.is_empty());
+
+        fx.emit_shot([0.0, 1.6, -1.0], right, up, fwd, Some(&disp), false);
+        assert!(!fx.is_empty());
+
+        let flashes = fx.flash_pipeline_quads(right, up, fwd);
+        assert_eq!(flashes.len(), 2);
+        // Core quad is nudged toward the camera (-cam_fwd = +Z).
+        assert!(flashes[1].corners[0][2] > flashes[0].corners[0][2]);
+
+        let smoke = fx.smoke_pipeline_quads(right, up);
+        assert_eq!(smoke.len(), 12);
+        for q in &smoke {
+            let base = q.uv[0][0].floor();
+            assert!((0.0..32.0).contains(&base));
+            assert!((q.uv[0][0] - (base + 0.01)).abs() < 1e-4);
+            assert!((q.uv[2][0] - (base + 0.99)).abs() < 1e-4);
+        }
+        assert_eq!(fx.smoke_fallback_quads(right, up).len(), 12);
+
+        // Flash expires after 0.06s while smoke persists.
+        fx.tick(0.06);
+        assert!(fx.flash_pipeline_quads(right, up, fwd).is_empty());
+        assert!(!fx.smoke_pipeline_quads(right, up).is_empty());
+
+        // Everything decays cleanly to empty after 0.6s total.
+        fx.tick(0.6);
+        assert!(fx.is_empty());
+        assert!(fx.flash_pipeline_quads(right, up, fwd).is_empty());
+        assert!(fx.smoke_pipeline_quads(right, up).is_empty());
+
+        // Silenced shot emits subtle wisps with no flash.
+        fx.emit_shot([0.0, 1.6, -1.0], right, up, fwd, Some(&disp), true);
+        assert!(fx.flash_pipeline_quads(right, up, fwd).is_empty());
+        assert!(!fx.smoke_pipeline_quads(right, up).is_empty());
+        fx.tick(0.6);
+        assert!(fx.is_empty());
     }
 }

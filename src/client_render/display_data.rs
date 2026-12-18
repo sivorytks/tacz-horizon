@@ -119,6 +119,14 @@ impl<'de> Deserialize<'de> for SoundEntry {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SmokeDirectionEntry {
+    #[serde(default)]
+    pub plane_angle: f32,
+    #[serde(default)]
+    pub out_angle: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MuzzleFlashDisplay {
     #[serde(default, rename = "type")]
     pub flash_type: Option<String>,
@@ -132,6 +140,14 @@ pub struct MuzzleFlashDisplay {
     pub smoke_particle_count: Option<f32>,
     #[serde(default)]
     pub initial_speed_scale: Option<f32>,
+    #[serde(default)]
+    pub smoke_directions: Vec<SmokeDirectionEntry>,
+    #[serde(default)]
+    pub smoke_spread_angle: Option<f32>,
+    #[serde(default)]
+    pub smoke_direction: Option<[f32; 3]>,
+    #[serde(default)]
+    pub smoke_spread: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -150,6 +166,40 @@ pub struct ShellDisplay {
     pub angular_velocity: [f32; 3],
     #[serde(default = "default_one_f32")]
     pub living_time: f32,
+}
+
+fn default_tp_scale() -> [f32; 3] {
+    [0.6, 0.6, 0.6]
+}
+
+fn default_fixed_scale() -> [f32; 3] {
+    [1.2, 1.2, 1.2]
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TransformScaleData {
+    #[serde(default = "default_tp_scale")]
+    pub thirdperson: [f32; 3],
+    #[serde(default = "default_tp_scale")]
+    pub ground: [f32; 3],
+    #[serde(default = "default_fixed_scale")]
+    pub fixed: [f32; 3],
+}
+
+impl Default for TransformScaleData {
+    fn default() -> Self {
+        Self {
+            thirdperson: default_tp_scale(),
+            ground: default_tp_scale(),
+            fixed: default_fixed_scale(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GunTransformDisplay {
+    #[serde(default)]
+    pub scale: TransformScaleData,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -197,6 +247,8 @@ pub struct GunDisplay {
     pub shell: Option<ShellDisplay>,
     #[serde(default)]
     pub ammo: Option<GunAmmoDisplay>,
+    #[serde(default)]
+    pub transform: GunTransformDisplay,
     #[serde(default, deserialize_with = "lenient_sounds")]
     pub sounds: HashMap<String, SoundEntry>,
 }
@@ -775,7 +827,62 @@ mod tests {
         assert_eq!(disp.model.unwrap().to_string(), "tacz:gun/ak47_geo");
         assert_eq!(disp.ammo_count_style, AmmoCountStyle::Percent);
         assert!((disp.iron_zoom - 1.33).abs() < 1e-4);
+        assert_eq!(disp.transform.scale.thirdperson, [0.6, 0.6, 0.6]);
         assert_eq!(disp.sounds["shoot"].id.to_string(), "tacz:ak47/ak47_shoot");
         assert!((disp.sounds["reload_empty"].volume - 0.85).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parses_thirdperson_transform_scale() {
+        let src = r#"{
+            "transform": {
+                "scale": {
+                    "thirdperson": [0.75, 0.75, 0.75],
+                    "ground": [0.5, 0.5, 0.5],
+                    "fixed": [1.1, 1.1, 1.1]
+                }
+            }
+        }"#;
+        let disp: GunDisplay = from_jsonc_str(src).expect("should parse transform scale");
+        assert_eq!(disp.transform.scale.thirdperson, [0.75, 0.75, 0.75]);
+        assert_eq!(disp.transform.scale.ground, [0.5, 0.5, 0.5]);
+        assert_eq!(disp.transform.scale.fixed, [1.1, 1.1, 1.1]);
+    }
+
+    #[test]
+    fn parses_muzzle_flash_smoke_directions_and_legacy_fields() {
+        let renew_src = r#"{
+            "muzzle_flash": {
+                "type": "renew",
+                "texture": "tacz:flash/common_muzzle_flash",
+                "scale": 0.65,
+                "smoke_scale": 1.25,
+                "initial_speed_scale": 1.5,
+                "smoke_directions": [
+                    { "plane_angle": 40, "out_angle": 0 },
+                    { "plane_angle": -40, "out_angle": 5 }
+                ],
+                "smoke_spread_angle": 12
+            }
+        }"#;
+        let disp: GunDisplay = from_jsonc_str(renew_src).expect("should parse renew muzzle_flash");
+        let mf = disp.muzzle_flash.expect("muzzle_flash present");
+        assert_eq!(mf.smoke_directions.len(), 2);
+        assert_eq!(mf.smoke_directions[0].plane_angle, 40.0);
+        assert_eq!(mf.smoke_directions[1].out_angle, 5.0);
+        assert_eq!(mf.smoke_spread_angle, Some(12.0));
+        assert_eq!(mf.smoke_direction, None);
+        assert_eq!(mf.smoke_spread, None);
+
+        let legacy_src = r#"{
+            "muzzle_flash": {
+                "smoke_direction": [0.0, 0.2, -1.0],
+                "smoke_spread": 0.35
+            }
+        }"#;
+        let legacy: GunDisplay = from_jsonc_str(legacy_src).expect("should parse legacy smoke");
+        let mf_leg = legacy.muzzle_flash.expect("muzzle_flash present");
+        assert_eq!(mf_leg.smoke_direction, Some([0.0, 0.2, -1.0]));
+        assert_eq!(mf_leg.smoke_spread, Some(0.35));
     }
 }

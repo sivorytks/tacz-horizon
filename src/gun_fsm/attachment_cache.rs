@@ -295,19 +295,54 @@ impl AttachmentCacheProperty {
             }
         }
 
-        // 16. Weight
-        let weight = (gun_data.weight + equipped.iter().map(|a| a.weight).sum::<f32>()).max(0.0);
+        // 16. Weight (gun base weight + attachment weight addends / weight_modifier)
+        let mut weight_addends: Vec<ModifierValue> = Vec::new();
+        let mut weight_mods: Vec<&ModifierValue> = Vec::new();
+        for a in &equipped {
+            if let Some(w_mod) = &a.weight_modifier {
+                weight_mods.push(w_mod);
+            }
+            if a.weight != 0.0 {
+                weight_addends.push(ModifierValue {
+                    addend: a.weight,
+                    percent: 0.0,
+                    multiplier: 1.0,
+                    function: None,
+                });
+            }
+        }
+        for m in &weight_addends {
+            weight_mods.push(m);
+        }
+        let weight = aggregate_numeric(gun_data.weight, &weight_mods, sandbox.as_deref_mut())?
+            .max(0.0);
 
         // 12. RecoilPush (inverse weight stabilization factor combined with pitch recoil).
         let base_weight = gun_data.weight.max(0.5);
         let recoil_push = (recoil_pitch_multiplier * (base_weight / weight.max(0.5))).max(0.0);
 
-        // 17. ExtraMovement (gun movement speed modifiers, penalized lightly by added attachment weight).
-        let extra_weight = (weight - gun_data.weight).max(0.0);
-        let weight_penalty = extra_weight * 0.01;
-        let movement_speed_base = gun_data.movement_speed.base - weight_penalty;
-        let movement_speed_aim = gun_data.movement_speed.aim - weight_penalty;
-        let movement_speed_reload = gun_data.movement_speed.reload - weight_penalty;
+        // 17. ExtraMovement (1:1 MoveSpeed.of: gun movement_speed + sum of attachment movement_speed, clamped >= -1.0; weight is applied separately as ADD_MULTIPLIED_BASE).
+        let movement_speed_base = (gun_data.movement_speed.base
+            + equipped
+                .iter()
+                .filter_map(|a| a.movement_speed.as_ref())
+                .map(|m| m.base)
+                .sum::<f32>())
+        .max(-1.0);
+        let movement_speed_aim = (gun_data.movement_speed.aim
+            + equipped
+                .iter()
+                .filter_map(|a| a.movement_speed.as_ref())
+                .map(|m| m.aim)
+                .sum::<f32>())
+        .max(-1.0);
+        let movement_speed_reload = (gun_data.movement_speed.reload
+            + equipped
+                .iter()
+                .filter_map(|a| a.movement_speed.as_ref())
+                .map(|m| m.reload)
+                .sum::<f32>())
+        .max(-1.0);
 
         Ok(Self {
             ads_time,
@@ -527,6 +562,66 @@ mod tests {
         assert_eq!(cache.silence_distance_addend, -16);
         assert!(cache.use_silence_sound);
         assert!((cache.weight - 4.5).abs() < 1e-5);
-        assert!(cache.movement_speed_base < 0.0);
+        assert!((cache.movement_speed_base - 0.0).abs() < 1e-5);
+        assert!((cache.movement_speed_aim - (-0.15)).abs() < 1e-5);
+        assert!((cache.movement_speed_reload - (-0.10)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn weight_modifier_and_attachment_movement_speed_aggregate() {
+        let mut gun_data: GunData = from_jsonc_str(
+            r#"{
+                "ammo": "tacz:762x39",
+                "rpm": 600,
+                "bullet": { "damage": 8.0, "speed": 200.0 },
+                "weight": 4.0,
+                "movement_speed": { "base": 0.0, "aim": -0.20, "reload": -0.10 }
+            }"#,
+        )
+        .unwrap();
+        gun_data.allow_attachment_types = vec![AttachmentType::Stock];
+
+        let mut store = GunPackStore::default();
+        let stock_id = ResourceId::parse("tacz:light_stock").unwrap();
+        let stock_data_id = ResourceId::parse("tacz:light_stock_data").unwrap();
+        store.attachments_index.insert(
+            stock_id.clone(),
+            AttachmentIndex {
+                name: "Light Stock".into(),
+                display: stock_id.clone(),
+                data: stock_data_id.clone(),
+                attachment_type: AttachmentType::Stock,
+                tooltip: None,
+                sort: 0,
+                hidden: false,
+            },
+        );
+        store.attachments_data.insert(
+            stock_data_id,
+            AttachmentData {
+                weight: 0.2,
+                weight_modifier: Some(ModifierValue {
+                    percent: -0.25,
+                    ..ModifierValue::default()
+                }),
+                movement_speed: Some(crate::gunpack::gun_data::MovementSpeedData {
+                    base: 0.05,
+                    aim: 0.10,
+                    reload: -0.05,
+                }),
+                ..AttachmentData::default()
+            },
+        );
+
+        let mut state =
+            GunItemState::new_for_gun(ResourceId::parse("tacz:ak47").unwrap(), &gun_data);
+        state.install_attachment(AttachmentType::Stock, AttachmentStack::new(stock_id));
+
+        let cache = AttachmentCacheProperty::recompute(&gun_data, &state, &store, None).unwrap();
+        // (4.0 + 0.2) * (1 - 0.25) = 3.15
+        assert!((cache.weight - 3.15).abs() < 1e-5, "weight={}", cache.weight);
+        assert!((cache.movement_speed_base - 0.05).abs() < 1e-5);
+        assert!((cache.movement_speed_aim - (-0.10)).abs() < 1e-5);
+        assert!((cache.movement_speed_reload - (-0.15)).abs() < 1e-5);
     }
 }

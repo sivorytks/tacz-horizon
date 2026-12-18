@@ -207,12 +207,115 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
+/// Quartic ease-out (`1 - (1 - t)^4`), matching TaCZ `ObjectAnimationRunner.easeOutCubic` bytecode.
+pub fn ease_out_quartic(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(4)
+}
+
+/// Converts intrinsic Z-Y-X Bedrock Euler angles (degrees) `[rx, ry, rz]` into a unit quaternion
+/// `[w, x, y, z]` representing `Qz(rz) * Qy(ry) * Qx(rx)`.
+fn euler_zyx_deg_to_quat(deg: [f32; 3]) -> [f32; 4] {
+    let (sx, cx) = (deg[0].to_radians() * 0.5).sin_cos();
+    let (sy, cy) = (deg[1].to_radians() * 0.5).sin_cos();
+    let (sz, cz) = (deg[2].to_radians() * 0.5).sin_cos();
+    let w = cz * cy * cx + sz * sy * sx;
+    let x = cz * cy * sx - sz * sy * cx;
+    let y = cz * sy * cx + sz * cy * sx;
+    let z = sz * cy * cx - cz * sy * sx;
+    let len = (w * w + x * x + y * y + z * z).sqrt().max(1e-9);
+    [w / len, x / len, y / len, z / len]
+}
+
+/// Extracts intrinsic Z-Y-X Bedrock Euler angles (degrees) `[rx, ry, rz]` from a unit quaternion
+/// `[w, x, y, z]` representing `Qz(rz) * Qy(ry) * Qx(rx)`, handling gimbal lock at `ry = ±90°`.
+fn quat_to_euler_zyx_deg(q: [f32; 4]) -> [f32; 3] {
+    let [w, x, y, z] = q;
+    let sin_ry = (2.0 * (w * y - x * z)).clamp(-1.0, 1.0);
+    let (rx, ry, rz) = if sin_ry.abs() >= 0.99999 {
+        let ry = std::f32::consts::FRAC_PI_2.copysign(sin_ry);
+        let r01 = 2.0 * (x * y - w * z);
+        let r11 = 1.0 - 2.0 * (x * x + z * z);
+        let rx = if sin_ry >= 0.0 {
+            r01.atan2(r11)
+        } else {
+            (-r01).atan2(r11)
+        };
+        (rx, ry, 0.0)
+    } else {
+        let ry = sin_ry.asin();
+        let rx = (2.0 * (w * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y));
+        let rz = (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z));
+        (rx, ry, rz)
+    };
+    [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]
+}
+
+/// Spherical linear interpolation (SLERP) between two intrinsic Z-Y-X Bedrock Euler angle triples
+/// (in degrees), taking the shortest rotational hemisphere.
+pub(crate) fn slerp_euler_zyx_deg(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    let q1 = euler_zyx_deg_to_quat(a);
+    let mut q2 = euler_zyx_deg_to_quat(b);
+    let mut dot = q1[0] * q2[0] + q1[1] * q2[1] + q1[2] * q2[2] + q1[3] * q2[3];
+    if dot < 0.0 {
+        dot = -dot;
+        q2 = [-q2[0], -q2[1], -q2[2], -q2[3]];
+    }
+    let dot = dot.clamp(0.0, 1.0);
+    let q = if dot > 0.9995 {
+        let raw = [
+            q1[0] + (q2[0] - q1[0]) * t,
+            q1[1] + (q2[1] - q1[1]) * t,
+            q1[2] + (q2[2] - q1[2]) * t,
+            q1[3] + (q2[3] - q1[3]) * t,
+        ];
+        let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2] + raw[3] * raw[3])
+            .sqrt()
+            .max(1e-9);
+        [raw[0] / len, raw[1] / len, raw[2] / len, raw[3] / len]
+    } else {
+        let theta = dot.acos();
+        let sin_theta = theta.sin().max(1e-9);
+        let w1 = ((1.0 - t) * theta).sin() / sin_theta;
+        let w2 = (t * theta).sin() / sin_theta;
+        let raw = [
+            q1[0] * w1 + q2[0] * w2,
+            q1[1] * w1 + q2[1] * w2,
+            q1[2] * w1 + q2[2] * w2,
+            q1[3] * w1 + q2[3] * w2,
+        ];
+        let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2] + raw[3] * raw[3])
+            .sqrt()
+            .max(1e-9);
+        [raw[0] / len, raw[1] / len, raw[2] / len, raw[3] / len]
+    };
+    quat_to_euler_zyx_deg(q)
+}
+
 pub(crate) fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [
         a[0] + (b[0] - a[0]) * t,
         a[1] + (b[1] - a[1]) * t,
         a[2] + (b[2] - a[2]) * t,
     ]
+}
+
+/// Interpolates Euler angles (degrees) along the shortest arc per axis (`[-180, 180]`),
+/// preventing 360-degree flips during clip cross-fade transitions.
+#[allow(dead_code)]
+pub(crate) fn lerp_euler_shortest_deg(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let mut out = [0.0; 3];
+    for i in 0..3 {
+        let delta = ((b[i] - a[i] + 180.0).rem_euclid(360.0)) - 180.0;
+        out[i] = a[i] + delta * t;
+    }
+    out
 }
 
 fn catmull_rom3(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], t: f32) -> [f32; 3] {
@@ -236,12 +339,12 @@ fn sample_channel(ch: &AnimChannel, time_s: f32) -> [f32; 3] {
             if kfs.is_empty() {
                 return [0.0; 3];
             }
-            if time_s <= kfs[0].time_s || kfs.len() == 1 {
-                return kfs[0].post;
+            if time_s < kfs[0].time_s {
+                return kfs[0].pre;
             }
             let last = kfs.len() - 1;
             if time_s >= kfs[last].time_s {
-                return kfs[last].pre;
+                return kfs[last].post;
             }
             let idx = kfs.partition_point(|k| k.time_s <= time_s).saturating_sub(1);
             let k1 = &kfs[idx];
@@ -264,26 +367,35 @@ fn sample_channel(ch: &AnimChannel, time_s: f32) -> [f32; 3] {
     }
 }
 
-pub(crate) fn sample_anim_bone(anim: &BedrockAnimation, bone_name: &str, time_s: f32) -> BoneTransform {
+/// Per-channel sampled bone transform: `Some` only for channels explicitly present on the bone.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct BoneChannelSamples {
+    pub position: Option<[f32; 3]>,
+    pub rotation: Option<[f32; 3]>,
+    pub scale: Option<[f32; 3]>,
+}
+
+pub(crate) fn sample_anim_bone_channels(
+    anim: &BedrockAnimation,
+    bone_name: &str,
+    time_s: f32,
+) -> BoneChannelSamples {
     let Some(tl) = anim.bones.get(bone_name) else {
-        return BoneTransform::default();
+        return BoneChannelSamples::default();
     };
+    BoneChannelSamples {
+        position: tl.position.as_ref().map(|c| sample_channel(c, time_s)),
+        rotation: tl.rotation.as_ref().map(|c| sample_channel(c, time_s)),
+        scale: tl.scale.as_ref().map(|c| sample_channel(c, time_s)),
+    }
+}
+
+pub(crate) fn sample_anim_bone(anim: &BedrockAnimation, bone_name: &str, time_s: f32) -> BoneTransform {
+    let ch = sample_anim_bone_channels(anim, bone_name, time_s);
     BoneTransform {
-        position: tl
-            .position
-            .as_ref()
-            .map(|c| sample_channel(c, time_s))
-            .unwrap_or([0.0; 3]),
-        rotation: tl
-            .rotation
-            .as_ref()
-            .map(|c| sample_channel(c, time_s))
-            .unwrap_or([0.0; 3]),
-        scale: tl
-            .scale
-            .as_ref()
-            .map(|c| sample_channel(c, time_s))
-            .unwrap_or([1.0, 1.0, 1.0]),
+        position: ch.position.unwrap_or([0.0; 3]),
+        rotation: ch.rotation.unwrap_or([0.0; 3]),
+        scale: ch.scale.unwrap_or([1.0, 1.0, 1.0]),
     }
 }
 
@@ -375,18 +487,26 @@ impl ObjectAnimationRunner {
             return BoneTransform::default();
         };
         let cur_tf = match &self.base {
-            Some(base) if !cur.bones.contains_key(bone_name) => base.sample_bone(bone_name),
-            _ => sample_anim_bone(cur, bone_name, self.elapsed_s),
+            Some(base) => {
+                let ch = sample_anim_bone_channels(cur, bone_name, self.elapsed_s);
+                let base_tf = base.sample_bone(bone_name);
+                BoneTransform {
+                    position: ch.position.unwrap_or(base_tf.position),
+                    rotation: ch.rotation.unwrap_or(base_tf.rotation),
+                    scale: ch.scale.unwrap_or(base_tf.scale),
+                }
+            }
+            None => sample_anim_bone(cur, bone_name, self.elapsed_s),
         };
         if !self.prev_pose.is_empty()
             && self.transition_duration_s > 0.0
             && self.transition_elapsed_s < self.transition_duration_s
         {
-            let alpha = ease_out_cubic(self.transition_elapsed_s / self.transition_duration_s);
+            let alpha = ease_out_quartic(self.transition_elapsed_s / self.transition_duration_s);
             let prev_tf = self.prev_pose.get(bone_name).copied().unwrap_or_default();
             return BoneTransform {
                 position: lerp3(prev_tf.position, cur_tf.position, alpha),
-                rotation: lerp3(prev_tf.rotation, cur_tf.rotation, alpha),
+                rotation: slerp_euler_zyx_deg(prev_tf.rotation, cur_tf.rotation, alpha),
                 scale: lerp3(prev_tf.scale, cur_tf.scale, alpha),
             };
         }
@@ -492,5 +612,65 @@ mod tests {
         runner.play("clip_b", clip_b, 0.1);
         let tf_reblend = runner.sample_bone("bolt");
         assert!((tf_reblend.position[2] - tf_mid.position[2]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn respects_pre_and_post_on_single_and_boundary_keyframes_and_shortest_arc_euler() {
+        let src = r#"{
+            "format_version": "1.8.0",
+            "animations": {
+                "toggle": {
+                    "animation_length": 2.5,
+                    "bones": {
+                        "bullet_in_barrel": {
+                            "scale": {
+                                "2.0": { "pre": [0, 0, 0], "post": [1, 1, 1] }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let file = parse_bedrock_animations(src).unwrap();
+        let anim = &file.animations["toggle"];
+        assert_eq!(sample_anim_bone(anim, "bullet_in_barrel", 0.5).scale, [0.0, 0.0, 0.0]);
+        assert_eq!(sample_anim_bone(anim, "bullet_in_barrel", 2.0).scale, [1.0, 1.0, 1.0]);
+        assert_eq!(sample_anim_bone(anim, "bullet_in_barrel", 2.4).scale, [1.0, 1.0, 1.0]);
+
+        let mid = lerp_euler_shortest_deg([0.0, -350.0, 0.0], [0.0, 10.0, 0.0], 0.5);
+        // -350 deg and +10 deg are the exact same orientation (0 deg delta).
+        assert!((mid[1] - (-350.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ease_out_quartic_and_slerp_euler_zyx_round_trip_and_shortest_arc() {
+        assert!((ease_out_quartic(0.0) - 0.0).abs() < 1e-6);
+        assert!((ease_out_quartic(0.5) - 0.9375).abs() < 1e-6);
+        assert!((ease_out_quartic(1.0) - 1.0).abs() < 1e-6);
+
+        // Round-trip Z-Y-X Euler -> Quat -> Euler (general + gimbal lock).
+        for euler in [
+            [25.0, -40.0, 15.0],
+            [-60.0, 30.0, -110.0],
+            [45.0, 90.0, 0.0],
+            [-30.0, -90.0, 0.0],
+        ] {
+            let q = euler_zyx_deg_to_quat(euler);
+            let back = quat_to_euler_zyx_deg(q);
+            let q_back = euler_zyx_deg_to_quat(back);
+            let dot = (q[0] * q_back[0] + q[1] * q_back[1] + q[2] * q_back[2] + q[3] * q_back[3]).abs();
+            assert!(dot > 0.9999, "round-trip mismatch for {euler:?} -> {back:?} (dot={dot})");
+        }
+
+        // Shortest-arc SLERP from 170° to -170° crosses 180° (20° total arc -> midpoint ±180°).
+        let mid_wrap = slerp_euler_zyx_deg([0.0, 0.0, 170.0], [0.0, 0.0, -170.0], 0.5);
+        assert!(
+            mid_wrap[2].abs() > 179.5 && mid_wrap[0].abs() < 1e-3 && mid_wrap[1].abs() < 1e-3,
+            "expected ±180 deg shortest-arc midpoint, got {mid_wrap:?}"
+        );
+
+        // Exact half-angle on simple single-axis rotation.
+        let half = slerp_euler_zyx_deg([0.0, 0.0, 0.0], [0.0, 60.0, 0.0], 0.5);
+        assert!((half[1] - 30.0).abs() < 1e-3, "expected 30 deg, got {half:?}");
     }
 }

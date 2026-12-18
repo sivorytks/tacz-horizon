@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 use super::ResourceId;
-use super::gun_data::{ExplosionData, IgniteData};
+use super::gun_data::{ExplosionData, IgniteData, MovementSpeedData};
 
 fn default_ammo_stack_size() -> u32 {
     60
@@ -185,6 +185,10 @@ pub struct AttachmentMeleeData {
 pub struct AttachmentData {
     #[serde(default)]
     pub weight: f32,
+    #[serde(default)]
+    pub weight_modifier: Option<ModifierValue>,
+    #[serde(default)]
+    pub movement_speed: Option<MovementSpeedData>,
     #[serde(default)]
     pub ads: Option<ModifierValue>,
     #[serde(default)]

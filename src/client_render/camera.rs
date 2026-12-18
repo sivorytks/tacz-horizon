@@ -10,14 +10,15 @@ pub fn magnification_to_fov(base_fov_deg: f32, magnification: f32) -> f32 {
     (zoomed_half.to_degrees() * 2.0).clamp(1.0, 179.0)
 }
 
-/// Computes the interpolated world FOV while aiming with a firearm.
-pub fn compute_gun_fov(base_fov_deg: f32, iron_zoom: f32, ads_progress: f32) -> f32 {
+/// Computes the interpolated world FOV while aiming with a firearm, matching TaCZ
+/// `CameraSetupEvent.applyScopeMagnification` (`mag = 1 + (zoom - 1) * ads`).
+pub fn compute_gun_fov(base_fov_deg: f32, zoom: f32, ads_progress: f32) -> f32 {
     let ads = ads_progress.clamp(0.0, 1.0);
-    if ads <= 0.001 {
+    if ads <= 0.001 || zoom <= 1.001 {
         return base_fov_deg;
     }
-    let target = magnification_to_fov(base_fov_deg, iron_zoom.max(1.0));
-    base_fov_deg + (target - base_fov_deg) * ads
+    let mag = 1.0 + (zoom.max(1.0) - 1.0) * ads;
+    magnification_to_fov(base_fov_deg, mag)
 }
 
 #[cfg(test)]

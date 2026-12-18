@@ -18,14 +18,17 @@ pub mod recoil;
 pub mod shells_decals;
 pub mod slot_icon;
 pub mod sound;
+pub mod sway;
+pub mod third_person;
 pub mod workbench_gui;
 pub mod world_effects;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use mod_api::{ClientHost, DynamicTextureError, Identifier};
+use mod_api::{ClientHost, DynamicTextureError, Identifier, RenderPipelineRef};
 
 use anim_fsm::GunAnimationStateContext;
 use animation::parse_bedrock_animations;
@@ -33,10 +36,11 @@ use bedrock_geo::{BakedGeoModel, bake_model, parse_bedrock_geo};
 use crosshair::HitMarkerState;
 use display_data::{ClientAssetStore, DecodedTexture};
 use dynamics::SecondOrderDynamics;
-use first_person::dynamic_gun_uv_sprite_id;
+use particles::WorldMuzzleFx;
 use recoil::RecoilController;
-use shells_decals::{BulletHolePool, ShellPool};
+use shells_decals::{BulletHolePool, HandShellPool, ShellPool};
 use sound::SoundPlayManager;
+use sway::WeaponSwayController;
 use world_effects::TracerPool;
 
 use crate::gunpack::ResourceId;
@@ -53,6 +57,7 @@ pub fn now_millis() -> i64 {
 pub struct ClientRenderState {
     pub assets: ClientAssetStore,
     pub baked_models: HashMap<ResourceId, BakedGeoModel>,
+    pub baked_shell_models: HashMap<ResourceId, Option<Arc<BakedGeoModel>>>,
     pub failed_models: HashMap<ResourceId, i64>,
     pub uploaded_hud_textures: HashSet<String>,
     pub failed_hud_textures: HashSet<String>,
@@ -62,19 +67,30 @@ pub struct ClientRenderState {
     pub failed_gun_uv_textures: HashSet<ResourceId>,
     pub anim_fsm: GunAnimationStateContext,
     pub recoil: RecoilController,
+    pub sway: WeaponSwayController,
     pub ads_dynamics: SecondOrderDynamics,
     pub sound: SoundPlayManager,
     pub tracers: TracerPool,
     pub shells: ShellPool,
+    pub hand_shells: HandShellPool,
     pub bullet_holes: BulletHolePool,
     pub dust: shells_decals::DustPool,
+    pub world_fx: WorldMuzzleFx,
+    pub pipeline_muzzle_flash: Option<RenderPipelineRef>,
+    pub pipeline_muzzle_smoke: Option<RenderPipelineRef>,
+    pub pipeline_bullet_hole: Option<RenderPipelineRef>,
     pub hit_marker: HitMarkerState,
     pub last_held_gun: Option<ResourceId>,
     pub last_held_ammo: u32,
     pub putting_away: Option<(ResourceId, Option<String>, u32)>,
+    pub put_away_until_ms: i64,
     pub pending_draw_gun: Option<ResourceId>,
     pub is_aiming: bool,
     pub muzzle_flash_until_ms: i64,
+    pub muzzle_light_until_ms: i64,
+    pub last_world_fov_deg: f32,
+    pub last_shell_poses: Vec<Option<[f32; 16]>>,
+    pub last_depth_scale: f32,
     pub last_tick_ms: i64,
     pub last_render_instant: Option<Instant>,
     pub elapsed_s: f32,
@@ -88,6 +104,19 @@ pub struct ClientRenderState {
     pub last_dt: f32,
     pub last_player_pos: Option<[f64; 3]>,
     pub walk_dist: f64,
+    pub last_vertical_vel: f32,
+    pub last_on_ground: bool,
+    /// Timestamp (ms) when `switch_held_gun` last triggered `draw`, used to suppress redundant
+    /// `ServerMessageGunDraw` resets arriving a tick or two later.
+    pub last_draw_switch_ms: i64,
+    /// Set when `render_hand` switches weapons immediately before `client_tick_post` so the next
+    /// tick sends `ClientMessagePlayerDraw` and uploads the UV texture without re-triggering draw.
+    pub pending_draw_packet: bool,
+    /// Last seen held gun + main-arm-left flag per humanoid entity id (populated by `get_arm_pose`
+    /// so `render_player_post` can render guns for both the local player and remote players).
+    pub third_person_held: HashMap<u32, (crate::gun_fsm::item_state::GunItemState, bool)>,
+    /// Last seen local player third-person head yaw (rad) relative to body, for `arm_pose_transform`.
+    pub last_tp_head_yaw_rad: f32,
 }
 
 impl Default for ClientRenderState {
@@ -95,6 +124,7 @@ impl Default for ClientRenderState {
         Self {
             assets: ClientAssetStore::default(),
             baked_models: HashMap::new(),
+            baked_shell_models: HashMap::new(),
             failed_models: HashMap::new(),
             uploaded_hud_textures: HashSet::new(),
             failed_hud_textures: HashSet::new(),
@@ -104,19 +134,30 @@ impl Default for ClientRenderState {
             failed_gun_uv_textures: HashSet::new(),
             anim_fsm: GunAnimationStateContext::default(),
             recoil: RecoilController::default(),
+            sway: WeaponSwayController::default(),
             ads_dynamics: SecondOrderDynamics::new(4.5, 0.9, 0.0, 0.0),
             sound: SoundPlayManager::default(),
             tracers: TracerPool::default(),
             shells: ShellPool::default(),
+            hand_shells: HandShellPool::default(),
             bullet_holes: BulletHolePool::default(),
             dust: shells_decals::DustPool::default(),
+            world_fx: WorldMuzzleFx::default(),
+            pipeline_muzzle_flash: None,
+            pipeline_muzzle_smoke: None,
+            pipeline_bullet_hole: None,
             hit_marker: HitMarkerState::default(),
             last_held_gun: None,
             last_held_ammo: 0,
             putting_away: None,
+            put_away_until_ms: 0,
             pending_draw_gun: None,
             is_aiming: false,
             muzzle_flash_until_ms: 0,
+            muzzle_light_until_ms: 0,
+            last_world_fov_deg: 70.0,
+            last_shell_poses: Vec::new(),
+            last_depth_scale: first_person::VIEWMODEL_DEPTH_SCALE,
             last_tick_ms: 0,
             last_render_instant: None,
             elapsed_s: 0.0,
@@ -129,6 +170,12 @@ impl Default for ClientRenderState {
             last_dt: 0.016,
             last_player_pos: None,
             walk_dist: 0.0,
+            last_vertical_vel: 0.0,
+            last_on_ground: true,
+            last_draw_switch_ms: 0,
+            pending_draw_packet: false,
+            third_person_held: HashMap::new(),
+            last_tp_head_yaw_rad: 0.0,
         }
     }
 }
@@ -230,7 +277,7 @@ impl ClientRenderState {
     }
 
     /// Updates walking inputs from the local player's movement since the last tick.
-    pub fn set_movement_env(&mut self, pos: [f64; 3], keys: [bool; 5]) {
+    pub fn set_movement_env(&mut self, pos: [f64; 3], keys: [bool; 5], is_sprinting_entity: bool) {
         let [w, a, s, d, sprint_key] = keys;
         let (dx, dz) = match self.last_player_pos {
             Some(p) => (pos[0] - p[0], pos[2] - p[2]),
@@ -238,6 +285,8 @@ impl ClientRenderState {
         };
         let dy = self.last_player_pos.map(|p| pos[1] - p[1]).unwrap_or(0.0);
         self.last_player_pos = Some(pos);
+        self.last_vertical_vel = (dy as f32).clamp(-1.5, 1.5);
+        self.last_on_ground = dy.abs() < 0.02;
         let speed = (dx * dx + dz * dz).sqrt();
         self.walk_dist += speed;
         let env = &mut self.anim_fsm.env;
@@ -246,15 +295,94 @@ impl ClientRenderState {
         env.input_down = s;
         env.input_left = a;
         env.input_right = d;
-        env.on_ground = dy.abs() < 0.02;
+        env.on_ground = self.last_on_ground;
+        let sprinting = !self.is_aiming
+            && (is_sprinting_entity || (sprint_key && w && speed > 0.15) || (w && speed > 0.24));
         let kind = if speed < 0.01 {
             "idle"
-        } else if sprint_key && w && speed > 0.15 {
+        } else if sprinting {
             "run"
         } else {
             "walk"
         };
         self.anim_fsm.set_movement(kind);
+    }
+
+    /// Resolves the mod's custom WGSL render pipelines (`tacz:muzzle_flash`, `tacz:muzzle_smoke`,
+    /// `tacz:bullet_hole`) during `client_setup` and after every `client_resources_reloaded`.
+    pub fn resolve_render_pipelines(&mut self, host: &dyn ClientHost) {
+        let resolve = |id_str: &str| -> Option<RenderPipelineRef> {
+            let ident = Identifier::parse(id_str).ok()?;
+            match host.render_assets().render_pipeline(&ident) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    log::warn!("[tacz] render pipeline '{id_str}' unavailable: {e:?}");
+                    None
+                }
+            }
+        };
+        self.pipeline_muzzle_flash = resolve("tacz:muzzle_flash");
+        self.pipeline_muzzle_smoke = resolve("tacz:muzzle_smoke");
+        self.pipeline_bullet_hole = resolve("tacz:bullet_hole");
+    }
+
+    /// Lazily loads and bakes a 3D shell casing model (`geo_models/shell/*.json`).
+    pub fn get_or_bake_shell_model(&mut self, model_id: &ResourceId) -> Option<Arc<BakedGeoModel>> {
+        if let Some(cached) = self.baked_shell_models.get(model_id) {
+            return cached.clone();
+        }
+        let baked = self
+            .assets
+            .read_geo_json(model_id)
+            .and_then(|json| parse_bedrock_geo(&json).ok())
+            .map(|geo| Arc::new(bake_model(&geo)));
+        self.baked_shell_models.insert(model_id.clone(), baked.clone());
+        baked
+    }
+
+    /// Resets all client render/animation state when leaving a world / returning to menu.
+    pub fn reset_session(&mut self, host: Option<&dyn ClientHost>) {
+        self.sound.stop_interruptible(host);
+        self.anim_fsm.reset();
+        self.putting_away = None;
+        self.pending_draw_gun = None;
+        self.put_away_until_ms = 0;
+        self.last_held_gun = None;
+        self.is_aiming = false;
+        self.muzzle_flash_until_ms = 0;
+        self.muzzle_light_until_ms = 0;
+        self.recoil.reset();
+        self.sway.reset();
+        self.ads_dynamics = SecondOrderDynamics::new(4.5, 0.9, 0.0, 0.0);
+        self.fx.clear();
+        self.world_fx.clear();
+        self.hand_shells.clear();
+        self.last_shell_poses.clear();
+        self.last_player_pos = None;
+        self.last_render_instant = None;
+        self.last_draw_switch_ms = 0;
+        self.pending_draw_packet = false;
+        self.third_person_held.clear();
+        self.last_tp_head_yaw_rad = 0.0;
+    }
+
+    /// Clears active weapon animations/sounds when the local player dies.
+    pub fn clear_held_on_death(&mut self, host: Option<&dyn ClientHost>) {
+        self.sound.stop_interruptible(host);
+        self.anim_fsm.reset();
+        self.putting_away = None;
+        self.pending_draw_gun = None;
+        self.put_away_until_ms = 0;
+        self.last_held_gun = None;
+        self.is_aiming = false;
+        self.muzzle_light_until_ms = 0;
+        self.recoil.reset();
+        self.sway.reset();
+        self.pending_draw_packet = false;
+        self.fx.clear();
+        self.world_fx.clear();
+        self.hand_shells.clear();
+        self.last_shell_poses.clear();
     }
     pub fn ensure_assets_loaded(&mut self, tacz_dir: &Path) {
         if !self.assets.loaded {
@@ -398,6 +526,9 @@ impl ClientRenderState {
     ) {
         self.last_held_gun = Some(gun_id.clone());
         self.sound.stop_interruptible(host);
+        if let Some(gd) = store.get_gun_data(gun_id) {
+            self.anim_fsm.env.put_away_time = gd.put_away_time.max(0.0) as f64;
+        }
 
         let Some(disp) = self.assets.resolve_gun_display(store, gun_id).cloned() else {
             log::warn!("[tacz] switch_held_gun: display not found for '{}'", gun_id);
@@ -432,6 +563,14 @@ impl ClientRenderState {
         let scripts = self.assets.scripts.clone();
         self.anim_fsm.attach_state_machine(&scripts, &entry, &params);
         self.anim_fsm.trigger_draw();
+        // Immediately snapshot `draw` at t=0.0 so the very first render frame shows the draw pose
+        // instead of flashing static `idle` for one or more frames before the next tick.
+        let _ = self.anim_fsm.tick(0.0);
+        self.last_draw_switch_ms = now_millis();
+        self.last_render_instant = Some(Instant::now());
+        self.recoil.reset();
+        self.sway.reset();
+        self.last_shell_poses.clear();
     }
 
     /// Advances animations, ADS spring dynamics, recoil, and idle sway on every render frame
@@ -453,12 +592,35 @@ impl ClientRenderState {
 
         self.elapsed_s += dt_s;
         self.last_dt = dt_s;
+        if self.is_aiming && self.anim_fsm.is_inspecting() {
+            self.anim_fsm.interrupt_inspect_for_aim();
+            self.sound.stop_interruptible(host);
+        }
         self.anim_fsm.env.aiming = self.is_aiming;
         self.anim_fsm.env.aim_progress = self.ads_dynamics.value().clamp(0.0, 1.0) as f64;
         self.anim_fsm.env.now_ms = now_millis() as f64;
         self.ads_dynamics
             .update(dt_s, if self.is_aiming { 1.0 } else { 0.0 });
         self.recoil.tick(dt_s);
+        self.hand_shells.tick(dt_s);
+        self.world_fx.tick(dt_s);
+
+        let (yaw_deg, pitch_deg) = host
+            .and_then(|h| h.local_player().and_then(|p| p.entity().rotation(h)))
+            .map(|r| (Some(r[0]), Some(r[1])))
+            .unwrap_or((None, None));
+        let strafe_input = (if self.anim_fsm.env.input_right { 1.0 } else { 0.0 })
+            - (if self.anim_fsm.env.input_left { 1.0 } else { 0.0 });
+        self.sway.update(
+            dt_s,
+            yaw_deg,
+            pitch_deg,
+            strafe_input,
+            self.last_vertical_vel,
+            self.last_on_ground,
+            self.elapsed_s,
+            self.ads_dynamics.value(),
+        );
 
         let anim_sounds = self.anim_fsm.tick(dt_s);
         if !anim_sounds.is_empty() {

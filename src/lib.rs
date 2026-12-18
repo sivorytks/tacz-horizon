@@ -15,21 +15,27 @@ pub mod runtime;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use mod_api::{
-    ItemStack, BlocksEvent, CameraShakeEvent, ClickInput, ClientClickInputEvent, ClientHost,
-    ClientTickPostEvent, ComputeFovEvent, Flow, GuiLayer, GuiLayerDrawEvent, GuiLayerPlacement,
-    GuiLayerPreEvent, Hand, Hooks, Identifier, InteractionKeyMappingTriggeredEvent, ItemKey,
-    ItemsEvent, RegisterGuiLayersEvent, Registrar, RegistrationContext, RenderHandEvent,
-    RenderLevelStage, RenderLevelStageEvent, ServerHost, ServerTickEvent, ServerTickPhase,
+    ArmPose, ArmPoseTransformEvent, BlocksEvent, CameraPoseEvent, CameraRollEvent, ClickInput,
+    ClientClickInputEvent, ClientHost, ClientResourcesReloadedEvent, ClientSetupEvent,
+    ClientTickPostEvent, ComputeFovEvent, CustomArmPose, Flow, GetArmPoseEvent, GuiLayer,
+    GuiLayerDrawEvent, GuiLayerPlacement, GuiLayerPreEvent, Hand, Hooks, Identifier,
+    InteractionKeyMappingTriggeredEvent, ItemKey, ItemStack, ItemsEvent, PipelineBlend,
+    RegisterGuiLayersEvent, RegisterRenderPipelinesEvent, Registrar, RegistrationContext,
+    RenderHandEvent, RenderLevelStage, RenderLevelStageEvent, RenderPipeline,
+    RenderPlayerPostEvent, ServerHost, ServerTickEvent, ServerTickPhase, WorldDepth,
 };
 
 use crate::client_render::camera::compute_gun_fov;
 use crate::client_render::crosshair::draw_crosshair_and_markers;
-use crate::client_render::dynamics::smooth_noise_1d;
 use crate::client_render::first_person::render_first_person_gun;
 use crate::client_render::hud::{
     GUN_HUD_LAYER_ID, GunHudDrawInput, draw_gun_hud, dynamic_hud_sprite_id,
 };
 use crate::client_render::now_millis;
+use crate::client_render::sway::WeaponSwayOutput;
+use crate::client_render::third_person::{
+    ThirdPersonGunPose, compute_third_person_arm_angles, render_third_person_gun,
+};
 use crate::gun_fsm::input::{
     ClientGunInputState, handle_client_click_input, handle_interaction_key_mapping_triggered,
     poll_client_keybinds, register_key_mappings,
@@ -43,6 +49,20 @@ use crate::network::handlers::{
 use crate::network::packets::ClientMessagePlayerDraw;
 use crate::runtime::TaczRuntime;
 
+/// The hand pass of Horizon renders with vanilla's fixed 70 degree hand FOV, independent of the
+/// world FOV setting, so the view model is scaled only by the gun's own `model_fov`.
+pub const HORIZON_HAND_FOV_DEG: f32 = 70.0;
+
+/// Scale that makes a gun authored for `model_fov` (`zoom_model_fov` while aiming) fill the
+/// fixed hand FOV the way TaCZ's per-gun item FOV does.
+pub fn hand_fov_scale(fovs: Option<(f32, f32)>, ads: f32) -> f32 {
+    let (hip, zoom) = fovs.unwrap_or((60.0, 60.0));
+    let ads = ads.clamp(0.0, 1.0);
+    let model_fov = (hip + (zoom - hip) * ads).clamp(25.0, 110.0);
+    ((HORIZON_HAND_FOV_DEG * 0.5).to_radians().tan() / (model_fov * 0.5).to_radians().tan())
+        .clamp(0.75, 2.0)
+}
+
 /// Mod identifier matching `horizon-mod.toml`.
 pub const MOD_ID: &str = "tacz";
 
@@ -55,6 +75,9 @@ pub struct TaczMod {
     gun_item_key: OnceLock<ItemKey>,
     ammo_item_key: OnceLock<ItemKey>,
     attachment_item_key: OnceLock<ItemKey>,
+    arm_pose_hold: OnceLock<CustomArmPose>,
+    arm_pose_aim: OnceLock<CustomArmPose>,
+    arm_pose_reload: OnceLock<CustomArmPose>,
     payloads: OnceLock<Arc<RegisteredPayloads>>,
     client_input: Mutex<ClientGunInputState>,
     runtime: Arc<TaczRuntime>,
@@ -127,6 +150,15 @@ impl Hooks for TaczMod {
         let registered = Arc::new(register_payloads_with_dispatcher(r, Some(dispatcher)));
         let _ = self.payloads.set(registered.clone());
         let _ = self.runtime.payloads.set(registered);
+        let _ = self
+            .arm_pose_hold
+            .set(r.register_arm_pose("tacz:gun_hold", true, true));
+        let _ = self
+            .arm_pose_aim
+            .set(r.register_arm_pose("tacz:gun_aim", true, true));
+        let _ = self
+            .arm_pose_reload
+            .set(r.register_arm_pose("tacz:gun_reload", true, true));
         register_key_mappings(r);
     }
 
@@ -139,6 +171,39 @@ impl Hooks for TaczMod {
             id: GUN_HUD_LAYER_ID.to_owned(),
             placement: GuiLayerPlacement::Above("minecraft:hotbar".to_owned()),
         });
+    }
+
+    fn register_render_pipelines(
+        &self,
+        _cx: &RegistrationContext,
+        event: &mut RegisterRenderPipelinesEvent<'_>,
+    ) {
+        for (id, blend) in [
+            ("tacz:muzzle_flash", PipelineBlend::Additive),
+            ("tacz:muzzle_smoke", PipelineBlend::Translucent),
+            ("tacz:bullet_hole", PipelineBlend::Translucent),
+        ] {
+            let ident = Identifier::parse(id).unwrap();
+            event.pipelines.push(
+                RenderPipeline::new(ident.clone(), ident, blend, WorldDepth::Tested).optional(),
+            );
+        }
+    }
+
+    fn client_setup(&self, host: &mut dyn ClientHost, _event: &mut ClientSetupEvent) {
+        if let Ok(mut cr) = self.runtime.client_render.lock() {
+            cr.resolve_render_pipelines(host);
+        }
+    }
+
+    fn client_resources_reloaded(
+        &self,
+        host: &mut dyn ClientHost,
+        _event: &mut ClientResourcesReloadedEvent,
+    ) {
+        if let Ok(mut cr) = self.runtime.client_render.lock() {
+            cr.resolve_render_pipelines(host);
+        }
     }
 
     fn build_creative_mode_tab_contents(
@@ -252,13 +317,61 @@ impl Hooks for TaczMod {
             let _ = self.runtime.store.reload_from_dir(&tacz_dir, &ver);
         }
         let store = self.runtime.store.load_full();
+        let Some(player) = host.local_player() else {
+            if let Ok(mut input) = self.client_input.lock() {
+                input.is_aiming = false;
+                input.was_attack_down = false;
+                input.is_crawling = false;
+                input.use_up_streak = 0;
+            }
+            if let Ok(mut cr) = self.runtime.client_render.lock() {
+                cr.reset_session(Some(host));
+            }
+            return;
+        };
+        if host
+            .living(player.entity())
+            .and_then(|l| l.health(host))
+            .is_some_and(|hp| hp <= 0.0)
+        {
+            if let Ok(mut input) = self.client_input.lock() {
+                input.is_aiming = false;
+                input.was_attack_down = false;
+            }
+            if let Ok(mut cr) = self.runtime.client_render.lock() {
+                cr.clear_held_on_death(Some(host));
+            }
+            return;
+        }
+        if !host.playing() {
+            let was_aiming = if let Ok(mut input) = self.client_input.lock() {
+                let prev = input.is_aiming;
+                input.is_aiming = false;
+                input.was_attack_down = false;
+                input.use_up_streak = 0;
+                prev
+            } else {
+                false
+            };
+            if was_aiming && let Some(net) = self.payloads.get() {
+                let _ = net.c2s_aim.send(
+                    host,
+                    &crate::network::packets::ClientMessagePlayerAim { is_aim: false },
+                );
+            }
+            if let Ok(mut cr) = self.runtime.client_render.lock() {
+                cr.is_aiming = false;
+                cr.last_render_instant = None;
+            }
+            return;
+        }
+
         let held = self.held_gun_item_state(host);
 
         // Upload gunpack `slot` textures for every gun/ammo stack the player carries.
-        if let (Some(gun_key), Some(ammo_key), Some(player)) = (
+        if let (Some(gun_key), Some(ammo_key)) = (
             self.gun_item_key.get().copied(),
             self.ammo_item_key.get().copied(),
-            host.local_player(),
         ) {
             let stacks = player.inventory(&*host).unwrap_or_default();
             if let Ok(mut cr) = self.runtime.client_render.lock() {
@@ -297,10 +410,12 @@ impl Hooks for TaczMod {
 
             if cr.putting_away.is_some() {
                 cr.pending_draw_gun = held.as_ref().map(|h| h.gun_id.clone());
-                if cr.anim_fsm.state == crate::client_render::anim_fsm::GunAnimState::PutAway
-                    && cr.anim_fsm.runner.finished
-                {
+                let put_away_done = now_millis() >= cr.put_away_until_ms
+                    || cr.anim_fsm.state != crate::client_render::anim_fsm::GunAnimState::PutAway
+                    || cr.anim_fsm.runner.finished;
+                if put_away_done {
                     cr.putting_away = None;
+                    cr.put_away_until_ms = 0;
                     if let Some(next_gun) = cr.pending_draw_gun.take() {
                         cr.switch_held_gun(Some(host), &store, &next_gun);
                         cr.ensure_gun_uv_texture_uploaded(host, &store, &next_gun);
@@ -310,18 +425,28 @@ impl Hooks for TaczMod {
                     } else {
                         cr.last_held_gun = None;
                         cr.is_aiming = false;
+                        cr.anim_fsm.reset();
                     }
                 }
             } else if let Some(ref item) = held {
-                if cr.last_held_gun.as_ref() != Some(&item.gun_id) {
+                if cr.pending_draw_packet {
+                    cr.pending_draw_packet = false;
+                    cr.ensure_gun_uv_texture_uploaded(host, &store, &item.gun_id);
+                    if let Some(net) = self.payloads.get() {
+                        let _ = net.c2s_draw.send(host, &ClientMessagePlayerDraw { slot: 0 });
+                    }
+                } else if cr.last_held_gun.as_ref() != Some(&item.gun_id) {
                     cr.anim_fsm.put_away_limit_s = cr
                         .last_held_gun
                         .as_ref()
                         .and_then(|g| store.get_gun_data(g))
                         .map(|g| g.put_away_time);
+                    cr.sound.stop_interruptible(Some(host));
                     if let Some(old_gun) = cr.last_held_gun.clone()
                         && cr.anim_fsm.trigger_put_away()
                     {
+                        let pa_s = cr.anim_fsm.put_away_limit_s.unwrap_or(0.4).max(0.05);
+                        cr.put_away_until_ms = now_millis() + (pa_s * 1000.0).round() as i64;
                         cr.putting_away = Some((
                             old_gun,
                             cr.active_gun_uv_sprite.clone(),
@@ -397,8 +522,15 @@ impl Hooks for TaczMod {
                         }
                     }
                 }
-                if inspect_pressed {
-                    let is_empty = item.ammo_count == 0;
+                if inspect_pressed
+                    && !cr.is_aiming
+                    && cr.ads_dynamics.value() < 0.99
+                    && cr.anim_fsm.can_start_inspect()
+                {
+                    let is_empty = match store.get_gun_data(&item.gun_id).map(|g| g.bolt) {
+                        Some(crate::gunpack::gun_data::BoltType::OpenBolt) => item.ammo_count == 0,
+                        _ => !item.has_bullet_in_barrel && item.ammo_count == 0,
+                    };
                     cr.anim_fsm.trigger_inspect(is_empty);
                     let disp = cr.assets.resolve_gun_display(&store, &item.gun_id).cloned();
                     let key = if is_empty { "inspect_empty" } else { "inspect" };
@@ -413,14 +545,33 @@ impl Hooks for TaczMod {
                     );
                 }
             } else {
+                if cr.last_held_gun.is_some()
+                    && let Some(net) = self.payloads.get()
+                {
+                    if cr.anim_fsm.is_reloading() {
+                        let _ = net.c2s_cancel_reload.send(
+                            host,
+                            &crate::network::packets::ClientMessageCancelReload,
+                        );
+                    }
+                    if cr.is_aiming {
+                        let _ = net.c2s_aim.send(
+                            host,
+                            &crate::network::packets::ClientMessagePlayerAim { is_aim: false },
+                        );
+                    }
+                }
                 cr.anim_fsm.put_away_limit_s = cr
                     .last_held_gun
                     .as_ref()
                     .and_then(|g| store.get_gun_data(g))
                     .map(|g| g.put_away_time);
+                cr.sound.stop_interruptible(Some(host));
                 if let Some(old_gun) = cr.last_held_gun.clone()
                     && cr.anim_fsm.trigger_put_away()
                 {
+                    let pa_s = cr.anim_fsm.put_away_limit_s.unwrap_or(0.4).max(0.05);
+                    cr.put_away_until_ms = now_millis() + (pa_s * 1000.0).round() as i64;
                     cr.putting_away = Some((
                         old_gun,
                         cr.active_gun_uv_sprite.clone(),
@@ -431,12 +582,14 @@ impl Hooks for TaczMod {
                 } else {
                     cr.last_held_gun = None;
                     cr.is_aiming = false;
+                    cr.anim_fsm.reset();
                 }
             }
             if let Some(ref item) = held {
                 if let Some(gd) = store.get_gun_data(&item.gun_id) {
                     let max_ammo = effective_max_ammo(gd, item, Some(&store));
                     cr.set_held_item_env(item, max_ammo);
+                    cr.anim_fsm.env.put_away_time = gd.put_away_time.max(0.0) as f64;
                 }
                 cr.upload_fx_textures(host);
                 if let Some(player) = host.local_player()
@@ -449,10 +602,21 @@ impl Hooks for TaczMod {
                         host.is_key_down("key.keyboard.d"),
                         host.is_key_down("key.keyboard.left.control"),
                     ];
-                    cr.set_movement_env([pos[0], pos[1], pos[2]], keys);
+                    let is_sprinting = player.entity().is_sprinting(host).unwrap_or(false);
+                    cr.set_movement_env([pos[0], pos[1], pos[2]], keys, is_sprinting);
                 }
             }
             cr.tick(Some(host), &store, now_millis());
+            // Apply real aim-moving camera recoil (1:1 with TaCZ `CameraSetupEvent.applyCameraRecoil`)
+            // via `set_local_rotation` so both single-shot kick/recovery and sustained full-auto
+            // climb move the actual player look angles smoothly without Distortion Effects scaling.
+            let (dp, dy) = cr.recoil.take_tick_delta();
+            if (dp.abs() > 1e-4 || dy.abs() > 1e-4)
+                && held.is_some()
+                && let Some(rot) = player.entity().rotation(host)
+            {
+                let _ = host.set_local_rotation(rot[0] - dy, (rot[1] - dp).clamp(-90.0, 90.0));
+            }
         }
     }
 
@@ -471,9 +635,13 @@ impl Hooks for TaczMod {
             if event.render.hand == Hand::Off {
                 return Flow::Cancel;
             }
-            cr.advance_render_frame(Some(host), &store);
-            if cr.anim_fsm.state == crate::client_render::anim_fsm::GunAnimState::PutAway
-                && !cr.anim_fsm.runner.finished
+            if host.playing() {
+                cr.advance_render_frame(Some(host), &store);
+            }
+            let still_putting_away = now_millis() < cr.put_away_until_ms
+                && cr.anim_fsm.state == crate::client_render::anim_fsm::GunAnimState::PutAway
+                && !cr.anim_fsm.runner.finished;
+            if still_putting_away
                 && let Some(baked) = cr.get_or_bake_gun_model(&store, &put_gun_id).cloned()
             {
                 render_first_person_gun(
@@ -482,17 +650,29 @@ impl Hooks for TaczMod {
                     &cr.anim_fsm,
                     put_sprite.as_deref(),
                     0.0,
+                    1.2,
                     0.0,
                     0.0,
-                    [0.0, 0.0],
+                    WeaponSwayOutput::default(),
                     false,
+                    0.0,
                     put_ammo,
                     arm_skin.as_ref().map(|(s, slim)| (s.as_str(), *slim)),
                     None,
+                    hand_fov_scale(
+                        cr.assets
+                            .resolve_gun_display(&store, &put_gun_id)
+                            .map(|d| (d.model_fov, d.zoom_model_fov)),
+                        0.0,
+                    ),
                 );
                 return Flow::Cancel;
             }
-            return Flow::Continue;
+            return if cr.pending_draw_gun.is_some() || self.holding_gun_item(host) {
+                Flow::Cancel
+            } else {
+                Flow::Continue
+            };
         }
 
         let Some(item) = self.held_gun_item_state(host) else {
@@ -506,31 +686,70 @@ impl Hooks for TaczMod {
         if event.render.hand == Hand::Off {
             return Flow::Cancel;
         }
-        cr.advance_render_frame(Some(host), &store);
+        // Trigger `draw` immediately before the very first frame renders when switching onto a gun
+        // slot, avoiding any 1-frame..0.5s static `idle` flash before `client_tick_post` runs.
+        if cr.last_held_gun.as_ref() != Some(&item.gun_id) {
+            if let Some(gd) = store.get_gun_data(&item.gun_id) {
+                let max_ammo = effective_max_ammo(gd, &item, Some(&store));
+                cr.set_held_item_env(&item, max_ammo);
+                cr.anim_fsm.env.put_away_time = gd.put_away_time.max(0.0) as f64;
+            }
+            cr.switch_held_gun(Some(host), &store, &item.gun_id);
+            cr.pending_draw_packet = true;
+            cr.is_aiming = false;
+        } else if host.playing() {
+            cr.advance_render_frame(Some(host), &store);
+        }
         let ads = cr.ads_dynamics.value();
         let kick = cr.recoil.visual_kick;
         let pitch = cr.recoil.visual_pitch;
-        let sway = [
-            smooth_noise_1d(cr.elapsed_s * 1.1) * 0.004,
-            smooth_noise_1d(cr.elapsed_s * 0.9 + 17.0) * 0.004,
-        ];
-        let renew_flash = cr
-            .assets
-            .resolve_gun_display(&store, &item.gun_id)
+        let sway = cr.sway.current();
+        let gun_disp = cr.assets.resolve_gun_display(&store, &item.gun_id).cloned();
+        let ads_zoom = item
+            .attachments
+            .get(&crate::gunpack::item_data::AttachmentType::Scope)
+            .and_then(|att| {
+                let idx = store.attachments_index.get(&att.attachment_id)?;
+                let disp = cr.assets.attachment_displays.get(&idx.display)?;
+                let z_idx = (att.zoom_number as usize).min(disp.zoom.len().saturating_sub(1));
+                disp.zoom.get(z_idx).copied().filter(|z| *z > 1.0)
+            })
+            .unwrap_or_else(|| gun_disp.as_ref().map(|d| d.iron_zoom).unwrap_or(1.2));
+        let silenced = item
+            .attachments
+            .get(&crate::gunpack::item_data::AttachmentType::Muzzle)
+            .is_some_and(|att| {
+                let id = att.attachment_id.path().to_ascii_lowercase();
+                id.contains("silence") || id.contains("suppress")
+            });
+        let renew_flash = gun_disp
+            .as_ref()
             .and_then(|d| d.muzzle_flash.as_ref())
             .is_some_and(|m| m.flash_type.as_deref() == Some("renew"));
-        // `renew` flashes are particle effects, not the geometry quad.
-        let flash = !renew_flash && now_millis() <= cr.muzzle_flash_until_ms;
+        let has_world_flash_pipeline = cr.pipeline_muzzle_flash.is_some();
+        // Legacy hand-pass flash quad only if neither `renew` nor our additive WGSL pipeline is active.
+        let flash = !silenced
+            && !renew_flash
+            && !has_world_flash_pipeline
+            && now_millis() <= cr.muzzle_flash_until_ms;
+        let muzzle_light_intensity = if silenced {
+            0.0
+        } else {
+            ((cr.muzzle_light_until_ms - now_millis()) as f32 / 55.0).clamp(0.0, 1.0)
+        };
         let ammo = item.ammo_count;
         let gun_sprite = cr.active_gun_uv_sprite.clone();
-        let flash_tex: Option<(String, f32)> = cr
-            .assets
-            .resolve_gun_display(&store, &item.gun_id)
+        let flash_tex: Option<(String, f32)> = gun_disp
+            .as_ref()
             .and_then(|d| d.muzzle_flash.as_ref())
             .and_then(|m| {
                 let id = dynamic_hud_sprite_id(m.texture.as_ref()?);
                 cr.uploaded_hud_textures.contains(&id).then_some((id, m.scale))
             });
+        let fov_scale = hand_fov_scale(
+            gun_disp.as_ref().map(|d| (d.model_fov, d.zoom_model_fov)),
+            ads,
+        );
         if let Some(baked) = cr.get_or_bake_gun_model(&store, &item.gun_id).cloned() {
             let muzzle = render_first_person_gun(
                 event.draw,
@@ -538,24 +757,125 @@ impl Hooks for TaczMod {
                 &cr.anim_fsm,
                 gun_sprite.as_deref(),
                 ads,
+                ads_zoom,
                 kick,
                 pitch,
                 sway,
                 flash,
+                muzzle_light_intensity,
                 ammo,
                 arm_skin.as_ref().map(|(s, slim)| (s.as_str(), *slim)),
                 flash_tex.as_ref().map(|(s, scale)| (s.as_str(), *scale)),
+                fov_scale,
             );
             cr.last_muzzle_view = muzzle.muzzle;
             cr.last_shell_view = muzzle.shell;
-            // Muzzle flash and smoke particles from the gunpack's particle definitions.
-            cr.ensure_fx_defs();
+            cr.last_shell_poses = muzzle.shell_poses.clone();
+            cr.last_depth_scale = muzzle.depth_scale;
+
+            // Drain Lua `context:popShellFrom(idx)` events and spawn 3D casings in hand space
+            // (1:1 with TaCZ `ShellRender` — respects bolt/pump timing and `gun_disp.shell == None`).
+            let mut shell_events = std::mem::take(&mut cr.anim_fsm.shell_events);
+            if shell_events.is_empty() && cr.fx_pending_shot && cr.anim_fsm.sm.0.is_none() {
+                shell_events.push(0);
+            }
+            if !shell_events.is_empty()
+                && let Some(shell_cfg) = gun_disp.as_ref().and_then(|d| d.shell.clone())
+            {
+                let ammo_disp = store
+                    .get_gun_data(&item.gun_id)
+                    .and_then(|g| store.ammo_index.get(&g.ammo))
+                    .and_then(|i| cr.assets.ammo_displays.get(&i.display).cloned());
+                let model_id = ammo_disp
+                    .as_ref()
+                    .and_then(|a| a.shell.as_ref())
+                    .and_then(|s| s.model.clone())
+                    .or_else(|| shell_cfg.model.clone());
+                let shell_model = model_id
+                    .as_ref()
+                    .and_then(|mid| cr.get_or_bake_shell_model(mid));
+                let tex_id = ammo_disp
+                    .as_ref()
+                    .and_then(|a| a.shell.as_ref())
+                    .and_then(|s| s.texture.clone())
+                    .or_else(|| shell_cfg.texture.clone());
+                let color = tex_id
+                    .and_then(|t| cr.assets.get_texture(&t).map(crate::runtime::average_rgb))
+                    .unwrap_or(0xD4AF37);
+                for raw_idx in shell_events {
+                    let idx = raw_idx.max(0) as usize;
+                    let pose = muzzle
+                        .shell_poses
+                        .get(idx)
+                        .and_then(|p| *p)
+                        .or_else(|| muzzle.shell_poses.first().and_then(|p| *p))
+                        .unwrap_or([
+                            1.0, 0.0, 0.0, 0.0,
+                            0.0, 1.0, 0.0, 0.0,
+                            0.0, 0.0, 1.0, 0.0,
+                            0.18 * muzzle.depth_scale,
+                            -0.08 * muzzle.depth_scale,
+                            -0.45 * muzzle.depth_scale,
+                            1.0,
+                        ]);
+                    cr.hand_shells.spawn(pose, &shell_cfg, color, shell_model.clone());
+                }
+            }
+            cr.hand_shells.draw(event.draw, muzzle.depth_scale);
+
+            // World-space additive muzzle flash & soft rising detached smoke (rendered in `AfterLevel`).
+            let dt = cr.last_dt;
+            cr.fx.tick(dt);
             if cr.fx_pending_shot {
                 cr.fx_pending_shot = false;
-                if renew_flash && let Some(m) = muzzle.muzzle {
-                    let md = cr
-                        .assets
-                        .resolve_gun_display(&store, &item.gun_id)
+                if let Some(m) = muzzle.muzzle
+                    && let Some(player) = host.local_player()
+                    && let (Some(pos), Some(rot)) =
+                        (player.entity().position(host), player.entity().rotation(host))
+                {
+                    let eye = player.entity().eye_height(host).unwrap_or(1.62);
+                    let origin = [pos[0], pos[1] + eye, pos[2]];
+                    let yaw = (rot[0] as f64).to_radians();
+                    let pitch_r = (rot[1] as f64).to_radians();
+                    let fwd = [
+                        -yaw.sin() * pitch_r.cos(),
+                        -pitch_r.sin(),
+                        yaw.cos() * pitch_r.cos(),
+                    ];
+                    let right = [-yaw.cos(), 0.0, -yaw.sin()];
+                    let mut up = [
+                        right[1] * fwd[2] - right[2] * fwd[1],
+                        right[2] * fwd[0] - right[0] * fwd[2],
+                        right[0] * fwd[1] - right[1] * fwd[0],
+                    ];
+                    if up[1] < 0.0 {
+                        up = [-up[0], -up[1], -up[2]];
+                    }
+                    // Map 70° hand-FOV muzzle offset into the current world FOV (TaCZ tan-ratio trick).
+                    let k = ((cr.last_world_fov_deg * 0.5).to_radians().tan()
+                        / (HORIZON_HAND_FOV_DEG * 0.5).to_radians().tan()) as f64;
+                    let sx = m[0] as f64 * k;
+                    let sy = m[1] as f64 * k;
+                    let sz = -(m[2] as f64) + 0.08;
+                    let muzzle_world = [
+                        origin[0] + right[0] * sx + up[0] * sy + fwd[0] * sz,
+                        origin[1] + right[1] * sx + up[1] * sy + fwd[1] * sz,
+                        origin[2] + right[2] * sx + up[2] * sy + fwd[2] * sz,
+                    ];
+                    cr.world_fx.emit_shot(
+                        muzzle_world,
+                        right,
+                        up,
+                        fwd,
+                        gun_disp.as_ref().and_then(|d| d.muzzle_flash.as_ref()),
+                        silenced,
+                    );
+                }
+                // Fallback hand-pass Snowstorm particles only if our WGSL pipelines are unavailable.
+                if !has_world_flash_pipeline && renew_flash && !silenced && let Some(m) = muzzle.muzzle {
+                    cr.ensure_fx_defs();
+                    let md = gun_disp
+                        .as_ref()
                         .and_then(|d| d.muzzle_flash.clone())
                         .unwrap_or_default();
                     let mut vars = std::collections::HashMap::new();
@@ -570,8 +890,6 @@ impl Hooks for TaczMod {
                     }
                 }
             }
-            let dt = cr.last_dt;
-            cr.fx.tick(dt);
             if !cr.fx.is_empty() {
                 let bb = cr.fx.billboards();
                 crate::client_render::first_person::draw_particles(event.draw, &bb, &cr.fx.defs, &cr.fx_sprites);
@@ -584,58 +902,285 @@ impl Hooks for TaczMod {
 
     fn compute_fov(&self, host: &dyn ClientHost, event: &mut ComputeFovEvent) {
         let Some(item) = self.held_gun_item_state(host) else {
+            if let Ok(mut cr) = self.runtime.client_render.lock() {
+                cr.last_world_fov_deg = event.degrees;
+            }
             return;
         };
         let store = self.runtime.store.load_full();
-        let Ok(cr) = self.runtime.client_render.lock() else {
+        let Ok(mut cr) = self.runtime.client_render.lock() else {
             return;
         };
         let ads = cr.ads_dynamics.value();
-        let iron_zoom = cr
-            .assets
-            .resolve_gun_display(&store, &item.gun_id)
-            .map(|d| d.iron_zoom)
-            .unwrap_or(1.2);
-        event.degrees = compute_gun_fov(event.degrees, iron_zoom, ads);
+        let scope_zoom = item
+            .attachments
+            .get(&crate::gunpack::item_data::AttachmentType::Scope)
+            .and_then(|att| {
+                let idx = store.attachments_index.get(&att.attachment_id)?;
+                let disp = cr.assets.attachment_displays.get(&idx.display)?;
+                let z_idx = (att.zoom_number as usize).min(disp.zoom.len().saturating_sub(1));
+                disp.zoom.get(z_idx).copied().filter(|z| *z > 1.0)
+            });
+        let zoom = scope_zoom.unwrap_or_else(|| {
+            cr.assets
+                .resolve_gun_display(&store, &item.gun_id)
+                .map(|d| d.iron_zoom)
+                .unwrap_or(1.2)
+        });
+        event.degrees = compute_gun_fov(event.degrees, zoom, ads);
+        cr.last_world_fov_deg = event.degrees;
     }
 
-    fn camera_shake(&self, host: &dyn ClientHost, event: &mut CameraShakeEvent<'_>) {
-        if self.held_gun_item_state(host).is_none() {
-            return;
+    fn get_arm_pose(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut GetArmPoseEvent<'_>,
+    ) -> Option<ArmPose> {
+        let gun_key = *self.gun_item_key.get()?;
+        if event.hand != Hand::Main || event.stack.item() != gun_key {
+            return None;
         }
+        let item = GunItemState::read_from_stack(event.stack)?;
+        let is_local = host
+            .local_player()
+            .is_some_and(|p| p.entity().id() == event.entity_id);
+        let (is_aiming, is_reloading) = if let Ok(mut cr) = self.runtime.client_render.lock() {
+            cr.third_person_held
+                .insert(event.entity_id, (item, event.humanoid.main_arm_left));
+            if is_local {
+                (cr.is_aiming || cr.ads_dynamics.value() > 0.35, cr.anim_fsm.is_reloading())
+            } else {
+                (false, false)
+            }
+        } else {
+            (false, false)
+        };
+        let pose = if is_reloading {
+            self.arm_pose_reload.get().copied()
+        } else if is_aiming {
+            self.arm_pose_aim.get().copied()
+        } else {
+            self.arm_pose_hold.get().copied()
+        };
+        pose.map(ArmPose::Custom)
+    }
+
+    fn arm_pose_transform(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ArmPoseTransformEvent<'_>,
+    ) {
+        let pose_kind = if Some(event.pose) == self.arm_pose_reload.get().copied() {
+            ThirdPersonGunPose::Reload
+        } else if Some(event.pose) == self.arm_pose_aim.get().copied() {
+            ThirdPersonGunPose::Aim
+        } else if Some(event.pose) == self.arm_pose_hold.get().copied() {
+            ThirdPersonGunPose::Hold
+        } else {
+            return;
+        };
+
+        let store = self.runtime.store.load_full();
+        let is_pistol = event
+            .humanoid
+            .main_hand
+            .and_then(GunItemState::read_from_stack)
+            .map(|st| {
+                let cid = store
+                    .normalize_gun_id(&st.gun_id)
+                    .unwrap_or(st.gun_id);
+                store
+                    .guns_index
+                    .get(&cid)
+                    .is_some_and(|idx| idx.gun_type.eq_ignore_ascii_case("pistol"))
+            })
+            .unwrap_or(false);
+
+        let pitch_rad = host
+            .local_player()
+            .and_then(|p| p.entity().rotation(host))
+            .map(|rot| rot[1].to_radians())
+            .unwrap_or(0.0);
+
+        let (head_yaw_rad, reload_phase) = self
+            .runtime
+            .client_render
+            .lock()
+            .map(|cr| (cr.last_tp_head_yaw_rad, (cr.elapsed_s * 1.2).fract()))
+            .unwrap_or((0.0, 0.0));
+
+        let (right, left) = compute_third_person_arm_angles(
+            head_yaw_rad,
+            pitch_rad,
+            pose_kind,
+            is_pistol,
+            event.humanoid.main_arm_left,
+            reload_phase,
+        );
+        event.angles.right = right;
+        event.angles.left = left;
+    }
+
+    fn render_player_post(&self, host: &dyn ClientHost, event: &mut RenderPlayerPostEvent<'_>) {
+        let Some(parts) = event.parts else {
+            return;
+        };
+        let store = self.runtime.store.load_full();
+        let Ok(mut cr) = self.runtime.client_render.lock() else {
+            return;
+        };
+        if event.who.local {
+            cr.last_tp_head_yaw_rad = event.player.head_yaw.to_radians();
+        }
+        let (item, main_arm_left) = if event.who.local {
+            let Some(st) = self.held_gun_item_state(host) else {
+                cr.third_person_held.remove(&event.player.id);
+                return;
+            };
+            let left = cr
+                .third_person_held
+                .get(&event.player.id)
+                .map(|(_, l)| *l)
+                .unwrap_or(false);
+            (st, left)
+        } else if let Some((st, left)) = cr.third_person_held.get(&event.player.id).cloned() {
+            (st, left)
+        } else {
+            return;
+        };
+
+        let tp_scale = cr
+            .assets
+            .resolve_gun_display(&store, &item.gun_id)
+            .map(|d| d.transform.scale.thirdperson)
+            .unwrap_or([0.6, 0.6, 0.6]);
+        let gun_sprite = if event.who.local {
+            cr.active_gun_uv_sprite.clone()
+        } else {
+            None
+        };
+        let is_reloading = event.who.local && cr.anim_fsm.is_reloading();
+        let Some(baked) = cr.get_or_bake_gun_model(&store, &item.gun_id).cloned() else {
+            return;
+        };
+        render_third_person_gun(
+            event.draw,
+            &baked,
+            gun_sprite.as_deref(),
+            tp_scale,
+            parts,
+            main_arm_left,
+            item.ammo_count,
+            is_reloading,
+        );
+    }
+
+    fn camera_pose(&self, host: &dyn ClientHost, event: &mut CameraPoseEvent<'_>) {
+        let Some(item) = self.held_gun_item_state(host) else {
+            return;
+        };
+        let store = self.runtime.store.load_full();
         if let Ok(cr) = self.runtime.client_render.lock() {
-            event.shake.pitch += cr.recoil.current_pitch_offset;
-            event.shake.yaw += cr.recoil.current_yaw_offset;
+            let ads = cr.ads_dynamics.value().clamp(0.0, 1.0);
+            let zoom = cr
+                .assets
+                .resolve_gun_display(&store, &item.gun_id)
+                .map(|d| d.iron_zoom)
+                .unwrap_or(1.2);
+            let ads_scale = ((1.0 - ads) + ads / zoom.max(1.0).sqrt()).clamp(0.25, 1.0);
+            let cam_rot = cr.anim_fsm.sample_bone("camera").rotation;
+            let (sub_dp, sub_dy) = cr.recoil.subtick_visual_offset();
+            event.pitch = (event.pitch + sub_dp + cam_rot[0] * ads_scale).clamp(-90.0, 90.0);
+            event.yaw += sub_dy + cam_rot[1] * ads_scale;
+        }
+    }
+
+    fn camera_roll(&self, host: &dyn ClientHost, event: &mut CameraRollEvent) {
+        let Some(item) = self.held_gun_item_state(host) else {
+            return;
+        };
+        let store = self.runtime.store.load_full();
+        if let Ok(cr) = self.runtime.client_render.lock() {
+            let ads = cr.ads_dynamics.value().clamp(0.0, 1.0);
+            let zoom = cr
+                .assets
+                .resolve_gun_display(&store, &item.gun_id)
+                .map(|d| d.iron_zoom)
+                .unwrap_or(1.2);
+            let ads_scale = ((1.0 - ads) + ads / zoom.max(1.0).sqrt()).clamp(0.25, 1.0);
+            let cam_rot = cr.anim_fsm.sample_bone("camera").rotation;
+            // TaCZ `CameraRotateListener` negates roll relative to Bedrock Z rotation.
+            event.roll += -cam_rot[2] * ads_scale;
         }
     }
 
     fn render_level_stage(&self, host: &dyn ClientHost, event: &mut RenderLevelStageEvent<'_>) {
-        if event.stage != RenderLevelStage::AfterTranslucentBlocks {
+        let camera_basis = || -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+            let player = host.local_player()?;
+            let rot = player.entity().rotation(host)?;
+            let yaw = (rot[0] as f64).to_radians();
+            let pitch = (rot[1] as f64).to_radians();
+            let fwd = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
+            let right = [-yaw.cos(), 0.0, -yaw.sin()];
+            let up = [
+                right[1] * fwd[2] - right[2] * fwd[1],
+                right[2] * fwd[0] - right[0] * fwd[2],
+                right[0] * fwd[1] - right[1] * fwd[0],
+            ];
+            let up = if up[1] < 0.0 { [-up[0], -up[1], -up[2]] } else { up };
+            Some((right, up, fwd))
+        };
+
+        if event.stage == RenderLevelStage::AfterTranslucentBlocks {
+            if let Ok(cr) = self.runtime.client_render.lock() {
+                cr.tracers.draw(event.draw);
+                let mut quads = cr.shells.quads();
+                let mut holes_drawn_by_pipeline = false;
+                if let Some(pipe) = cr.pipeline_bullet_hole
+                    && !cr.bullet_holes.holes.is_empty()
+                {
+                    let pquads = cr.bullet_holes.pipeline_quads();
+                    if event.draw.pipeline_quads(pipe, &pquads).is_ok() {
+                        holes_drawn_by_pipeline = true;
+                    }
+                }
+                if !holes_drawn_by_pipeline {
+                    quads.extend(cr.bullet_holes.quads());
+                }
+                if !cr.dust.puffs.is_empty()
+                    && let Some((right, up, _fwd)) = camera_basis()
+                {
+                    quads.extend(cr.dust.quads(right, up));
+                }
+                if !quads.is_empty() {
+                    let _ = event.draw.quads(&quads);
+                }
+            }
             return;
         }
-        if let Ok(cr) = self.runtime.client_render.lock() {
-            cr.tracers.draw(event.draw);
-            // One quad submission per view: shells and bullet holes together.
-            let mut quads = cr.shells.quads();
-            quads.extend(cr.bullet_holes.quads());
-            if !cr.dust.puffs.is_empty()
-                && let Some(player) = host.local_player()
-                && let Some(rot) = player.entity().rotation(host)
-            {
-                let yaw = (rot[0] as f64).to_radians();
-                let pitch = (rot[1] as f64).to_radians();
-                let fwd = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
-                let right = [-yaw.cos(), 0.0, -yaw.sin()];
-                let up = [
-                    right[1] * fwd[2] - right[2] * fwd[1],
-                    right[2] * fwd[0] - right[0] * fwd[2],
-                    right[0] * fwd[1] - right[1] * fwd[0],
-                ];
-                let up = if up[1] < 0.0 { [-up[0], -up[1], -up[2]] } else { up };
-                quads.extend(cr.dust.quads(right, up));
+
+        if event.stage == RenderLevelStage::AfterLevel
+            && let Ok(cr) = self.runtime.client_render.lock()
+            && !cr.world_fx.is_empty()
+            && let Some((right, up, fwd)) = camera_basis()
+        {
+            let smoke_pquads = cr.world_fx.smoke_pipeline_quads(right, up);
+            if !smoke_pquads.is_empty() {
+                let drew_smoke = cr
+                    .pipeline_muzzle_smoke
+                    .is_some_and(|pipe| event.draw.pipeline_quads(pipe, &smoke_pquads).is_ok());
+                if !drew_smoke {
+                    let fallback = cr.world_fx.smoke_fallback_quads(right, up);
+                    if !fallback.is_empty() {
+                        let _ = event.draw.quads(&fallback);
+                    }
+                }
             }
-            if !quads.is_empty() {
-                let _ = event.draw.quads(&quads);
+            let flash_pquads = cr.world_fx.flash_pipeline_quads(right, up, fwd);
+            if !flash_pquads.is_empty()
+                && let Some(pipe) = cr.pipeline_muzzle_flash
+            {
+                let _ = event.draw.pipeline_quads(pipe, &flash_pquads);
             }
         }
     }
@@ -656,7 +1201,7 @@ impl Hooks for TaczMod {
             draw_crosshair_and_markers(
                 event.draw,
                 now_millis(),
-                cr.is_aiming,
+                cr.is_aiming || cr.anim_fsm.hide_crosshair,
                 show_crosshair,
                 4.0 + cr.recoil.visual_kick * 6.0,
                 &cr.hit_marker,

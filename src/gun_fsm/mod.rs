@@ -9,3 +9,4 @@ pub mod reload_bolt;
 pub mod service;
 pub mod shoot;
 pub mod shooter_state;
+pub mod speed_modifier;

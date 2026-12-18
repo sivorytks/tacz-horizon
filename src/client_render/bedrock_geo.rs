@@ -95,6 +95,12 @@ pub struct BakedGeoModel {
     pub idle_view: Option<([f32; 3], [f32; 3])>,
     /// `(horizon_pivot_blocks, bedrock_rotation_deg)` for `iron_view`.
     pub iron_view: Option<([f32; 3], [f32; 3])>,
+    /// Horizon-space pivot (blocks) of the `thirdperson_hand` locator: the point of the model that
+    /// sits in the player's hand when it is drawn from the outside.
+    pub thirdperson_hand: Option<[f32; 3]>,
+    /// Index of the `magazine` bone, cloned inside `additional_magazine` during reload/inspect
+    /// (matching TaCZ `BedrockGunModel.renderAdditionalMagazine`).
+    pub magazine_bone_idx: Option<usize>,
 }
 
 /// Converts Bedrock texel coordinates (`+X` left, `+Y` up, `+Z` back, 16 texels = 1 block)
@@ -376,25 +382,73 @@ pub fn bake_model(model: &BedrockGeoModel) -> BakedGeoModel {
 
     let mut idle_view = None;
     let mut iron_view = None;
+    let mut thirdperson_hand = None;
+    let mut magazine_bone_idx = None;
     let mut bones = Vec::with_capacity(model.bones.len());
 
-    for bone in &model.bones {
+    // Helper: accumulate ancestor bind rotations onto a view locator's pivot & Euler rotation
+    // (matching TaCZ `getPositioningNodeInverse`).
+    let resolve_view = |start_idx: usize| -> ([f32; 3], [f32; 3]) {
+        let b = &model.bones[start_idx];
+        let mut pos = to_horizon_pos(b.pivot);
+        let mut rot = b.rotation;
+        let mut cur_parent = b.parent.as_deref();
+        let mut depth = 0;
+        while let Some(pname) = cur_parent
+            && depth < 16
+        {
+            depth += 1;
+            let Some(&pidx) = name_to_idx.get(pname) else {
+                break;
+            };
+            let pb = &model.bones[pidx];
+            if pb.rotation != [0.0, 0.0, 0.0] {
+                pos = rotate_bedrock_zyx_horizon(pos, to_horizon_pos(pb.pivot), pb.rotation);
+                rot = [
+                    rot[0] + pb.rotation[0],
+                    rot[1] + pb.rotation[1],
+                    rot[2] + pb.rotation[2],
+                ];
+            }
+            cur_parent = pb.parent.as_deref();
+        }
+        (pos, rot)
+    };
+
+    for (bone_idx, bone) in model.bones.iter().enumerate() {
+        if bone.name.eq_ignore_ascii_case("thirdperson_hand") {
+            thirdperson_hand = Some(to_horizon_pos(bone.pivot));
+        }
+        if bone.name.eq_ignore_ascii_case("magazine") {
+            magazine_bone_idx = Some(bone_idx);
+        }
         if bone.name.eq_ignore_ascii_case("idle_view") {
-            idle_view = Some((to_horizon_pos(bone.pivot), bone.rotation));
+            idle_view = Some(resolve_view(bone_idx));
         } else if bone.name.eq_ignore_ascii_case("iron_view") {
-            iron_view = Some((to_horizon_pos(bone.pivot), bone.rotation));
+            iron_view = Some(resolve_view(bone_idx));
         }
 
         let is_left_hand = bone.name.eq_ignore_ascii_case("lefthand_pos");
         let is_right_hand = bone.name.eq_ignore_ascii_case("righthand_pos");
 
         let mut faces = Vec::new();
+        struct PriorFace {
+            unit_normal: [f32; 3],
+            plane_d: f32,
+            aabb_min: [f32; 3],
+            aabb_max: [f32; 3],
+            cube_idx: usize,
+        }
+        let mut prev_faces: Vec<PriorFace> = Vec::new();
         for (cube_idx, cube) in bone.cubes.iter().enumerate() {
             let [ox, oy, oz] = cube.origin;
             let [w, h, d] = cube.size;
             let inf = cube.inflate;
-            let (x0, y0, z0) = (ox - inf, oy - inf, oz - inf);
-            let (x1, y1, z1) = (ox + w + inf, oy + h + inf, oz + d + inf);
+            let (ax0, ax1) = if w >= 0.0 { (ox, ox + w) } else { (ox + w, ox) };
+            let (ay0, ay1) = if h >= 0.0 { (oy, oy + h) } else { (oy + h, oy) };
+            let (az0, az1) = if d >= 0.0 { (oz, oz + d) } else { (oz + d, oz) };
+            let (x0, y0, z0) = (ax0 - inf, ay0 - inf, az0 - inf);
+            let (x1, y1, z1) = (ax1 + inf, ay1 + inf, az1 + inf);
 
             let mut corners = [
                 to_horizon_pos([x0, y0, z0]), // 0: min
@@ -471,26 +525,81 @@ pub fn bake_model(model: &BedrockGeoModel) -> BakedGeoModel {
                     corners[idxs[2]],
                     corners[idxs[3]],
                 ];
-                // Coplanar faces of different cubes of one bone: the original shows the earlier cube
-                // (e.g. a flush dark insert must not cover the receiver's texture), so sink later
-                // cubes' faces a hair inward, deeper for each later cube.
-                if cube_idx > 0 {
-                    let e1 = [quad[1][0] - quad[0][0], quad[1][1] - quad[0][1], quad[1][2] - quad[0][2]];
-                    let e2 = [quad[2][0] - quad[0][0], quad[2][1] - quad[0][1], quad[2][2] - quad[0][2]];
-                    let n = [
-                        e1[1] * e2[2] - e1[2] * e2[1],
-                        e1[2] * e2[0] - e1[0] * e2[2],
-                        e1[0] * e2[1] - e1[1] * e2[0],
-                    ];
-                    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-                    if len > 1e-9 {
-                        let d = -(cube_idx.min(100) as f32) * 0.00008 / len;
-                        for c in &mut quad {
-                            c[0] += n[0] * d;
-                            c[1] += n[1] * d;
-                            c[2] += n[2] * d;
+                // Targeted, thickness-clamped coplanar tie-breaker: only sink faces of later cubes
+                // that are actually coplanar and overlapping with an earlier cube's face in the
+                // same bone (so flush dark inserts stay behind receiver faces without inverting
+                // thin cubes or breaking symmetric left/right geometry).
+                let e1 = [
+                    quad[1][0] - quad[0][0],
+                    quad[1][1] - quad[0][1],
+                    quad[1][2] - quad[0][2],
+                ];
+                let e2 = [
+                    quad[2][0] - quad[0][0],
+                    quad[2][1] - quad[0][1],
+                    quad[2][2] - quad[0][2],
+                ];
+                let raw_n = [
+                    e1[1] * e2[2] - e1[2] * e2[1],
+                    e1[2] * e2[0] - e1[0] * e2[2],
+                    e1[0] * e2[1] - e1[1] * e2[0],
+                ];
+                let len = (raw_n[0] * raw_n[0] + raw_n[1] * raw_n[1] + raw_n[2] * raw_n[2]).sqrt();
+                if len > 1e-9 {
+                    let n = [raw_n[0] / len, raw_n[1] / len, raw_n[2] / len];
+                    let plane_d = n[0] * quad[0][0] + n[1] * quad[0][1] + n[2] * quad[0][2];
+                    let mut fmin = [f32::INFINITY; 3];
+                    let mut fmax = [f32::NEG_INFINITY; 3];
+                    for c in &quad {
+                        for i in 0..3 {
+                            fmin[i] = fmin[i].min(c[i]);
+                            fmax[i] = fmax[i].max(c[i]);
                         }
                     }
+                    if cube_idx > 0 {
+                        let overlap_count = prev_faces
+                            .iter()
+                            .filter(|prev| {
+                                prev.cube_idx < cube_idx
+                                    && (n[0] * prev.unit_normal[0]
+                                        + n[1] * prev.unit_normal[1]
+                                        + n[2] * prev.unit_normal[2])
+                                        > 0.999
+                                    && (plane_d - prev.plane_d).abs() < 1e-4
+                                    && fmin[0] <= prev.aabb_max[0] + 1e-4
+                                    && prev.aabb_min[0] <= fmax[0] + 1e-4
+                                    && fmin[1] <= prev.aabb_max[1] + 1e-4
+                                    && prev.aabb_min[1] <= fmax[1] + 1e-4
+                                    && fmin[2] <= prev.aabb_max[2] + 1e-4
+                                    && prev.aabb_min[2] <= fmax[2] + 1e-4
+                            })
+                            .count();
+                        if overlap_count > 0 {
+                            let axis_thickness = match face_name {
+                                "north" | "south" => (z1 - z0).abs() / 16.0,
+                                "east" | "west" => (x1 - x0).abs() / 16.0,
+                                "up" | "down" => (y1 - y0).abs() / 16.0,
+                                _ => 0.0,
+                            };
+                            let raw_sink = (overlap_count.min(8) as f32) * 0.00002;
+                            let max_safe = (axis_thickness * 0.15).max(0.0);
+                            let sink = raw_sink.min(max_safe);
+                            if sink > 0.0 {
+                                for c in &mut quad {
+                                    c[0] -= n[0] * sink;
+                                    c[1] -= n[1] * sink;
+                                    c[2] -= n[2] * sink;
+                                }
+                            }
+                        }
+                    }
+                    prev_faces.push(PriorFace {
+                        unit_normal: n,
+                        plane_d,
+                        aabb_min: fmin,
+                        aabb_max: fmax,
+                        cube_idx,
+                    });
                 }
                 faces.push(BakedFace {
                     corners: quad,
@@ -529,6 +638,8 @@ pub fn bake_model(model: &BedrockGeoModel) -> BakedGeoModel {
         root_bones,
         idle_view,
         iron_view,
+        thirdperson_hand,
+        magazine_bone_idx,
     }
 }
 
@@ -682,5 +793,98 @@ mod tests {
         // Bedrock rotation [-90, 0, 0] pitches +Z toward -Y
         let rotated = rotate_bedrock_zyx_horizon([0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [-90.0, 0.0, 0.0]);
         assert!(rotated[1] < -0.99 && rotated[2].abs() < 1e-4);
+    }
+
+    #[test]
+    fn eighty_thin_cubes_never_invert_inside_out() {
+        let cubes: Vec<BedrockCube> = (0..80)
+            .map(|_| BedrockCube {
+                origin: [0.0, 0.0, 0.0],
+                size: [0.25, 0.25, 0.08],
+                pivot: None,
+                rotation: None,
+                inflate: 0.0,
+                mirror: false,
+                uv: BedrockUv::Box([0.0, 0.0]),
+            })
+            .collect();
+        let geo = BedrockGeoModel {
+            identifier: "geometry.thin_stack".to_owned(),
+            texture_width: 64.0,
+            texture_height: 64.0,
+            bones: vec![BedrockBone {
+                name: "receiver".to_owned(),
+                parent: None,
+                pivot: [0.0; 3],
+                rotation: [0.0; 3],
+                cubes,
+            }],
+        };
+        let baked = bake_model(&geo);
+        let faces = &baked.bones[0].faces;
+        assert_eq!(faces.len(), 80 * 6);
+        for i in 0..80 {
+            let north = &faces[i * 6];
+            let south = &faces[i * 6 + 1];
+            assert_eq!(north.dir, "north");
+            assert_eq!(south.dir, "south");
+            assert!(
+                south.corners[0][2] > north.corners[0][2],
+                "cube {i} inverted: south.z={} <= north.z={}",
+                south.corners[0][2],
+                north.corners[0][2]
+            );
+        }
+        // Coplanar tie-breaker still nudges cube 1's south face behind cube 0's south face.
+        assert!(faces[6 + 1].corners[0][2] < faces[1].corners[0][2]);
+    }
+
+    #[test]
+    fn negative_size_cube_produces_strictly_outward_normals() {
+        let geo = BedrockGeoModel {
+            identifier: "geometry.neg_cube".to_owned(),
+            texture_width: 64.0,
+            texture_height: 64.0,
+            bones: vec![BedrockBone {
+                name: "body".to_owned(),
+                parent: None,
+                pivot: [0.0; 3],
+                rotation: [0.0; 3],
+                cubes: vec![BedrockCube {
+                    origin: [0.0, 0.0, 0.0],
+                    size: [-1.0, 2.0, 2.0],
+                    pivot: None,
+                    rotation: None,
+                    inflate: 0.0,
+                    mirror: false,
+                    uv: BedrockUv::Box([0.0, 0.0]),
+                }],
+            }],
+        };
+        let baked = bake_model(&geo);
+        assert_eq!(baked.bones[0].faces.len(), 6);
+        let expected_normals = [
+            [0.0, 0.0, -1.0], // north
+            [0.0, 0.0, 1.0],  // south
+            [-1.0, 0.0, 0.0], // east
+            [1.0, 0.0, 0.0],  // west
+            [0.0, 1.0, 0.0],  // up
+            [0.0, -1.0, 0.0], // down
+        ];
+        for (face, exp) in baked.bones[0].faces.iter().zip(expected_normals.iter()) {
+            let n = cross(
+                sub(face.corners[1], face.corners[0]),
+                sub(face.corners[2], face.corners[0]),
+            );
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            assert!(len > 1e-6);
+            let n = [n[0] / len, n[1] / len, n[2] / len];
+            let dot = n[0] * exp[0] + n[1] * exp[1] + n[2] * exp[2];
+            assert!(
+                dot > 0.999,
+                "face {} normal {n:?} did not match outward {exp:?}",
+                face.dir
+            );
+        }
     }
 }

@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::anim_sm::{AnimSm, SmEnv, TrackOut};
 use super::animation::{
-    AnimLoopMode, BedrockAnimation, BedrockAnimationFile, BoneTransform, ObjectAnimationRunner,
-    ease_out_cubic, lerp3, sample_anim_bone,
+    AnimLoopMode, BedrockAnimation, BedrockAnimationFile, BoneChannelSamples, BoneTransform,
+    ObjectAnimationRunner, ease_out_quartic, lerp3, sample_anim_bone_channels,
+    slerp_euler_zyx_deg,
 };
 use crate::gunpack::ResourceId;
 
@@ -123,42 +124,98 @@ impl GunAnimationStateContext {
             .or_else(|| self.fallback_clips.as_ref().and_then(|f| f.animations.get(name)))
     }
 
-    /// Pose of `bone` from the Lua tracks: later non-blending tracks replace earlier ones,
-    /// blending tracks (walk, run, shoot kick) are added on top.
+    /// Pose of `bone` from the Lua tracks: later non-blending tracks override earlier ones
+    /// per-channel (`position`, `rotation`, `scale` independently), while blending tracks
+    /// (walk, run, shoot kick) are added on top.
     fn sm_sample_bone(&self, bone: &str) -> BoneTransform {
+        self.sm_sample_bone_with_ads(bone, None)
+    }
+
+    fn sm_sample_bone_with_ads(&self, bone: &str, ads_dampen: Option<f32>) -> BoneTransform {
         let mut result = BoneTransform::default();
         let mut add = BoneTransform::default();
+        let blend_scale = ads_dampen.map(|ads| 1.0 - ads.clamp(0.0, 1.0) * 0.92);
+
         for t in &self.tracks {
-            let Some(cur) = self.clip(&t.name) else { continue };
-            let has_cur = cur.bones.contains_key(bone);
-            let cur_tf = sample_anim_bone(cur, bone, t.time);
-            let mut tf = None;
-            if t.trans_dur > 0.0 && !t.prev_name.is_empty() {
-                let prev = self.clip(&t.prev_name);
-                let has_prev = prev.is_some_and(|p| p.bones.contains_key(bone));
-                if has_cur || has_prev {
-                    let prev_tf = prev
-                        .map(|p| sample_anim_bone(p, bone, t.prev_time))
-                        .unwrap_or_default();
-                    let a = ease_out_cubic(t.trans_t / t.trans_dur);
-                    tf = Some(BoneTransform {
-                        position: lerp3(prev_tf.position, cur_tf.position, a),
-                        rotation: lerp3(prev_tf.rotation, cur_tf.rotation, a),
-                        scale: lerp3(prev_tf.scale, cur_tf.scale, a),
-                    });
-                }
-            } else if has_cur {
-                tf = Some(cur_tf);
-            }
-            let Some(tf) = tf else { continue };
-            if t.blending {
-                for i in 0..3 {
-                    add.position[i] += tf.position[i];
-                    add.rotation[i] += tf.rotation[i];
-                    add.scale[i] *= tf.scale[i];
+            let cur_ch = self
+                .clip(&t.name)
+                .map(|c| sample_anim_bone_channels(c, bone, t.time))
+                .unwrap_or_default();
+
+            let (base_pos, base_rot, base_scale) = if t.blending {
+                ([0.0; 3], [0.0; 3], [1.0, 1.0, 1.0])
+            } else {
+                (result.position, result.rotation, result.scale)
+            };
+
+            let eff = if t.trans_dur > 0.0 && !t.prev_name.is_empty() {
+                let prev_ch = self
+                    .clip(&t.prev_name)
+                    .map(|p| sample_anim_bone_channels(p, bone, t.prev_time))
+                    .unwrap_or_default();
+                let a = ease_out_quartic(t.trans_t / t.trans_dur);
+                let blend_vec = |prev: Option<[f32; 3]>, cur: Option<[f32; 3]>, base: [f32; 3]| {
+                    match (prev, cur) {
+                        (None, None) => None,
+                        (Some(p), Some(c)) => Some(lerp3(p, c, a)),
+                        (Some(p), None) => Some(lerp3(p, base, a)),
+                        (None, Some(c)) => Some(lerp3(base, c, a)),
+                    }
+                };
+                let blend_rot = |prev: Option<[f32; 3]>, cur: Option<[f32; 3]>, base: [f32; 3]| {
+                    match (prev, cur) {
+                        (None, None) => None,
+                        (Some(p), Some(c)) => Some(slerp_euler_zyx_deg(p, c, a)),
+                        (Some(p), None) => Some(slerp_euler_zyx_deg(p, base, a)),
+                        (None, Some(c)) => Some(slerp_euler_zyx_deg(base, c, a)),
+                    }
+                };
+                BoneChannelSamples {
+                    position: blend_vec(prev_ch.position, cur_ch.position, base_pos),
+                    rotation: blend_rot(prev_ch.rotation, cur_ch.rotation, base_rot),
+                    scale: blend_vec(prev_ch.scale, cur_ch.scale, base_scale),
                 }
             } else {
-                result = tf;
+                cur_ch
+            };
+
+            if t.blending {
+                let weight = match (ads_dampen, blend_scale) {
+                    (Some(ads), Some(bs)) => {
+                        // Keep shoot kick crisp while dampening idle/walk sway strongly during ADS.
+                        if t.name.starts_with("shoot") {
+                            1.0 - ads.clamp(0.0, 1.0) * 0.45
+                        } else {
+                            bs
+                        }
+                    }
+                    _ => 1.0,
+                };
+                if let Some(p) = eff.position {
+                    for i in 0..3 {
+                        add.position[i] += p[i] * weight;
+                    }
+                }
+                if let Some(r) = eff.rotation {
+                    for i in 0..3 {
+                        add.rotation[i] += r[i] * weight;
+                    }
+                }
+                if let Some(s) = eff.scale {
+                    for i in 0..3 {
+                        add.scale[i] *= 1.0 + (s[i] - 1.0) * weight;
+                    }
+                }
+            } else {
+                if let Some(p) = eff.position {
+                    result.position = p;
+                }
+                if let Some(r) = eff.rotation {
+                    result.rotation = r;
+                }
+                if let Some(s) = eff.scale {
+                    result.scale = s;
+                }
             }
         }
         for i in 0..3 {
@@ -232,13 +289,22 @@ impl GunAnimationStateContext {
         if self.state != GunAnimState::PutAway || state == GunAnimState::PutAway {
             self.state = state;
         }
-        let put_away_done = self
+        let put_away_track = self
             .tracks
             .iter()
-            .any(|t| t.name == "put_away" && t.time >= t.length - 1e-3);
+            .find(|t| t.name.starts_with("put_away"));
+        let put_away_done = match put_away_track {
+            Some(t) => t.time >= t.length - 1e-3,
+            None => true,
+        };
         if self.state == GunAnimState::PutAway {
             self.runner.finished = put_away_done;
         }
+        self.env.reload_state = match self.state {
+            GunAnimState::ReloadTactical => 1,
+            GunAnimState::ReloadEmpty => 3,
+            _ => 0,
+        };
     }
 
     pub fn set_clips(
@@ -266,6 +332,55 @@ impl GunAnimationStateContext {
             self.state,
             GunAnimState::ReloadEmpty | GunAnimState::ReloadTactical
         )
+    }
+
+    pub fn is_inspecting(&self) -> bool {
+        matches!(
+            self.state,
+            GunAnimState::Inspect | GunAnimState::InspectEmpty
+        )
+    }
+
+    /// Returns `true` when starting an inspect animation is permitted (only from Idle, matching TaCZ `clientStateLock`).
+    pub fn can_start_inspect(&self) -> bool {
+        self.state == GunAnimState::Idle
+    }
+
+    /// Interrupts an active inspect animation when the player starts aiming (ADS).
+    pub fn interrupt_inspect_for_aim(&mut self) -> bool {
+        if !self.is_inspecting() {
+            return false;
+        }
+        self.hide_crosshair = false;
+        if let Some(sm) = self.sm.0.as_mut() {
+            if self.env.aim_progress <= 0.0 {
+                self.env.aim_progress = 0.01;
+            }
+            sm.set_env(&self.env);
+            let _ = sm.trigger("aim_interrupt");
+            self.state = GunAnimState::Idle;
+            return true;
+        }
+        self.play_idle();
+        true
+    }
+
+    /// Triggers fire-mode selector animation (`INPUT_FIRE_SELECT`), interrupting inspect if supported by the script.
+    pub fn trigger_fire_select(&mut self) {
+        let _ = self.sm_trigger("fire_select");
+    }
+
+    /// Clears all running animations/tracks (e.g. on player death or leaving the world).
+    pub fn reset(&mut self) {
+        self.state = GunAnimState::Idle;
+        self.runner = ObjectAnimationRunner::default();
+        self.sm = SmSlot(None);
+        self.tracks.clear();
+        self.sound_marks.clear();
+        self.shell_events.clear();
+        self.hide_crosshair = false;
+        self.last_move.clear();
+        self.env.reload_state = 0;
     }
 
     fn find_clip(&self, candidates: &[&str]) -> Option<(String, super::animation::BedrockAnimation)> {
@@ -308,7 +423,16 @@ impl GunAnimationStateContext {
     /// Starts the `put_away` clip when holstering or switching away from a firearm.
     /// Returns `true` if a `put_away` clip exists and was started.
     pub fn trigger_put_away(&mut self) -> bool {
-        if self.sm.0.is_some() {
+        if let Some(limit) = self.put_away_limit_s
+            && limit <= 0.01
+        {
+            return false;
+        }
+        if let Some(sm) = self.sm.0.as_mut() {
+            if let Some(limit) = self.put_away_limit_s {
+                self.env.put_away_time = limit as f64;
+            }
+            sm.set_env(&self.env);
             self.state = GunAnimState::PutAway;
             self.runner.finished = false;
             return self.sm_trigger("put_away");
@@ -443,6 +567,30 @@ impl GunAnimationStateContext {
         }
         self.runner.sample_bone(bone_name)
     }
+
+    /// Returns `true` if any currently active animation track defines keyframes for `bone_name`.
+    pub fn has_bone_anim(&self, bone_name: &str) -> bool {
+        if self.sm.0.is_some() {
+            return self
+                .tracks
+                .iter()
+                .any(|t| self.clip(&t.name).is_some_and(|c| c.bones.contains_key(bone_name)));
+        }
+        self.runner
+            .current
+            .as_ref()
+            .is_some_and(|c| c.bones.contains_key(bone_name))
+    }
+
+    /// Samples only the non-blending (main) pose vs blending (walk/idle/shoot) pose separately
+    /// for `root` so ADS constraint dampening can stabilize idle/walk bobbing without disturbing
+    /// reload, draw, or inspect poses.
+    pub fn sample_bone_with_ads_constraint(&self, bone_name: &str, ads: f32) -> BoneTransform {
+        if self.sm.0.is_none() || !bone_name.eq_ignore_ascii_case("root") || ads <= 0.001 {
+            return self.sample_bone(bone_name);
+        }
+        self.sm_sample_bone_with_ads(bone_name, Some(ads))
+    }
 }
 
 #[cfg(test)]
@@ -529,5 +677,79 @@ mod tests {
         fsm.tick(0.5);
         assert_eq!(fsm.state, GunAnimState::PutAway);
         assert!(fsm.runner.finished);
+    }
+
+    #[test]
+    fn higher_track_with_rotation_only_preserves_base_track_position_and_scale() {
+        let anims = parse_bedrock_animations(
+            r#"{
+                "format_version": "1.8.0",
+                "animations": {
+                    "static_idle": {
+                        "loop": true,
+                        "bones": {
+                            "slide": {
+                                "position": [1, 2, 3],
+                                "rotation": [0, 10, 0],
+                                "scale": [0.5, 0.75, 1.25]
+                            }
+                        }
+                    },
+                    "rot_only": {
+                        "animation_length": 0.5,
+                        "bones": {
+                            "slide": {
+                                "rotation": [0, 50, 0]
+                            }
+                        }
+                    },
+                    "pos_prev": {
+                        "animation_length": 0.5,
+                        "bones": {
+                            "slide": {
+                                "position": [11, 2, 3],
+                                "rotation": [0, 10, 0]
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut fsm = GunAnimationStateContext::default();
+        fsm.set_clips(anims, None);
+        fsm.tracks = vec![
+            TrackOut {
+                line: 0,
+                idx: 0,
+                name: "static_idle".to_owned(),
+                blending: false,
+                ..Default::default()
+            },
+            TrackOut {
+                line: 1,
+                idx: 0,
+                name: "rot_only".to_owned(),
+                blending: false,
+                ..Default::default()
+            },
+        ];
+
+        let tf = fsm.sm_sample_bone("slide");
+        assert_eq!(tf.position, [1.0, 2.0, 3.0]);
+        assert_eq!(tf.scale, [0.5, 0.75, 1.25]);
+        assert_eq!(tf.rotation, [0.0, 50.0, 0.0]);
+
+        // Cross-fade from `pos_prev` (position=[11,2,3], rotation=[0,10,0]) to `rot_only`
+        // (no position, rotation=[0,50,0]) at half duration uses ease_out_quartic(0.5)=0.9375:
+        // position blends smoothly back toward BASE_TRACK [1,2,3], scale stays [0.5,0.75,1.25].
+        fsm.tracks[1].prev_name = "pos_prev".to_owned();
+        fsm.tracks[1].trans_dur = 0.2;
+        fsm.tracks[1].trans_t = 0.1;
+        let mid = fsm.sm_sample_bone("slide");
+        let a = ease_out_quartic(0.5);
+        assert!((mid.position[0] - (11.0 + (1.0 - 11.0) * a)).abs() < 1e-4);
+        assert!((mid.rotation[1] - (10.0 + (50.0 - 10.0) * a)).abs() < 1e-3);
+        assert_eq!(mid.scale, [0.5, 0.75, 1.25]);
     }
 }

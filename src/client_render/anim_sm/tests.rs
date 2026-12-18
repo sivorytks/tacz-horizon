@@ -146,3 +146,138 @@ fn debug_one_gun() {
         }
     }
 }
+
+#[test]
+fn inspect_interruptions_and_edge_cases() {
+    use crate::client_render::anim_fsm::{GunAnimState, GunAnimationStateContext};
+    let dir = Path::new(REF);
+    if !dir.is_dir() {
+        return;
+    }
+    let store = GunPackStore::load_from_dir(dir, &Version::parse("1.21.1").unwrap()).unwrap();
+    let mut assets = ClientAssetStore::default();
+    assets.load_from_dir(dir);
+    let scripts = load_scripts(dir);
+
+    let make_ctx = |gun_str: &str, assets: &mut ClientAssetStore| -> GunAnimationStateContext {
+        let gun_id = ResourceId::parse(gun_str).unwrap();
+        let disp = assets.resolve_gun_display(&store, &gun_id).cloned().unwrap();
+        let clips = disp
+            .animation
+            .as_ref()
+            .and_then(|id| assets.read_animation_json(id))
+            .and_then(|txt| parse_bedrock_animations(&txt).ok())
+            .unwrap_or_default();
+        let fallback = disp
+            .use_default_animation
+            .as_deref()
+            .and_then(|kind| {
+                let s = if kind == "pistol" { "tacz:pistol_default" } else { "tacz:rifle_default" };
+                ResourceId::parse(s).ok()
+            })
+            .and_then(|id| assets.read_animation_json(&id))
+            .and_then(|txt| parse_bedrock_animations(&txt).ok());
+        let mut ctx = GunAnimationStateContext::default();
+        ctx.set_clips(clips, fallback);
+        let entry = disp
+            .state_machine
+            .clone()
+            .unwrap_or_else(|| ResourceId::parse("tacz:default_state_machine").unwrap());
+        let params = disp.state_machine_param.clone().unwrap_or_default();
+        assert!(ctx.attach_state_machine(&scripts, &entry, &params));
+        ctx.env.fire_mode = 1;
+        ctx.env.ammo = 15;
+        ctx.env.max_ammo = 30;
+        ctx.env.bullet_in_barrel = true;
+        ctx.env.has_ammo_to_consume = true;
+        ctx.env.put_away_time = 0.4;
+        ctx.env.on_ground = true;
+        ctx.trigger_draw();
+        for _ in 0..40 {
+            ctx.tick(1.0 / 30.0);
+        }
+        ctx
+    };
+
+    for gun in ["tacz:ak47", "tacz:glock_17", "tacz:m4a1"] {
+        // 1. draw -> inspect -> put_away: put_away track must survive inspect.exit() and finish.
+        let mut ctx = make_ctx(gun, &mut assets);
+        ctx.trigger_inspect(false);
+        ctx.tick(0.05);
+        assert!(ctx.is_inspecting(), "{gun} should enter inspect");
+        assert!(ctx.hide_crosshair, "{gun} should hide crosshair during inspect");
+        ctx.put_away_limit_s = Some(0.4);
+        assert!(ctx.trigger_put_away(), "{gun} trigger_put_away failed");
+        ctx.tick(0.01);
+        assert_eq!(ctx.state, GunAnimState::PutAway, "{gun} must be PutAway");
+        assert!(
+            ctx.tracks.iter().any(|t| t.name.starts_with("put_away")),
+            "{gun} put_away track was wiped by inspect.exit(): {:?}",
+            ctx.tracks
+        );
+        for _ in 0..25 {
+            ctx.tick(1.0 / 30.0);
+        }
+        assert!(ctx.runner.finished, "{gun} put_away did not finish");
+        assert!(!ctx.hide_crosshair, "{gun} crosshair still hidden after put_away");
+
+        // 2. draw -> inspect -> reload: reload track must survive inspect.exit().
+        let mut ctx = make_ctx(gun, &mut assets);
+        ctx.trigger_inspect(false);
+        ctx.tick(0.05);
+        ctx.trigger_reload(false);
+        ctx.tick(0.02);
+        assert!(
+            ctx.tracks.iter().any(|t| t.name.starts_with("reload")),
+            "{gun} reload track was wiped: {:?}",
+            ctx.tracks
+        );
+        assert!(!ctx.hide_crosshair, "{gun} crosshair hidden during reload");
+
+        // 3. draw -> inspect -> shoot: stops inspect & restores crosshair.
+        let mut ctx = make_ctx(gun, &mut assets);
+        ctx.trigger_inspect(false);
+        ctx.tick(0.05);
+        ctx.trigger_shoot();
+        ctx.tick(0.02);
+        assert!(!ctx.is_inspecting(), "{gun} shoot must interrupt inspect");
+        assert!(!ctx.hide_crosshair, "{gun} shoot must restore crosshair");
+
+        // 4. draw -> inspect -> aim_interrupt: stops inspect & restores crosshair.
+        let mut ctx = make_ctx(gun, &mut assets);
+        ctx.trigger_inspect(false);
+        ctx.tick(0.05);
+        assert!(ctx.interrupt_inspect_for_aim());
+        ctx.tick(0.02);
+        assert!(!ctx.is_inspecting(), "{gun} aim must interrupt inspect");
+        assert!(!ctx.hide_crosshair, "{gun} aim must restore crosshair");
+
+        // 5. draw -> inspect -> fire_select (AK-47 explicitly interrupts inspect).
+        if gun == "tacz:ak47" {
+            let mut ctx = make_ctx(gun, &mut assets);
+            ctx.trigger_inspect(false);
+            ctx.tick(0.05);
+            ctx.trigger_fire_select();
+            ctx.tick(0.02);
+            assert!(!ctx.is_inspecting(), "ak47 fire_select must interrupt inspect");
+            assert!(!ctx.hide_crosshair);
+        }
+
+        // 6. draw -> inspect -> run: must not panic and must keep hiding crosshair while inspecting.
+        let mut ctx = make_ctx(gun, &mut assets);
+        ctx.trigger_inspect(false);
+        ctx.tick(0.05);
+        ctx.set_movement("run");
+        ctx.tick(0.05);
+        assert!(ctx.is_inspecting(), "{gun} should stay inspecting when sprinting");
+        assert!(ctx.hide_crosshair);
+
+        // 7. Rapid 10x shoot: findIdleTrack must never return nil or panic.
+        let mut ctx = make_ctx(gun, &mut assets);
+        for _ in 0..10 {
+            ctx.trigger_shoot();
+            ctx.tick(0.02);
+        }
+        assert!(ctx.sm.0.is_some(), "{gun} lua state machine panicked during rapid shoot");
+    }
+}

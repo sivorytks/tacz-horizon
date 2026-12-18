@@ -42,30 +42,42 @@ local function new_track()
 end
 
 function Ctx:ensureTrackLineSize(n)
+    if n == nil then return end
     while #sm.lines < n do sm.lines[#sm.lines + 1] = {} end
 end
 function Ctx:getTrackLineSize() return #sm.lines end
 function Ctx:ensureTracksAmount(line, n)
+    if line == nil or n == nil then return end
     local l = sm.lines[line + 1]
     if l == nil then Ctx.ensureTrackLineSize(self, line + 1); l = sm.lines[line + 1] end
     while #l < n do l[#l + 1] = new_track() end
 end
 function Ctx:getTrack(line, idx)
+    if line == nil or idx == nil or line < 0 or idx < 0 then return nil end
     local l = sm.lines[line + 1]
     if l == nil then Ctx.ensureTracksAmount(self, line, idx + 1); l = sm.lines[line + 1] end
     if l[idx + 1] == nil then Ctx.ensureTracksAmount(self, line, idx + 1) end
     return l[idx + 1]
 end
-function Ctx:findIdleTrack(line)
+function Ctx:findIdleTrack(line, interrupt_holding)
     local l = sm.lines[line + 1]
-    if l == nil then return nil end
-    for i = 1, #l do
-        if l[i].state == "empty" then return l[i] end
+    if l == nil then
+        Ctx.ensureTrackLineSize(self, line + 1)
+        l = sm.lines[line + 1]
     end
-    return nil
+    for i = 1, #l do
+        if l[i].state == "empty" or (interrupt_holding and l[i].state == "hold") then
+            return l[i]
+        end
+    end
+    return Ctx.assignNewTrack(self, line)
 end
 function Ctx:assignNewTrack(line)
     local l = sm.lines[line + 1]
+    if l == nil then
+        Ctx.ensureTrackLineSize(self, line + 1)
+        l = sm.lines[line + 1]
+    end
     local t = new_track()
     l[#l + 1] = t
     return t
@@ -97,9 +109,17 @@ function Ctx:runAnimation(name, track, blending, play_type, transition)
 end
 function Ctx:stopAnimation(track)
     if track == nil then return end
+    if track.trans_dur > 0 and track.state ~= "empty" and track.name ~= "" then
+        track.prev_name = ""
+        track.trans_dur = 0
+        track.trans_t = 0
+        return
+    end
     track.state = "empty"
     track.name = ""
     track.prev_name = ""
+    track.trans_dur = 0
+    track.trans_t = 0
 end
 function Ctx:holdAnimation(track)
     if track == nil or track.state == "empty" then return end
@@ -168,7 +188,11 @@ function Ctx:getMagExtentLevel() return __env.mag_ext or 0 end
 function Ctx:isCrawl() return __env.crawl and true or false end
 function Ctx:isAiming() return __env.aiming and true or false end
 function Ctx:getAimingProgress() return __env.aim_progress or 0 end
-function Ctx:getPutAwayTime() return __env.put_away_time or 0.5 end
+function Ctx:getPutAwayTime()
+    local t = __env.put_away_time
+    if t ~= nil and t > 0 then return t end
+    return 0.5
+end
 function Ctx:getCurrentTimestamp() return __env.now_ms or 0 end
 function Ctx:getLastShootTimestamp() return __env.last_shoot_ms or 0 end
 function Ctx:getShootInterval() return __env.shoot_interval_ms or 0 end

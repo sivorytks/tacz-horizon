@@ -1,81 +1,254 @@
-//! Gun recoil spline evaluation (`GunRecoil` pitch/yaw keyframes) and camera/visual kickback.
+//! Gun recoil spline evaluation (`GunRecoil` pitch/yaw keyframes) and camera/visual kickback,
+//! matching TaCZ `GunRecoil.getSplineFunction` + `CameraSetupEvent.applyCameraRecoil`.
 
 use crate::gunpack::gun_data::{GunData, RecoilKeyFrame};
 
+/// TaCZ shifts all JSON recoil keyframes by +30 ms (`+0.03s`) after prepending `(0.0, 0.0)`.
+const RECOIL_LEAD_IN_S: f32 = 0.03;
+
+/// One polynomial piece `a + b*dt + c*dt^2 + d*dt^3` over `[t0, t1]` (`dt = t - t0`).
+#[derive(Clone, Copy, Debug, Default)]
+struct CubicSegment {
+    t0: f32,
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+}
+
+/// Precomputed non-uniform natural cubic spline (1:1 with Apache Commons Math
+/// `SplineInterpolator` used by TaCZ `GunRecoil.getSplineFunction`).
+#[derive(Clone, Debug, Default)]
+struct NaturalCubicSpline {
+    segments: Vec<CubicSegment>,
+    end_time: f32,
+    end_value: f32,
+}
+
+impl NaturalCubicSpline {
+    fn from_points(raw_pts: &[(f32, f32)]) -> Self {
+        if raw_pts.is_empty() {
+            return Self::default();
+        }
+        let mut sorted = raw_pts.to_vec();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        // Deduplicate near-identical timestamps so every interval has h_i > 0.
+        let mut pts: Vec<(f32, f32)> = Vec::with_capacity(sorted.len());
+        for (t, v) in sorted {
+            if let Some(last) = pts.last_mut()
+                && t <= last.0 + 1e-5
+            {
+                last.1 = v;
+                continue;
+            }
+            pts.push((t, v));
+        }
+
+        match pts.len() {
+            0 => Self::default(),
+            1 => {
+                let (t0, v0) = pts[0];
+                Self {
+                    segments: vec![CubicSegment {
+                        t0,
+                        a: v0,
+                        b: 0.0,
+                        c: 0.0,
+                        d: 0.0,
+                    }],
+                    end_time: t0,
+                    end_value: v0,
+                }
+            }
+            2 => {
+                let (t0, y0) = pts[0];
+                let (t1, y1) = pts[1];
+                let h = (t1 - t0).max(1e-5);
+                Self {
+                    segments: vec![CubicSegment {
+                        t0,
+                        a: y0,
+                        b: (y1 - y0) / h,
+                        c: 0.0,
+                        d: 0.0,
+                    }],
+                    end_time: t1,
+                    end_value: y1,
+                }
+            }
+            len => {
+                let n = len - 1;
+                let mut h = Vec::with_capacity(n);
+                for i in 0..n {
+                    h.push((pts[i + 1].0 - pts[i].0) as f64);
+                }
+
+                // Tridiagonal Thomas solve for natural cubic spline (c[0] = c[n] = 0).
+                let mut mu = vec![0.0f64; n + 1];
+                let mut z = vec![0.0f64; n + 1];
+                for i in 1..n {
+                    let h_prev = h[i - 1];
+                    let h_curr = h[i];
+                    let g = 2.0 * (h_prev + h_curr) - h_prev * mu[i - 1];
+                    mu[i] = h_curr / g;
+                    let rhs = 3.0
+                        * ((pts[i + 1].1 as f64 - pts[i].1 as f64) / h_curr
+                            - (pts[i].1 as f64 - pts[i - 1].1 as f64) / h_prev);
+                    z[i] = (rhs - h_prev * z[i - 1]) / g;
+                }
+
+                let mut c = vec![0.0f64; n + 1];
+                let mut segments = vec![CubicSegment::default(); n];
+                for j in (0..n).rev() {
+                    c[j] = z[j] - mu[j] * c[j + 1];
+                    let b = (pts[j + 1].1 as f64 - pts[j].1 as f64) / h[j]
+                        - h[j] * (c[j + 1] + 2.0 * c[j]) / 3.0;
+                    let d = (c[j + 1] - c[j]) / (3.0 * h[j]);
+                    segments[j] = CubicSegment {
+                        t0: pts[j].0,
+                        a: pts[j].1,
+                        b: b as f32,
+                        c: c[j] as f32,
+                        d: d as f32,
+                    };
+                }
+
+                Self {
+                    segments,
+                    end_time: pts[n].0,
+                    end_value: pts[n].1,
+                }
+            }
+        }
+    }
+
+    fn eval(&self, t: f32) -> f32 {
+        if self.segments.is_empty() {
+            return 0.0;
+        }
+        if t <= self.segments[0].t0 {
+            return self.segments[0].a;
+        }
+        if t >= self.end_time {
+            return self.end_value;
+        }
+        let idx = self
+            .segments
+            .partition_point(|s| s.t0 <= t)
+            .saturating_sub(1);
+        let s = &self.segments[idx];
+        let dt = t - s.t0;
+        s.a + dt * (s.b + dt * (s.c + dt * s.d))
+    }
+
+    fn duration(&self) -> f32 {
+        self.end_time
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ActiveRecoilCurve {
-    pitch: Vec<RecoilKeyFrame>,
-    yaw: Vec<RecoilKeyFrame>,
-    yaw_sign: f32,
+    pitch: NaturalCubicSpline,
+    yaw: NaturalCubicSpline,
     elapsed_s: f32,
     duration_s: f32,
     prev_pitch: f32,
     prev_yaw: f32,
 }
 
-fn eval_curve(kfs: &[RecoilKeyFrame], t: f32) -> f32 {
-    if kfs.is_empty() {
-        return 0.0;
-    }
-    if t <= kfs[0].time {
-        let a = (t / kfs[0].time.max(1e-4)).clamp(0.0, 1.0);
-        return (kfs[0].value[0] + kfs[0].value[1]) * 0.5 * a;
-    }
-    let last = kfs.len() - 1;
-    if t >= kfs[last].time {
-        return (kfs[last].value[0] + kfs[last].value[1]) * 0.5;
-    }
-    let idx = kfs.partition_point(|k| k.time <= t).saturating_sub(1);
-    let k0 = &kfs[idx];
-    let k1 = &kfs[(idx + 1).min(last)];
-    let dt = (k1.time - k0.time).max(1e-5);
-    let alpha = ((t - k0.time) / dt).clamp(0.0, 1.0);
-    // Smoothstep interpolation
-    let s = alpha * alpha * (3.0 - 2.0 * alpha);
-    let v0 = (k0.value[0] + k0.value[1]) * 0.5;
-    let v1 = (k1.value[0] + k1.value[1]) * 0.5;
-    v0 + (v1 - v0) * s
-}
-
-/// Manages active recoil splines, visual gun kickback, and camera shake deltas.
-#[derive(Clone, Debug, Default)]
+/// Manages the active recoil spline, visual gun kickback, real aim-moving tick deltas,
+/// and smooth sub-tick visual camera interpolation.
+#[derive(Clone, Debug)]
 pub struct RecoilController {
-    active: Vec<ActiveRecoilCurve>,
+    active: Option<ActiveRecoilCurve>,
+    pending_tick_dp: f32,
+    pending_tick_dy: f32,
     pub visual_kick: f32,
     pub visual_pitch: f32,
+    /// Current camera pitch recoil offset in degrees (negative = kicks camera upward).
     pub current_pitch_offset: f32,
+    /// Current camera yaw recoil offset in degrees.
     pub current_yaw_offset: f32,
-    shot_counter: u64,
+    rng_state: u64,
+}
+
+impl Default for RecoilController {
+    fn default() -> Self {
+        Self {
+            active: None,
+            pending_tick_dp: 0.0,
+            pending_tick_dy: 0.0,
+            visual_kick: 0.0,
+            visual_pitch: 0.0,
+            current_pitch_offset: 0.0,
+            current_yaw_offset: 0.0,
+            rng_state: 0x9E37_79B9_7F4A_7C15,
+        }
+    }
 }
 
 impl RecoilController {
-    pub fn on_shoot(&mut self, gun_data: &GunData, recoil_mult: f32) {
-        self.shot_counter = self.shot_counter.wrapping_add(1);
-        let yaw_sign = if self.shot_counter % 2 == 0 { 1.0 } else { -1.0 };
+    /// Deterministic fast PRNG in `[0.0, 1.0)` for sampling `[value[0], value[1]]` recoil ranges.
+    fn next_unit(&mut self) -> f32 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        ((x >> 40) as f32) / ((1u64 << 24) as f32)
+    }
 
+    fn sample_spline(&mut self, raw: &[RecoilKeyFrame], mult: f32) -> NaturalCubicSpline {
+        if raw.is_empty() {
+            return NaturalCubicSpline::default();
+        }
+        let mut pts = Vec::with_capacity(raw.len() + 1);
+        pts.push((0.0, 0.0));
+        for k in raw {
+            let lo = k.value[0];
+            let hi = k.value[1];
+            let r = self.next_unit();
+            let v = (lo + (hi - lo) * r) * mult;
+            pts.push((k.time.max(0.0) + RECOIL_LEAD_IN_S, v));
+        }
+        NaturalCubicSpline::from_points(&pts)
+    }
+
+    /// Clears the active recoil curve, pending tick deltas, and visual kickback (on weapon switch or death).
+    pub fn reset(&mut self) {
+        self.active = None;
+        self.pending_tick_dp = 0.0;
+        self.pending_tick_dy = 0.0;
+        self.visual_kick = 0.0;
+        self.visual_pitch = 0.0;
+        self.current_pitch_offset = 0.0;
+        self.current_yaw_offset = 0.0;
+    }
+
+    /// Triggers recoil for one shot, applying TaCZ's ADS zoom recoil dampening formula.
+    pub fn on_shoot_with_ads(&mut self, gun_data: &GunData, recoil_mult: f32, ads: f32, zoom: f32) {
+        let ads = ads.clamp(0.0, 1.0);
+        let zoom_div = zoom.max(1.0).sqrt().min(1.5);
+        let ads_mult = (1.0 - ads) + ads / zoom_div;
+        self.on_shoot(gun_data, recoil_mult * ads_mult);
+    }
+
+    pub fn on_shoot(&mut self, gun_data: &GunData, recoil_mult: f32) {
         let Some(recoil) = &gun_data.recoil else {
             self.visual_kick = (self.visual_kick + 0.4).min(1.6);
             self.visual_pitch = (self.visual_pitch + 0.3 * recoil_mult).min(1.5);
             return;
         };
-        let mut pitch = recoil.pitch.clone();
-        let mut yaw = recoil.yaw.clone();
-        for k in &mut pitch {
-            k.value[0] *= recoil_mult;
-            k.value[1] *= recoil_mult;
-        }
-        for k in &mut yaw {
-            k.value[0] *= recoil_mult;
-            k.value[1] *= recoil_mult;
-        }
-        let max_p = pitch.last().map(|k| k.time).unwrap_or(0.0);
-        let max_y = yaw.last().map(|k| k.time).unwrap_or(0.0);
-        let duration_s = max_p.max(max_y).max(0.15);
+        let pitch = self.sample_spline(&recoil.pitch, recoil_mult);
+        let yaw = self.sample_spline(&recoil.yaw, recoil_mult);
+        let duration_s = pitch.duration().max(yaw.duration()).max(0.2);
 
-        self.active.push(ActiveRecoilCurve {
+        // 1:1 with TaCZ `CameraSetupEvent`: replacing the active curve with `prev = 0` makes
+        // rapid full-auto naturally climb while single shots kick upward and recover cleanly.
+        self.active = Some(ActiveRecoilCurve {
             pitch,
             yaw,
-            yaw_sign,
             elapsed_s: 0.0,
             duration_s,
             prev_pitch: 0.0,
@@ -85,28 +258,57 @@ impl RecoilController {
         self.visual_pitch = (self.visual_pitch + 0.65 * recoil_mult).min(1.5);
     }
 
-    /// Advances recoil curves and returns `(delta_pitch_deg, delta_yaw_deg)` for this tick.
+    /// Advances the active recoil spline and returns `(delta_pitch_deg, delta_yaw_deg)` for this
+    /// frame (positive `dp` = upward pitch kick, so `rot[1] - dp` pitches the camera upward).
     pub fn tick(&mut self, dt_s: f32) -> (f32, f32) {
+        let dt = dt_s.max(0.0);
         let mut dp = 0.0;
         let mut dy = 0.0;
-        for c in &mut self.active {
-            c.elapsed_s += dt_s.max(0.0);
-            let p = eval_curve(&c.pitch, c.elapsed_s);
-            let y = eval_curve(&c.yaw, c.elapsed_s) * c.yaw_sign;
-            dp += p - c.prev_pitch;
-            dy += y - c.prev_yaw;
+        let mut cur_pitch = 0.0;
+        let mut cur_yaw = 0.0;
+
+        if let Some(c) = &mut self.active {
+            c.elapsed_s += dt;
+            let p = c.pitch.eval(c.elapsed_s);
+            let y = c.yaw.eval(c.elapsed_s);
+            dp = p - c.prev_pitch;
+            dy = y - c.prev_yaw;
             c.prev_pitch = p;
             c.prev_yaw = y;
+            cur_pitch = p;
+            cur_yaw = y;
+            if c.elapsed_s >= c.duration_s {
+                self.active = None;
+            }
         }
-        self.active.retain(|c| c.elapsed_s < c.duration_s);
 
-        // Decay visual kick & camera shake offsets
-        let decay = (-dt_s * 14.0).exp();
+        self.pending_tick_dp += dp;
+        self.pending_tick_dy += dy;
+
+        // Decay ViewModel kickback smoothly.
+        let decay = (-dt * 12.0).exp();
         self.visual_kick *= decay;
         self.visual_pitch *= decay;
-        self.current_pitch_offset = (self.current_pitch_offset * decay) - dp;
-        self.current_yaw_offset = (self.current_yaw_offset * decay) + dy;
+
+        // Current 1:1 spline values in degrees (negative pitch = upward camera kick).
+        self.current_pitch_offset = -cur_pitch;
+        self.current_yaw_offset = -cur_yaw;
         (dp, dy)
+    }
+
+    /// Drains and returns `(delta_pitch_deg, delta_yaw_deg)` accumulated since the last client tick
+    /// for applying directly to `host.set_local_rotation(rot[0] - dy, (rot[1] - dp).clamp(-90.0, 90.0))`.
+    pub fn take_tick_delta(&mut self) -> (f32, f32) {
+        let out = (self.pending_tick_dp, self.pending_tick_dy);
+        self.pending_tick_dp = 0.0;
+        self.pending_tick_dy = 0.0;
+        out
+    }
+
+    /// Returns the exact unapplied sub-tick `(pitch_offset_deg, yaw_offset_deg)` to add inside
+    /// `Hooks::camera_pose` so camera recoil stays silky smooth between 20 Hz ticks.
+    pub fn subtick_visual_offset(&self) -> (f32, f32) {
+        (-self.pending_tick_dp, -self.pending_tick_dy)
     }
 }
 
@@ -115,35 +317,115 @@ mod tests {
     use super::*;
     use crate::gunpack::jsonc::from_jsonc_str;
 
-    #[test]
-    fn evaluates_recoil_spline_and_decays_kick() {
-        let gd: GunData = from_jsonc_str(
+    fn deagle_test_gun() -> GunData {
+        from_jsonc_str(
             r#"{
-                "ammo": "tacz:762x39",
-                "bullet": { "damage": 9.0, "speed": 200.0 },
+                "ammo": "tacz:357mag",
+                "bullet": { "damage": 12.0, "speed": 200.0 },
                 "recoil": {
                     "pitch": [
-                        { "time": 0.0, "value": [0.5, 0.5] },
-                        { "time": 0.1, "value": [1.5, 1.5] },
-                        { "time": 0.3, "value": [0.0, 0.0] }
+                        { "time": 0.0, "value": [0.75, 0.75] },
+                        { "time": 0.4, "value": [0.75, 0.75] },
+                        { "time": 0.65, "value": [-0.225, -0.225] },
+                        { "time": 1.1, "value": [0.0, 0.0] }
                     ],
                     "yaw": [
-                        { "time": 0.0, "value": [0.2, 0.2] },
-                        { "time": 0.2, "value": [0.0, 0.0] }
+                        { "time": 0.0, "value": [-0.3, 0.3] },
+                        { "time": 0.5, "value": [0.0, 0.0] }
                     ]
                 }
             }"#,
         )
-        .unwrap();
+        .unwrap()
+    }
 
+    #[test]
+    fn deagle_natural_cubic_spline_peaks_and_returns_cleanly() {
+        let gd = deagle_test_gun();
         let mut rc = RecoilController::default();
         rc.on_shoot(&gd, 1.0);
         assert!(rc.visual_kick > 0.5);
-        let (dp, _dy) = rc.tick(0.05);
-        assert!(dp.abs() > 0.0);
-        for _ in 0..30 {
-            rc.tick(0.02);
+
+        // Step to t = 0.20s: natural cubic spline naturally peaks around 2.0..2.6 deg upward.
+        for _ in 0..20 {
+            rc.tick(0.01);
         }
-        assert!(rc.visual_kick < 0.05);
+        let upward_deg = -rc.current_pitch_offset;
+        assert!(
+            (2.0..=2.6).contains(&upward_deg),
+            "deagle spline should peak in 2.0..2.6 deg upward at t=0.20s, got {upward_deg}"
+        );
+        // Symmetric yaw range [-0.3, 0.3] must sample non-zero yaw recoil.
+        assert!(
+            rc.current_yaw_offset.abs() > 0.01,
+            "symmetric yaw range should not average to zero: {}",
+            rc.current_yaw_offset
+        );
+        // Sub-tick visual offset matches unapplied accumulated deltas before tick drain.
+        let (sub_p, sub_y) = rc.subtick_visual_offset();
+        assert!((sub_p - rc.current_pitch_offset).abs() < 1e-4);
+        assert!((sub_y - rc.current_yaw_offset).abs() < 1e-4);
+
+        // After spline completes (t = 1.2s), camera returns cleanly to ~0.
+        for _ in 0..100 {
+            rc.tick(0.01);
+        }
+        assert!(rc.current_pitch_offset.abs() < 1e-4);
+        assert!(rc.current_yaw_offset.abs() < 1e-4);
+    }
+
+    #[test]
+    fn take_tick_delta_drains_and_rapid_shots_climb_upward() {
+        let gd = deagle_test_gun();
+        let mut rc = RecoilController::default();
+
+        // Shot 1: advance near peak (t = 0.15s) and drain tick delta.
+        rc.on_shoot(&gd, 1.0);
+        for _ in 0..10 {
+            rc.tick(0.015);
+        }
+        let (dp1, _) = rc.take_tick_delta();
+        assert!(dp1 > 1.5, "shot 1 should kick upward before shot 2: {dp1}");
+        assert_eq!(rc.take_tick_delta(), (0.0, 0.0));
+        assert_eq!(rc.subtick_visual_offset(), (0.0, 0.0));
+
+        // Shot 2 replaces active curve with prev_pitch = 0.0; even after full recovery,
+        // the interrupted first shot leaves a real net upward climb.
+        rc.on_shoot(&gd, 1.0);
+        for _ in 0..130 {
+            rc.tick(0.01);
+        }
+        let (dp2, _) = rc.take_tick_delta();
+        assert!(
+            dp2.abs() < 1e-3,
+            "completed second shot returns to its own baseline: {dp2}"
+        );
+        assert!(
+            dp1 + dp2 > 1.5,
+            "two rapid shots must produce net upward climb: {}",
+            dp1 + dp2
+        );
+    }
+
+    #[test]
+    fn spline_handles_constant_linear_and_reset() {
+        let s_const = NaturalCubicSpline::from_points(&[(0.1, 2.5)]);
+        assert!((s_const.eval(0.0) - 2.5).abs() < 1e-5);
+        assert!((s_const.eval(0.5) - 2.5).abs() < 1e-5);
+
+        let s_lin = NaturalCubicSpline::from_points(&[(0.0, 0.0), (0.5, 2.0)]);
+        assert!((s_lin.eval(0.25) - 1.0).abs() < 1e-5);
+        assert!((s_lin.eval(0.5) - 2.0).abs() < 1e-5);
+
+        let gd = deagle_test_gun();
+        let mut rc = RecoilController::default();
+        rc.on_shoot(&gd, 1.0);
+        rc.tick(0.1);
+        rc.reset();
+        assert_eq!(rc.take_tick_delta(), (0.0, 0.0));
+        assert_eq!(rc.subtick_visual_offset(), (0.0, 0.0));
+        assert_eq!(rc.current_pitch_offset, 0.0);
+        assert_eq!(rc.current_yaw_offset, 0.0);
+        assert_eq!(rc.visual_kick, 0.0);
     }
 }
