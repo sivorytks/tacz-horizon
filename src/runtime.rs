@@ -1,0 +1,1060 @@
+//! Server runtime glue: gunpack loading, C2S dispatch into `GunFsmService`, default gun/ammo
+//! auto-initialisation and the server-side `BallisticsService` tick.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use mod_api::{
+    BlockFace, ClientHost, EntityRef, Hand, ItemKey, ItemStack, LevelRef, PlayerRef, ServerHost,
+};
+use mod_api::{ClipBlock, ClipFluid};
+
+use crate::ballistics::damage::DamageTargetBackend;
+use crate::ballistics::explosion::{ExplosionEntityCandidate, ExplosionWorldBackend};
+use crate::ballistics::hitbox_helper::Aabb;
+use crate::ballistics::raycast::{BlockClipWorld, BlockRayHit, RaycastEntityCandidate};
+use crate::ballistics::{BallisticsService, BulletImpactOutcome, ShooterLaunchContext};
+use crate::client_render::ClientRenderState;
+use crate::client_render::sound::{effective_sound_distance, effective_volume};
+use crate::gun_fsm::attachment_cache::AttachmentCacheProperty;
+use crate::gun_fsm::item_state::{GunItemState, read_ammo_id_from_stack, write_ammo_id_to_stack};
+use crate::gun_fsm::reload_bolt::effective_max_ammo;
+use crate::gun_fsm::service::{BulletSpawnSpec, FsmOutput, GunFsmService, ShooterTickInput};
+use crate::gun_fsm::shoot::ShootResult;
+use crate::gun_fsm::shooter_state::ShooterState;
+use crate::gunpack::ResourceId;
+use crate::gunpack::meta::Version;
+use crate::gunpack::store::{GunPackStore, SharedGunPackStore};
+use crate::network::handlers::{NetworkPacketDispatcher, RegisteredPayloads};
+use crate::network::packets::*;
+
+/// Fake owner id used so the shooter can be excluded from bullet hits.
+const OWNER_ENTITY_ID: i64 = -1;
+/// Minecraft version used for gunpack overlay selection.
+const MC_VERSION: &str = "1.21.1";
+/// Ammo stacks (of 64) given together with an auto-initialised gun.
+const STARTER_AMMO_STACKS: u32 = 2;
+
+/// Average opaque colour of a decoded texture (`0xRRGGBB`).
+fn average_rgb(tex: &crate::client_render::display_data::DecodedTexture) -> u32 {
+    let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
+    for px in tex.rgba.chunks_exact(4) {
+        if px[3] > 128 {
+            r += px[0] as u64;
+            g += px[1] as u64;
+            b += px[2] as u64;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return 0xD4AF37;
+    }
+    (((r / n) as u32) << 16) | (((g / n) as u32) << 8) | (b / n) as u32
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+struct InFlight {
+    bullet_id: u64,
+    level: LevelRef,
+    owner: Option<EntityRef>,
+    owner_player: Option<PlayerRef>,
+}
+
+/// Shared server/client runtime owned by [`crate::TaczMod`].
+#[derive(Default)]
+pub struct TaczRuntime {
+    pub store: SharedGunPackStore,
+    loaded: AtomicBool,
+    fsm: GunFsmService,
+    ballistics: Mutex<BallisticsService>,
+    in_flight: Mutex<Vec<InFlight>>,
+    shooters: Mutex<HashMap<PlayerRef, ShooterState>>,
+    rng: AtomicU64,
+    pub gun_key: OnceLock<ItemKey>,
+    pub ammo_key: OnceLock<ItemKey>,
+    pub payloads: OnceLock<Arc<RegisteredPayloads>>,
+    pub client_render: Arc<Mutex<ClientRenderState>>,
+}
+
+impl TaczRuntime {
+    fn load_once(&self, dir: std::path::PathBuf) {
+        if self.loaded.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Ok(ver) = Version::parse(MC_VERSION) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = self.store.reload_from_dir(&dir, &ver);
+        crate::gunpack::lang::load_from_dir(&dir);
+    }
+
+    fn next_rand(&self) -> f64 {
+        let mut x = self.rng.load(Ordering::Relaxed);
+        if x == 0 {
+            x = 0x9E37_79B9_7F4A_7C15 ^ now_millis() as u64;
+        }
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng.store(x, Ordering::Relaxed);
+        (x >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn held_gun(&self, host: &dyn ServerHost, player: PlayerRef) -> Option<ItemStack> {
+        let key = *self.gun_key.get()?;
+        host.living(player.entity())?
+            .hand_item(host, Hand::Main)
+            .filter(|s| s.item() == key)
+    }
+
+    fn reserve_ammo(&self, host: &dyn ServerHost, player: PlayerRef, ammo: &ResourceId) -> u32 {
+        let Some(key) = self.ammo_key.get().copied() else {
+            return 0;
+        };
+        player
+            .inventory(host)
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| s.item() == key && read_ammo_id_from_stack(s).as_ref() == Some(ammo))
+            .map(|s| s.count())
+            .sum()
+    }
+
+    fn consume_ammo(&self, host: &mut dyn ServerHost, player: PlayerRef, ammo: &ResourceId, mut n: u32) {
+        let Some(key) = self.ammo_key.get().copied() else {
+            return;
+        };
+        for (slot, stack) in player.inventory_slots(host).unwrap_or_default() {
+            if n == 0 {
+                break;
+            }
+            if stack.item() != key || read_ammo_id_from_stack(&stack).as_ref() != Some(ammo) {
+                continue;
+            }
+            let take = n.min(stack.count());
+            n -= take;
+            let rest = stack.shrink(take);
+            let _ = player.set_inventory_slot(host, slot, rest);
+        }
+    }
+
+    /// Gives a freshly picked-up empty gun its default `GunId`, state and starter ammo.
+    fn auto_init(&self, host: &mut dyn ServerHost, player: PlayerRef, stack: &ItemStack) {
+        if GunItemState::read_from_stack(stack).is_some() {
+            return;
+        }
+        let store = self.store.load_full();
+        let requested = GunItemState::read_requested_gun_id(stack)
+            .and_then(|id| store.normalize_gun_id(&id));
+        let Some(gun_id) = requested.or_else(|| store.default_gun_id()) else {
+            return;
+        };
+        let Some(gun_data) = store.get_gun_data(&gun_id) else {
+            return;
+        };
+        let state = GunItemState::new_for_gun(gun_id, gun_data);
+        let max = effective_max_ammo(gun_data, &state, Some(&store));
+        let mut new_stack = stack.clone();
+        state.write_to_stack(Some(host), &mut new_stack, max);
+        if let Some(l) = host.living(player.entity()) {
+            let _ = l.set_hand_item(host, Hand::Main, Some(new_stack));
+        }
+
+        if let Some(ammo_key) = self.ammo_key.get().copied() {
+            for _ in 0..STARTER_AMMO_STACKS {
+                if let Some(mut ammo) = ItemStack::new(ammo_key, 64) {
+                    write_ammo_id_to_stack(Some(host), &mut ammo, &gun_data.ammo);
+                    let _ = player.give_stack(host, ammo);
+                }
+            }
+        }
+    }
+
+    /// Runs `f` against the held gun; writes the stack back and applies outputs.
+    fn with_gun<R>(
+        &self,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        f: impl FnOnce(&Self, &GunPackStore, &crate::gunpack::gun_data::GunData, &AttachmentCacheProperty, &mut GunItemState, &mut ShooterState) -> (R, Vec<FsmOutput>),
+    ) -> Option<R> {
+        let stack = self.held_gun(host, player)?;
+        let mut item = GunItemState::read_from_stack(&stack)?;
+        let store = self.store.load_full();
+        let gun_data = store.get_gun_data(&item.gun_id)?;
+        let cache = AttachmentCacheProperty::recompute(gun_data, &item, &store, None).ok()?;
+        let mut shooters = self.shooters.lock().ok()?;
+        let state = shooters.entry(player).or_default();
+        let (res, outputs) = f(self, &store, gun_data, &cache, &mut item, state);
+        drop(shooters);
+        self.apply_outputs(host, player, &store, gun_data, &item, stack, outputs);
+        Some(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_outputs(
+        &self,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        store: &GunPackStore,
+        gun_data: &crate::gunpack::gun_data::GunData,
+        item: &GunItemState,
+        mut stack: ItemStack,
+        outputs: Vec<FsmOutput>,
+    ) {
+        let max = effective_max_ammo(gun_data, item, Some(store));
+        item.write_to_stack(Some(host), &mut stack, max);
+        if let Some(l) = host.living(player.entity()) {
+            let _ = l.set_hand_item(host, Hand::Main, Some(stack));
+        }
+        for out in outputs {
+            match out {
+                FsmOutput::SpawnBullet(spec) => {
+                    self.spawn(host, player, &spec, gun_data);
+                    if let Some(net) = self.payloads.get() {
+                        let _ = net.s2c_gun_fire.send(
+                            host,
+                            player,
+                            &ServerMessageGunFire {
+                                shooter_id: 0,
+                                gun_id: item.gun_id.to_string(),
+                                display_id: item
+                                    .display_id
+                                    .as_ref()
+                                    .map(|d| d.to_string())
+                                    .unwrap_or_default(),
+                            },
+                        );
+                    }
+                }
+                FsmOutput::ConsumeAmmo { ammo_id, count } => {
+                    self.consume_ammo(host, player, &ammo_id, count)
+                }
+                FsmOutput::ReloadStarted { is_empty } => {
+                    if let Some(net) = self.payloads.get() {
+                        let _ = net.s2c_gun_reload.send(
+                            host,
+                            player,
+                            &ServerMessageGunReload {
+                                shooter_id: 0,
+                                gun_id: item.gun_id.to_string(),
+                                is_empty,
+                            },
+                        );
+                    }
+                }
+                FsmOutput::DrawStarted { gun_id, .. } => {
+                    if let Some(net) = self.payloads.get() {
+                        let _ = net.s2c_gun_draw.send(
+                            host,
+                            player,
+                            &ServerMessageGunDraw {
+                                shooter_id: 0,
+                                gun_id: gun_id.to_string(),
+                            },
+                        );
+                    }
+                }
+                FsmOutput::BoltStarted => {
+                    if let Some(net) = self.payloads.get() {
+                        let _ = net.s2c_gun_bolt.send(
+                            host,
+                            player,
+                            &ServerMessageGunBolt {
+                                shooter_id: 0,
+                                gun_id: item.gun_id.to_string(),
+                            },
+                        );
+                    }
+                }
+                FsmOutput::FireModeChanged { fire_mode } => {
+                    if let Some(net) = self.payloads.get() {
+                        let _ = net.s2c_gun_fire_select.send(
+                            host,
+                            player,
+                            &ServerMessageGunFireSelect {
+                                shooter_id: 0,
+                                fire_mode: fire_mode as u8,
+                            },
+                        );
+                    }
+                }
+                FsmOutput::PlaySound {
+                    gun_id,
+                    sound_name,
+                    silenced,
+                    distance_addend,
+                } => {
+                    let vol = effective_volume(1.0, silenced);
+                    if let Some(net) = self.payloads.get() {
+                        let _ = net.s2c_sound.send(
+                            host,
+                            player,
+                            &ServerMessageSound {
+                                entity_id: 0,
+                                gun_id: gun_id.to_string(),
+                                sound_name,
+                                volume: vol,
+                                pitch: 1.0,
+                                distance: effective_sound_distance(64, distance_addend),
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn spawn(
+        &self,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        spec: &BulletSpawnSpec,
+        gun_data: &crate::gunpack::gun_data::GunData,
+    ) {
+        let entity = player.entity();
+        let Some(level) = entity.level(host) else {
+            return;
+        };
+        let pos = entity.position(host).unwrap_or([0.0; 3]);
+        let rot = entity.rotation(host).unwrap_or([0.0, 0.0]);
+        let eye = entity.eye_height(host).unwrap_or(1.62);
+        let vel = entity.velocity(host).unwrap_or([0.0; 3]);
+        let spread = spec.spread as f64;
+        let samples = (0..spec.bullet_amount.max(1))
+            .map(|_| {
+                (
+                    (self.next_rand() * 2.0 - 1.0) * spread,
+                    (self.next_rand() * 2.0 - 1.0) * spread,
+                )
+            })
+            .collect();
+        let launch = ShooterLaunchContext {
+            owner_id: Some(OWNER_ENTITY_ID),
+            root_vehicle_id: None,
+            old_pos: pos,
+            pos,
+            eye_height: eye,
+            pitch_deg: rot[1],
+            yaw_deg: rot[0],
+            shooter_vel: vel,
+            on_ground: true,
+            spread_samples: samples,
+            shot_damage_multiplier: 1.0,
+            effective_range_override: None,
+            is_tracer: false,
+        };
+        let Ok(mut b) = self.ballistics.lock() else {
+            return;
+        };
+        let ids = b.spawn_bullet(&launch, spec, spec.gun_id.clone(), &gun_data.bullet);
+        drop(b);
+        if let Ok(mut fl) = self.in_flight.lock() {
+            fl.extend(ids.into_iter().map(|bullet_id| InFlight {
+                bullet_id,
+                level,
+                owner: Some(entity),
+                owner_player: Some(player),
+            }));
+        }
+    }
+
+    /// Server tick: lazy gunpack load, auto-init, FSM timers, then bullet stepping.
+    pub fn server_tick(&self, host: &mut dyn ServerHost) {
+        self.load_once(host.instance_dir().join("tacz"));
+        let now = now_millis();
+        for player in host.players().server_players() {
+            let Some(stack) = self.held_gun(host, player) else {
+                continue;
+            };
+            if GunItemState::read_from_stack(&stack).is_none() {
+                self.auto_init(host, player, &stack);
+                continue;
+            }
+            let reserve = {
+                let Some(mut item) = GunItemState::read_from_stack(&stack) else {
+                    continue;
+                };
+                let store = self.store.load_full();
+                if let Some(norm) = store.normalize_gun_id(&item.gun_id)
+                    && norm != item.gun_id
+                    && let Some(gd) = store.get_gun_data(&norm)
+                {
+                    item.gun_id = norm;
+                    let max = effective_max_ammo(gd, &item, Some(&store));
+                    let mut new_stack = stack.clone();
+                    item.write_to_stack(Some(host), &mut new_stack, max);
+                    if let Some(l) = host.living(player.entity()) {
+                        let _ = l.set_hand_item(host, Hand::Main, Some(new_stack));
+                    }
+                }
+                match store.get_gun_data(&item.gun_id) {
+                    Some(g) => self.reserve_ammo(host, player, &g.ammo),
+                    None => continue,
+                }
+            };
+            self.with_gun(host, player, |s, store, gd, cache, item, state| {
+                let out = s.fsm.tick_shooter(
+                    ShooterTickInput {
+                        now_ms: now,
+                        available_reserve_ammo: reserve,
+                        ..ShooterTickInput::default()
+                    },
+                    gd,
+                    cache,
+                    Some(store),
+                    item,
+                    state,
+                );
+                ((), out)
+            });
+        }
+        self.tick_bullets(host);
+    }
+
+    fn tick_bullets(&self, host: &mut dyn ServerHost) {
+        let Ok(mut fl) = self.in_flight.lock() else {
+            return;
+        };
+        let Ok(mut ballistics) = self.ballistics.lock() else {
+            return;
+        };
+        let list = std::mem::take(&mut *fl);
+        for b in list {
+            let Some(bullet) = ballistics.get_bullet(b.bullet_id) else {
+                continue;
+            };
+            let (a, c) = bullet.current_segment();
+            let min = [a[0].min(c[0]) - 4.0, a[1].min(c[1]) - 4.0, a[2].min(c[2]) - 4.0];
+            let max = [a[0].max(c[0]) + 4.0, a[1].max(c[1]) + 4.0, a[2].max(c[2]) + 4.0];
+
+            let mut ents: Vec<EntityRef> = Vec::new();
+            let mut cands: Vec<RaycastEntityCandidate> = Vec::new();
+            for e in b.level.entities_in(host, min, max).unwrap_or_default() {
+                let Some(living) = host.living(e) else {
+                    continue;
+                };
+                let Some(bb) = e.bounding_box(host) else {
+                    continue;
+                };
+                let id = if Some(e) == b.owner { OWNER_ENTITY_ID } else { ents.len() as i64 };
+                ents.push(e);
+                cands.push(RaycastEntityCandidate {
+                    entity_id: id,
+                    entity_type: None,
+                    pos: e.position(host).unwrap_or(bb[0]),
+                    bbox: Aabb::new(bb[0], bb[1]),
+                    velocity: e.velocity(host).unwrap_or([0.0; 3]),
+                    eye_height: e.eye_height(host),
+                    root_vehicle_id: None,
+                    is_player: false,
+                    is_crouching: false,
+                    is_alive: living.health(host).unwrap_or(1.0) > 0.0,
+                    is_pickable: true,
+                });
+            }
+            // Entity index lookup: owner is -1, everything else is its index in `ents`.
+            let owner = b.owner;
+            let owner_player = b.owner_player;
+            let shared = Shared {
+                host: RefCell::new(host),
+                level: b.level,
+                ents,
+                owner,
+            };
+            let outcomes = ballistics.tick_bullet(
+                b.bullet_id,
+                false,
+                0,
+                None,
+                &Clip(&shared),
+                &cands,
+                &mut Damage(&shared),
+                &mut Explosion(&shared),
+            );
+            drop(shared);
+            if let (Some(p), Some(net)) = (owner_player, self.payloads.get()) {
+                for outcome in outcomes {
+                    match outcome {
+                        BulletImpactOutcome::EntityHurt {
+                            bullet_id,
+                            entity_id,
+                            gun_id,
+                            amount,
+                            is_headshot,
+                            ..
+                        } => {
+                            let _ = net.s2c_gun_hurt.send(
+                                host,
+                                p,
+                                &ServerMessageGunHurt {
+                                    bullet_id: bullet_id as i32,
+                                    entity_id: entity_id as i32,
+                                    attacker_id: 0,
+                                    gun_id: gun_id.to_string(),
+                                    amount,
+                                    is_headshot,
+                                },
+                            );
+                        }
+                        BulletImpactOutcome::EntityKill {
+                            bullet_id,
+                            entity_id,
+                            gun_id,
+                            is_headshot,
+                            ..
+                        } => {
+                            let _ = net.s2c_gun_kill.send(
+                                host,
+                                p,
+                                &ServerMessageGunKill {
+                                    bullet_id: bullet_id as i32,
+                                    entity_id: entity_id as i32,
+                                    attacker_id: 0,
+                                    gun_id: gun_id.to_string(),
+                                    is_headshot,
+                                },
+                            );
+                        }
+                        BulletImpactOutcome::HitBlock {
+                            ammo_id,
+                            block_pos,
+                            hit_pos,
+                            normal,
+                            ..
+                        } => {
+                            let dir = if normal[1] > 0.5 {
+                                1
+                            } else if normal[1] < -0.5 {
+                                0
+                            } else if normal[2] < -0.5 {
+                                2
+                            } else if normal[2] > 0.5 {
+                                3
+                            } else if normal[0] < -0.5 {
+                                4
+                            } else {
+                                5
+                            };
+                            let _ = net.s2c_bullet_hit_block.send(
+                                host,
+                                p,
+                                &ServerMessageBulletHitBlock {
+                                    hit_x: hit_pos[0],
+                                    hit_y: hit_pos[1],
+                                    hit_z: hit_pos[2],
+                                    block_x: block_pos[0],
+                                    block_y: block_pos[1],
+                                    block_z: block_pos[2],
+                                    direction: dir,
+                                    ammo_id: ammo_id.to_string(),
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if ballistics.get_bullet(b.bullet_id).is_some() {
+                fl.push(b);
+            }
+        }
+    }
+
+    // ---- C2S handlers -------------------------------------------------------------------
+
+    fn on_shoot(&self, host: &mut dyn ServerHost, player: PlayerRef, ts: i64) {
+        let now = now_millis();
+        let res = self.with_gun(host, player, |s, _st, gd, cache, item, state| {
+            let (res, out) = s.fsm.try_shoot(now, ts, gd, cache, item, state);
+            (res, out)
+        });
+        if res == Some(ShootResult::NoAmmo)
+            && let Some(stack) = self.held_gun(host, player)
+            && let Some(item) = GunItemState::read_from_stack(&stack)
+        {
+            if let Some(net) = self.payloads.get() {
+                let _ = net.s2c_sound.send(
+                    host,
+                    player,
+                    &ServerMessageSound {
+                        entity_id: 0,
+                        gun_id: item.gun_id.to_string(),
+                        sound_name: "dry_fire".into(),
+                        volume: 0.8,
+                        pitch: 1.0,
+                        distance: 16,
+                    },
+                );
+            }
+        }
+    }
+}
+
+struct Shared<'a> {
+    host: RefCell<&'a mut dyn ServerHost>,
+    level: LevelRef,
+    ents: Vec<EntityRef>,
+    owner: Option<EntityRef>,
+}
+
+impl Shared<'_> {
+    fn entity(&self, id: i64) -> Option<EntityRef> {
+        if id == OWNER_ENTITY_ID {
+            self.owner
+        } else {
+            self.ents.get(usize::try_from(id).ok()?).copied()
+        }
+    }
+}
+
+struct Clip<'a, 'b>(&'b Shared<'a>);
+impl BlockClipWorld for Clip<'_, '_> {
+    fn clip_block(&self, from: [f64; 3], to: [f64; 3]) -> Option<BlockRayHit> {
+        let host = self.0.host.borrow();
+        let hit = self
+            .0
+            .level
+            .clip(&**host, from, to, ClipBlock::Collider, ClipFluid::None)?;
+        if hit.miss {
+            return None;
+        }
+        let normal = match hit.face {
+            BlockFace::Down => [0.0, -1.0, 0.0],
+            BlockFace::Up => [0.0, 1.0, 0.0],
+            BlockFace::North => [0.0, 0.0, -1.0],
+            BlockFace::South => [0.0, 0.0, 1.0],
+            BlockFace::West => [-1.0, 0.0, 0.0],
+            BlockFace::East => [1.0, 0.0, 0.0],
+            _ => [0.0, 1.0, 0.0],
+        };
+        let d = [hit.location[0] - from[0], hit.location[1] - from[1], hit.location[2] - from[2]];
+        Some(BlockRayHit {
+            block_pos: hit.block,
+            block_id: String::new(),
+            hit_pos: hit.location,
+            normal,
+            distance_sq: d[0] * d[0] + d[1] * d[1] + d[2] * d[2],
+        })
+    }
+}
+
+struct Damage<'a, 'b>(&'b Shared<'a>);
+impl DamageTargetBackend for Damage<'_, '_> {
+    fn reset_damage_cooldown(&mut self, target_id: i64) {
+        if let Some(e) = self.0.entity(target_id) {
+            let mut h = self.0.host.borrow_mut();
+            let _ = e.set_damage_cooldown_time(&mut **h, 0);
+            let _ = e.set_invulnerable_time(&mut **h, 0);
+        }
+    }
+    fn set_knockback_strength(&mut self, _target_id: i64, _strength: Option<f32>) {}
+    fn ignite_entity(&mut self, _target_id: i64, _seconds: u32) {}
+    fn hurt_entity(
+        &mut self,
+        target_id: i64,
+        damage_type: &str,
+        amount: f32,
+        _bullet_id: Option<u64>,
+        _shooter_id: Option<i64>,
+    ) -> bool {
+        let Some(e) = self.0.entity(target_id) else {
+            return false;
+        };
+        let mut h = self.0.host.borrow_mut();
+        let shooter = self.0.owner;
+        let mut ok = e.hurt(&mut **h, damage_type, amount, None, shooter).unwrap_or(false);
+        if !ok {
+            let fallback = if damage_type.contains("ignore_armor") {
+                "minecraft:indirect_magic"
+            } else {
+                "minecraft:arrow"
+            };
+            let _ = e.set_damage_cooldown_time(&mut **h, 0);
+            let _ = e.set_invulnerable_time(&mut **h, 0);
+            ok = e.hurt(&mut **h, fallback, amount, None, shooter).unwrap_or(false);
+        }
+        ok
+    }
+    fn is_entity_dead(&self, target_id: i64) -> bool {
+        let Some(e) = self.0.entity(target_id) else {
+            return true;
+        };
+        let h = self.0.host.borrow();
+        h.living(e)
+            .and_then(|l| l.health(&**h))
+            .is_some_and(|hp| hp <= 0.0)
+    }
+}
+
+/// Explosions are not yet bridged to the world (no block destruction / splash damage).
+struct Explosion<'a, 'b>(&'b Shared<'a>);
+impl ExplosionWorldBackend for Explosion<'_, '_> {
+    fn block_blast_resistance(&self, _block_pos: [i32; 3]) -> Option<f32> {
+        None
+    }
+    fn has_block_occlusion(&self, _from: [f64; 3], _to: [f64; 3]) -> bool {
+        false
+    }
+    fn entities_in_aabb(&self, _min: [f64; 3], _max: [f64; 3]) -> Vec<ExplosionEntityCandidate> {
+        Vec::new()
+    }
+    fn destroy_blocks(&mut self, _center: [f64; 3], _radius: f32, _blocks: &[[i32; 3]]) {}
+    fn reset_damage_cooldown(&mut self, _target_id: i64) {}
+    fn hurt_explosion_entity(
+        &mut self,
+        _target_id: i64,
+        _damage_type: &str,
+        _amount: f32,
+        _bullet_id: Option<u64>,
+        _shooter_id: Option<i64>,
+    ) -> bool {
+        false
+    }
+    fn add_entity_impulse(&mut self, _target_id: i64, _delta_vel: [f64; 3]) {}
+}
+
+impl NetworkPacketDispatcher for TaczRuntime {
+    fn on_c2s_shoot(&self, host: &mut dyn ServerHost, player: PlayerRef, msg: ClientMessagePlayerShoot) {
+        self.on_shoot(host, player, msg.timestamp);
+    }
+
+    fn on_c2s_reload(&self, host: &mut dyn ServerHost, player: PlayerRef, _msg: ClientMessageReloadGun) {
+        let now = now_millis();
+        let Some(stack) = self.held_gun(host, player) else { return };
+        let Some(item) = GunItemState::read_from_stack(&stack) else { return };
+        let store = self.store.load_full();
+        let Some(gd) = store.get_gun_data(&item.gun_id) else { return };
+        let reserve = self.reserve_ammo(host, player, &gd.ammo);
+        self.with_gun(host, player, |s, st, gd, _c, item, state| {
+            let (r, out) = s.fsm.try_reload(now, reserve, gd, Some(st), item, state);
+            (r, out)
+        });
+    }
+
+    fn on_c2s_cancel_reload(&self, host: &mut dyn ServerHost, player: PlayerRef) {
+        self.with_gun(host, player, |s, _st, _gd, _c, _i, state| ((), s.fsm.cancel_reload(state)));
+    }
+
+    fn on_c2s_aim(&self, host: &mut dyn ServerHost, player: PlayerRef, msg: ClientMessagePlayerAim) {
+        let now = now_millis();
+        self.with_gun(host, player, |s, _st, _gd, _c, _i, state| {
+            let (r, out) = s.fsm.try_aim(now, msg.is_aim, state);
+            (r, out)
+        });
+    }
+
+    fn on_c2s_bolt(&self, host: &mut dyn ServerHost, player: PlayerRef) {
+        let now = now_millis();
+        self.with_gun(host, player, |s, _st, gd, _c, item, state| {
+            let (r, out) = s.fsm.try_bolt(now, gd, item, state);
+            (r, out)
+        });
+    }
+
+    fn on_c2s_draw(&self, host: &mut dyn ServerHost, player: PlayerRef, _msg: ClientMessagePlayerDraw) {
+        let now = now_millis();
+        self.with_gun(host, player, |s, _st, gd, _c, item, state| {
+            ((), s.fsm.try_draw(now, 0.0, gd, item, state))
+        });
+    }
+
+    fn on_c2s_fire_select(&self, host: &mut dyn ServerHost, player: PlayerRef) {
+        let now = now_millis();
+        self.with_gun(host, player, |s, _st, gd, _c, item, state| {
+            let (r, out) = s.fsm.try_fire_select(now, gd, item, state);
+            (r, out)
+        });
+    }
+
+    fn on_c2s_melee(&self, host: &mut dyn ServerHost, player: PlayerRef) {
+        let now = now_millis();
+        self.with_gun(host, player, |s, _st, gd, _c, item, state| {
+            let (r, out) = s.fsm.try_melee(now, gd, item, state);
+            (r, out)
+        });
+    }
+
+    fn on_c2s_crawl(&self, host: &mut dyn ServerHost, player: PlayerRef, msg: ClientMessagePlayerCrawl) {
+        if let Ok(mut m) = self.shooters.lock() {
+            m.entry(player).or_default().is_crawling = msg.is_crawl;
+        }
+        let _ = host;
+    }
+
+    fn on_c2s_unload(&self, _host: &mut dyn ServerHost, _player: PlayerRef, _msg: ClientMessageUnloadGun) {}
+
+    fn on_server_sync_base_timestamp(&self, _host: &mut dyn ServerHost, player: PlayerRef) {
+        if let Ok(mut m) = self.shooters.lock() {
+            m.entry(player).or_default().base_timestamp = 0;
+        }
+    }
+
+    fn on_client_sync_base_timestamp(&self, _host: &mut dyn ClientHost) {}
+
+    fn on_s2c_gun_fire(&self, host: &mut dyn ClientHost, msg: ServerMessageGunFire) {
+        let store = self.store.load_full();
+        let Ok(mut cr) = self.client_render.lock() else {
+            return;
+        };
+        cr.anim_fsm.trigger_shoot();
+        cr.fx_pending_shot = true;
+        cr.muzzle_flash_until_ms = now_millis() + 50;
+        if let Ok(gun_id) = ResourceId::parse(&msg.gun_id)
+            && let Some(gd) = store.get_gun_data(&gun_id)
+        {
+            cr.recoil.on_shoot(gd, 1.0);
+        }
+        if let Some(player) = host.local_player() {
+            let e = player.entity();
+            if let (Some(pos), Some(rot)) = (e.position(host), e.rotation(host)) {
+                let eye = e.eye_height(host).unwrap_or(1.62);
+                let origin = [pos[0], pos[1] + eye, pos[2]];
+                let yaw = (rot[0] as f64).to_radians();
+                let pitch = (rot[1] as f64).to_radians();
+                let fwd = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
+                let right = [-yaw.cos(), 0.0, -yaw.sin()];
+                // up = right x forward (flipped to point skyward)
+                let mut up = [
+                    right[1] * fwd[2] - right[2] * fwd[1],
+                    right[2] * fwd[0] - right[0] * fwd[2],
+                    right[0] * fwd[1] - right[1] * fwd[0],
+                ];
+                if up[1] < 0.0 {
+                    up = [-up[0], -up[1], -up[2]];
+                }
+                let comb = |a: f64, b: f64, c: f64| {
+                    [
+                        right[0] * a + up[0] * b + fwd[0] * c,
+                        right[1] * a + up[1] * b + fwd[1] * c,
+                        right[2] * a + up[2] * b + fwd[2] * c,
+                    ]
+                };
+
+                // Gunpack data: tracer colour (gun override, then ammo) and shell look/ballistics.
+                let (gun_disp, ammo_disp) = ResourceId::parse(&msg.gun_id)
+                    .ok()
+                    .map(|gid| {
+                        let gd = cr.assets.resolve_gun_display(&store, &gid).cloned();
+                        let ammo_disp = store
+                            .get_gun_data(&gid)
+                            .and_then(|g| store.ammo_index.get(&g.ammo))
+                            .and_then(|i| cr.assets.ammo_displays.get(&i.display).cloned());
+                        (gd, ammo_disp)
+                    })
+                    .unwrap_or((None, None));
+                let parse_rgb = |t: &str| u32::from_str_radix(t.trim_start_matches('#'), 16).ok();
+                let tracer_rgb = gun_disp
+                    .as_ref()
+                    .and_then(|d| d.ammo.as_ref())
+                    .and_then(|a| a.tracer_color.as_deref())
+                    .and_then(parse_rgb)
+                    .or_else(|| {
+                        ammo_disp
+                            .as_ref()
+                            .and_then(|a| a.tracer_color.as_deref())
+                            .and_then(parse_rgb)
+                    })
+                    .unwrap_or(0xFFCC66);
+
+                let muzzle = match cr.last_muzzle_view {
+                    Some(v) => comb(v[0] as f64, v[1] as f64, -(v[2] as f64)),
+                    None => comb(0.22, -0.14, 0.7),
+                };
+                let start = [origin[0] + muzzle[0], origin[1] + muzzle[1], origin[2] + muzzle[2]];
+                let end = [
+                    origin[0] + fwd[0] * 48.0,
+                    origin[1] + fwd[1] * 48.0,
+                    origin[2] + fwd[2] * 48.0,
+                ];
+                cr.tracers.push(start, end, tracer_rgb);
+
+                let shell_cfg = gun_disp
+                    .as_ref()
+                    .and_then(|d| d.shell.clone())
+                    .or_else(|| ammo_disp.as_ref().and_then(|a| a.shell.clone()))
+                    .unwrap_or_default();
+                let tex_id = ammo_disp
+                    .as_ref()
+                    .and_then(|a| a.shell.as_ref())
+                    .and_then(|s| s.texture.clone())
+                    .or(shell_cfg.texture.clone());
+                let color = tex_id
+                    .and_then(|t| cr.assets.get_texture(&t).map(average_rgb))
+                    .unwrap_or(0xD4AF37);
+                let rnd = |amp: f32| {
+                    let r = self.next_rand() * 2.0 - 1.0;
+                    r * amp as f64
+                };
+                let iv = shell_cfg.initial_velocity;
+                let rv = shell_cfg.random_velocity;
+                let v = comb(
+                    iv[0] as f64 + rnd(rv[0]),
+                    iv[1] as f64 + rnd(rv[1]),
+                    iv[2] as f64 + rnd(rv[2]),
+                );
+                let a = shell_cfg.acceleration;
+                let accel = if a == [0.0; 3] { [0.0, -10.0, 0.0] } else { [a[0] as f64, a[1] as f64, a[2] as f64] };
+                let eject = match cr.last_shell_view {
+                    Some(v) => comb(v[0] as f64, v[1] as f64, -(v[2] as f64)),
+                    None => comb(0.18, -0.1, 0.35),
+                };
+                cr.shells.spawn_full(
+                    [origin[0] + eject[0], origin[1] + eject[1], origin[2] + eject[2]],
+                    v,
+                    accel,
+                    shell_cfg.living_time.max(0.3),
+                    shell_cfg.angular_velocity[1].to_radians(),
+                    color,
+                );
+            }
+        }
+    }
+
+    fn on_s2c_gun_reload(&self, _host: &mut dyn ClientHost, msg: ServerMessageGunReload) {
+        if let Ok(mut cr) = self.client_render.lock() {
+            cr.anim_fsm.trigger_reload(msg.is_empty);
+        }
+    }
+
+    fn on_s2c_gun_draw(&self, host: &mut dyn ClientHost, msg: ServerMessageGunDraw) {
+        let store = self.store.load_full();
+        if let Ok(mut cr) = self.client_render.lock()
+            && let Ok(gun_id) = ResourceId::parse(&msg.gun_id)
+        {
+            let already_drawing_same = cr.last_held_gun.as_ref() == Some(&gun_id)
+                && cr.anim_fsm.state == crate::client_render::anim_fsm::GunAnimState::Draw;
+            if !already_drawing_same {
+                cr.switch_held_gun(Some(host), &store, &gun_id);
+            }
+        }
+    }
+
+    fn on_s2c_gun_bolt(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunBolt) {
+        if let Ok(mut cr) = self.client_render.lock() {
+            cr.anim_fsm.trigger_bolt();
+        }
+    }
+
+    fn on_s2c_gun_melee(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunMelee) {
+        if let Ok(mut cr) = self.client_render.lock() {
+            cr.anim_fsm.trigger_melee();
+        }
+    }
+
+    fn on_s2c_gun_hurt(&self, host: &mut dyn ClientHost, msg: ServerMessageGunHurt) {
+        let store = self.store.load_full();
+        if let Ok(mut cr) = self.client_render.lock() {
+            let cr = &mut *cr;
+            cr.hit_marker.record_hit(now_millis(), msg.is_headshot, false);
+            let disp = ResourceId::parse(&msg.gun_id)
+                .ok()
+                .and_then(|gid| cr.assets.resolve_gun_display(&store, &gid).cloned());
+            let key = if msg.is_headshot {
+                "head_hit"
+            } else {
+                "flesh_hit"
+            };
+            cr.sound.play_gun_sound(
+                Some(host),
+                &mut cr.assets,
+                disp.as_ref(),
+                key,
+                0.8,
+                1.0,
+                false,
+            );
+        }
+    }
+
+    fn on_s2c_gun_kill(&self, host: &mut dyn ClientHost, msg: ServerMessageGunKill) {
+        let store = self.store.load_full();
+        if let Ok(mut cr) = self.client_render.lock() {
+            let cr = &mut *cr;
+            cr.hit_marker.record_hit(now_millis(), msg.is_headshot, true);
+            let disp = ResourceId::parse(&msg.gun_id)
+                .ok()
+                .and_then(|gid| cr.assets.resolve_gun_display(&store, &gid).cloned());
+            cr.sound.play_gun_sound(
+                Some(host),
+                &mut cr.assets,
+                disp.as_ref(),
+                "kill",
+                0.9,
+                1.0,
+                false,
+            );
+        }
+    }
+
+    fn on_s2c_bullet_hit_block(
+        &self,
+        _host: &mut dyn ClientHost,
+        msg: ServerMessageBulletHitBlock,
+    ) {
+        if let Ok(mut cr) = self.client_render.lock() {
+            cr.tracers.clip_latest([msg.hit_x, msg.hit_y, msg.hit_z]);
+            cr.bullet_holes
+                .spawn([msg.hit_x, msg.hit_y, msg.hit_z], msg.direction);
+            // Dust from the ammo display's `hit_surface_particles`.
+            let store = self.store.load_full();
+            let cfgs = ResourceId::parse(&msg.ammo_id)
+                .ok()
+                .and_then(|id| store.ammo_index.get(&id).map(|i| i.display.clone()))
+                .and_then(|d| cr.assets.ammo_displays.get(&d).map(|a| a.hit_surface_particles.clone()))
+                .unwrap_or_default();
+            let cfgs = if cfgs.is_empty() {
+                // Ammo without its own config still raises a small puff (TaCZ's default look).
+                vec![crate::client_render::display_data::HitSurfaceParticle {
+                    name: "minecraft:cloud".into(),
+                    count: 3,
+                    life_time: 8.0,
+                    color: Some("#8A8175".into()),
+                    scale: 0.7,
+                    surface_offset: 0.045,
+                    random_offset: 0.018,
+                    normal_speed: 0.1,
+                    random_speed: 0.02,
+                    spread_angle: 15.0,
+                }]
+            } else {
+                cfgs
+            };
+            for cfg in &cfgs {
+                cr.dust.spawn([msg.hit_x, msg.hit_y, msg.hit_z], msg.direction, cfg);
+            }
+        }
+    }
+
+    fn on_s2c_sound(&self, host: &mut dyn ClientHost, msg: ServerMessageSound) {
+        let store = self.store.load_full();
+        if let Ok(mut cr) = self.client_render.lock() {
+            let cr = &mut *cr;
+            let disp = ResourceId::parse(&msg.gun_id)
+                .ok()
+                .and_then(|gid| cr.assets.resolve_gun_display(&store, &gid).cloned());
+            let interruptible = msg.sound_name.starts_with("reload")
+                || msg.sound_name.starts_with("inspect")
+                || msg.sound_name == "draw";
+            cr.sound.play_gun_sound(
+                Some(host),
+                &mut cr.assets,
+                disp.as_ref(),
+                &msg.sound_name,
+                msg.volume,
+                msg.pitch,
+                interruptible,
+            );
+        }
+    }
+}

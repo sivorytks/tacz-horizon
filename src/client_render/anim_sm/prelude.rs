@@ -1,0 +1,276 @@
+//! Lua source of the animation state machine runtime (a `.rs` file so native builds ship it).
+
+pub const PRELUDE: &str = r####"-- Runtime for TaCZ's Lua animation state machines (LuaAnimationStateMachine / AnimationStateContext /
+-- AnimationController), written in Lua so the gunpack scripts run unchanged.
+-- Rust provides: __env (per-frame inputs), __anim_length(name), __emit_track(...), __emit_event(kind, a).
+
+PLAY_ONCE_HOLD = 0
+PLAY_ONCE_STOP = 1
+LOOP = 2
+
+INPUT_DRAW = "draw"
+INPUT_PUT_AWAY = "put_away"
+INPUT_SHOOT = "shoot"
+INPUT_RELOAD = "reload"
+INPUT_INSPECT = "inspect"
+INPUT_BOLT = "bolt"
+INPUT_FIRE_SELECT = "fire_select"
+INPUT_IDLE = "idle"
+INPUT_WALK = "walk"
+INPUT_RUN = "run"
+INPUT_CANCEL_RELOAD = "cancel_reload"
+INPUT_BAYONET_MUZZLE = "bayonet_muzzle"
+INPUT_BAYONET_STOCK = "bayonet_stock"
+INPUT_BAYONET_PUSH = "bayonet_push"
+
+NOT_RELOADING = 0
+TACTICAL_RELOAD_FEEDING = 1
+TACTICAL_RELOAD_FINISHING = 2
+EMPTY_RELOAD_FEEDING = 3
+EMPTY_RELOAD_FINISHING = 4
+
+__env = {}
+
+local sm = { M = nil, states = {}, lines = {}, pending = {}, busy = false, hide_cross = false }
+local Ctx = {}
+Ctx.__index = Ctx
+local ctx = setmetatable({}, Ctx)
+
+local function new_track()
+    return { state = "empty", name = "", mode = LOOP, blending = false, time = 0, length = 0,
+             trans_dur = 0, trans_t = 0, prev_name = "", prev_time = 0, serial = 0 }
+end
+
+function Ctx:ensureTrackLineSize(n)
+    while #sm.lines < n do sm.lines[#sm.lines + 1] = {} end
+end
+function Ctx:getTrackLineSize() return #sm.lines end
+function Ctx:ensureTracksAmount(line, n)
+    local l = sm.lines[line + 1]
+    if l == nil then Ctx.ensureTrackLineSize(self, line + 1); l = sm.lines[line + 1] end
+    while #l < n do l[#l + 1] = new_track() end
+end
+function Ctx:getTrack(line, idx)
+    local l = sm.lines[line + 1]
+    if l == nil then Ctx.ensureTracksAmount(self, line, idx + 1); l = sm.lines[line + 1] end
+    if l[idx + 1] == nil then Ctx.ensureTracksAmount(self, line, idx + 1) end
+    return l[idx + 1]
+end
+function Ctx:findIdleTrack(line)
+    local l = sm.lines[line + 1]
+    if l == nil then return nil end
+    for i = 1, #l do
+        if l[i].state == "empty" then return l[i] end
+    end
+    return nil
+end
+function Ctx:assignNewTrack(line)
+    local l = sm.lines[line + 1]
+    local t = new_track()
+    l[#l + 1] = t
+    return t
+end
+function Ctx:getAsSingletonTrack(line) return Ctx.getTrack(self, line, 0) end
+
+function Ctx:hasAnimationPrototype(name) return __anim_length(name) ~= nil end
+
+function Ctx:runAnimation(name, track, blending, play_type, transition)
+    local len = __anim_length(name)
+    if len == nil or track == nil then return end
+    transition = transition or 0
+    if track.state ~= "empty" and transition > 0 and track.name ~= "" then
+        track.prev_name = track.name
+        track.prev_time = track.time
+        track.trans_dur = transition
+    else
+        track.prev_name = ""
+        track.trans_dur = 0
+    end
+    track.trans_t = 0
+    track.name = name
+    track.length = len
+    track.time = 0
+    track.mode = play_type
+    track.blending = blending and true or false
+    track.state = "playing"
+    track.serial = track.serial + 1
+end
+function Ctx:stopAnimation(track)
+    if track == nil then return end
+    track.state = "empty"
+    track.name = ""
+    track.prev_name = ""
+end
+function Ctx:holdAnimation(track)
+    if track == nil or track.state == "empty" then return end
+    track.state = "hold"
+end
+function Ctx:pauseAnimation(track)
+    if track ~= nil and track.state == "playing" then track.state = "paused" end
+end
+function Ctx:resumeAnimation(track)
+    if track ~= nil and track.state == "paused" then track.state = "playing" end
+end
+function Ctx:isStopped(track) return track == nil or track.state == "empty" end
+function Ctx:isHolding(track) return track ~= nil and track.state == "hold" end
+function Ctx:isPause(track) return track ~= nil and track.state == "paused" end
+function Ctx:setAnimationProgress(track, progress, normalized)
+    if track == nil or track.state == "empty" then return end
+    if normalized then progress = progress * track.length end
+    if progress < 0 then progress = 0 end
+    track.time = progress
+    if track.time < track.length and track.state == "hold" then track.state = "playing" end
+end
+function Ctx:adjustAnimationProgress(track, delta, normalized)
+    if track == nil or track.state == "empty" then return end
+    if normalized then delta = delta * track.length end
+    local t = track.time + delta
+    if t < 0 then t = 0 end
+    track.time = t
+    if track.time < track.length and track.state == "hold" then track.state = "playing" end
+end
+
+-- state machine driver -------------------------------------------------------------------------
+local function process_pending()
+    sm.busy = true
+    local i = 1
+    while i <= #sm.pending and i < 64 do
+        local input = sm.pending[i]
+        i = i + 1
+        for si = 1, #sm.states do
+            local s = sm.states[si]
+            if s.transition ~= nil then
+                local ns = s.transition(sm.M, ctx, input)
+                if ns ~= nil then
+                    if s.exit ~= nil then s.exit(sm.M, ctx) end
+                    sm.states[si] = ns
+                    if ns.entry ~= nil then ns.entry(sm.M, ctx) end
+                end
+            end
+        end
+    end
+    sm.pending = {}
+    sm.busy = false
+end
+
+function Ctx:trigger(input)
+    sm.pending[#sm.pending + 1] = input
+    if not sm.busy then process_pending() end
+end
+
+-- queries (values are pushed by Rust every frame into __env) -------------------------------------
+function Ctx:getFireMode() return __env.fire_mode or 0 end
+function Ctx:getAmmoCount() return __env.ammo or 0 end
+function Ctx:getMaxAmmoCount() return __env.max_ammo or 0 end
+function Ctx:hasBulletInBarrel() return __env.bullet_in_barrel and true or false end
+function Ctx:hasAmmoToConsume() return __env.has_ammo_to_consume and true or false end
+function Ctx:getMagExtentLevel() return __env.mag_ext or 0 end
+function Ctx:isCrawl() return __env.crawl and true or false end
+function Ctx:isAiming() return __env.aiming and true or false end
+function Ctx:getAimingProgress() return __env.aim_progress or 0 end
+function Ctx:getPutAwayTime() return __env.put_away_time or 0.5 end
+function Ctx:getCurrentTimestamp() return __env.now_ms or 0 end
+function Ctx:getLastShootTimestamp() return __env.last_shoot_ms or 0 end
+function Ctx:getShootInterval() return __env.shoot_interval_ms or 0 end
+function Ctx:getShootCoolDown() return __env.shoot_cooldown_ms or 0 end
+function Ctx:adjustClientShootInterval(v) end
+function Ctx:isOnGround() return __env.on_ground ~= false end
+function Ctx:isInputUp() return __env.input_up and true or false end
+function Ctx:isInputDown() return __env.input_down and true or false end
+function Ctx:isInputLeft() return __env.input_left and true or false end
+function Ctx:isInputRight() return __env.input_right and true or false end
+function Ctx:getWalkDist() return (__env.walk_dist or 0) - (sm.walk_anchor or 0) end
+function Ctx:anchorWalkDist() sm.walk_anchor = __env.walk_dist or 0 end
+function Ctx:shouldSlide() return __env.slide and true or false end
+function Ctx:isCharging() return __env.charging and true or false end
+function Ctx:isOverHeat() return __env.over_heat and true or false end
+function Ctx:getReloadStateType() return __env.reload_state or NOT_RELOADING end
+function Ctx:getStateMachineParams() return __env.params or {} end
+function Ctx:getAttachment(kind)
+    local a = __env.attachments
+    if a ~= nil and a[kind] ~= nil then return a[kind] end
+    return "tacz:empty"
+end
+function Ctx:popShellFrom(i) __emit_event("shell", i or 0) end
+function Ctx:setShouldHideCrossHair(v) sm.hide_cross = v and true or false end
+function Ctx:shouldHideCrossHair() return sm.hide_cross end
+
+-- public entry points used by Rust ----------------------------------------------------------------
+function __sm_load(M)
+    sm.M = M
+    sm.lines = {}
+    sm.states = {}
+    sm.pending = {}
+    sm.walk_anchor = 0
+    sm.busy = true
+    if M.initialize ~= nil then M:initialize(ctx) end
+    local list = M:states()
+    for i = 1, #list do sm.states[i] = list[i] end
+    for i = 1, #sm.states do
+        local s = sm.states[i]
+        if s.entry ~= nil then s.entry(sm.M, ctx) end
+    end
+    sm.busy = false
+    process_pending()
+end
+
+function __sm_trigger(input)
+    ctx:trigger(input)
+end
+
+function __sm_update(dt)
+    -- advance tracks
+    for li = 1, #sm.lines do
+        local l = sm.lines[li]
+        for ti = 1, #l do
+            local t = l[ti]
+            if t.state == "playing" then
+                t.time = t.time + dt
+                if t.mode == LOOP then
+                    if t.length > 0 and t.time >= t.length then t.time = t.time % t.length end
+                elseif t.time >= t.length then
+                    if t.mode == PLAY_ONCE_HOLD then
+                        t.time = t.length
+                        t.state = "hold"
+                    else
+                        t.state = "empty"
+                        t.name = ""
+                        t.prev_name = ""
+                    end
+                end
+            end
+            if t.trans_dur > 0 then
+                t.trans_t = t.trans_t + dt
+                if t.trans_t >= t.trans_dur then t.trans_dur = 0; t.prev_name = "" end
+            end
+        end
+    end
+    sm.busy = true
+    for i = 1, #sm.states do
+        local s = sm.states[i]
+        if s.update ~= nil then s.update(sm.M, ctx) end
+    end
+    sm.busy = false
+    process_pending()
+end
+
+function __sm_snapshot()
+    for li = 1, #sm.lines do
+        local l = sm.lines[li]
+        for ti = 1, #l do
+            local t = l[ti]
+            if t.state ~= "empty" and t.name ~= "" then
+                __emit_track(li - 1, ti - 1, t.serial, t.name, t.time, t.length, t.blending,
+                    t.mode == LOOP, t.trans_t, t.trans_dur, t.prev_name, t.prev_time)
+            end
+        end
+    end
+    __emit_event("hide_crosshair", sm.hide_cross and 1 or 0)
+end
+
+function __sm_track_state(line, idx)
+    local l = sm.lines[line + 1]
+    if l == nil or l[idx + 1] == nil then return "empty" end
+    return l[idx + 1].state
+end
+"####;

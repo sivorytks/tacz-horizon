@@ -1,0 +1,640 @@
+//! Module D (`client_render`): Bedrock Geo models, animations, 1st-person render,
+//! recoil/FOV, world effects, `GunHudOverlay`, sound manager, PiP scope, and workbench GUI.
+
+pub mod anim_fsm;
+pub mod anim_sm;
+pub mod animation;
+pub mod bedrock_geo;
+pub mod camera;
+pub mod crosshair;
+pub mod display_data;
+pub mod dynamics;
+pub mod first_person;
+pub mod hud;
+pub mod molang;
+pub mod particles;
+pub mod pip_scope;
+pub mod recoil;
+pub mod shells_decals;
+pub mod slot_icon;
+pub mod sound;
+pub mod workbench_gui;
+pub mod world_effects;
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use mod_api::{ClientHost, DynamicTextureError, Identifier};
+
+use anim_fsm::GunAnimationStateContext;
+use animation::parse_bedrock_animations;
+use bedrock_geo::{BakedGeoModel, bake_model, parse_bedrock_geo};
+use crosshair::HitMarkerState;
+use display_data::{ClientAssetStore, DecodedTexture};
+use dynamics::SecondOrderDynamics;
+use first_person::dynamic_gun_uv_sprite_id;
+use recoil::RecoilController;
+use shells_decals::{BulletHolePool, ShellPool};
+use sound::SoundPlayManager;
+use world_effects::TracerPool;
+
+use crate::gunpack::ResourceId;
+use crate::gunpack::store::GunPackStore;
+
+pub fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Central client-side render, animation, HUD, and audio state.
+pub struct ClientRenderState {
+    pub assets: ClientAssetStore,
+    pub baked_models: HashMap<ResourceId, BakedGeoModel>,
+    pub failed_models: HashMap<ResourceId, i64>,
+    pub uploaded_hud_textures: HashSet<String>,
+    pub failed_hud_textures: HashSet<String>,
+    pub hud_texture_dims: HashMap<String, (u32, u32)>,
+    pub active_gun_uv_sprite: Option<String>,
+    pub active_gun_uv_source: Option<ResourceId>,
+    pub failed_gun_uv_textures: HashSet<ResourceId>,
+    pub anim_fsm: GunAnimationStateContext,
+    pub recoil: RecoilController,
+    pub ads_dynamics: SecondOrderDynamics,
+    pub sound: SoundPlayManager,
+    pub tracers: TracerPool,
+    pub shells: ShellPool,
+    pub bullet_holes: BulletHolePool,
+    pub dust: shells_decals::DustPool,
+    pub hit_marker: HitMarkerState,
+    pub last_held_gun: Option<ResourceId>,
+    pub last_held_ammo: u32,
+    pub putting_away: Option<(ResourceId, Option<String>, u32)>,
+    pub pending_draw_gun: Option<ResourceId>,
+    pub is_aiming: bool,
+    pub muzzle_flash_until_ms: i64,
+    pub last_tick_ms: i64,
+    pub last_render_instant: Option<Instant>,
+    pub elapsed_s: f32,
+    pub fx: particles::ParticleSystem,
+    pub fx_ready: bool,
+    pub last_muzzle_view: Option<[f32; 3]>,
+    pub last_shell_view: Option<[f32; 3]>,
+    pub fx_pending_shot: bool,
+    /// `(definition index, alpha level)` -> (sprite id, texture size) of uploaded particle textures.
+    pub fx_sprites: HashMap<(usize, usize), (String, f32, f32)>,
+    pub last_dt: f32,
+    pub last_player_pos: Option<[f64; 3]>,
+    pub walk_dist: f64,
+}
+
+impl Default for ClientRenderState {
+    fn default() -> Self {
+        Self {
+            assets: ClientAssetStore::default(),
+            baked_models: HashMap::new(),
+            failed_models: HashMap::new(),
+            uploaded_hud_textures: HashSet::new(),
+            failed_hud_textures: HashSet::new(),
+            hud_texture_dims: HashMap::new(),
+            active_gun_uv_sprite: None,
+            active_gun_uv_source: None,
+            failed_gun_uv_textures: HashSet::new(),
+            anim_fsm: GunAnimationStateContext::default(),
+            recoil: RecoilController::default(),
+            ads_dynamics: SecondOrderDynamics::new(4.5, 0.9, 0.0, 0.0),
+            sound: SoundPlayManager::default(),
+            tracers: TracerPool::default(),
+            shells: ShellPool::default(),
+            bullet_holes: BulletHolePool::default(),
+            dust: shells_decals::DustPool::default(),
+            hit_marker: HitMarkerState::default(),
+            last_held_gun: None,
+            last_held_ammo: 0,
+            putting_away: None,
+            pending_draw_gun: None,
+            is_aiming: false,
+            muzzle_flash_until_ms: 0,
+            last_tick_ms: 0,
+            last_render_instant: None,
+            elapsed_s: 0.0,
+            fx: particles::ParticleSystem::default(),
+            fx_ready: false,
+            last_muzzle_view: None,
+            last_shell_view: None,
+            fx_pending_shot: false,
+            fx_sprites: HashMap::new(),
+            last_dt: 0.016,
+            last_player_pos: None,
+            walk_dist: 0.0,
+        }
+    }
+}
+
+/// Alpha levels pre-baked for each particle texture (the draw API tints colour only, so fading is
+/// done by choosing one of these).
+pub const FX_ALPHA_LEVELS: [f32; 3] = [1.0, 0.6, 0.3];
+
+impl ClientRenderState {
+    /// Parses the gunpack's particle definitions once.
+    pub fn ensure_fx_defs(&mut self) {
+        if self.fx_ready || !self.assets.loaded {
+            return;
+        }
+        self.fx_ready = true;
+        self.fx.defs.clear();
+        for (stem, text) in &self.assets.particle_defs {
+            match particles::ParticleDef::parse(text) {
+                Ok(d) => self.fx.defs.push(d),
+                Err(e) => log::warn!("[tacz] particle definition '{stem}': {e}"),
+            }
+        }
+    }
+
+    /// Uploads the textures of all particle definitions (client tick: needs a mutable host).
+    pub fn upload_fx_textures(&mut self, host: &mut dyn ClientHost) {
+        self.ensure_fx_defs();
+        for (i, def) in self.fx.defs.clone().iter().enumerate() {
+            if self.fx_sprites.contains_key(&(i, 0)) || self.fx_sprites.contains_key(&(i, usize::MAX)) {
+                continue;
+            }
+            let Ok(res) = ResourceId::parse(&def.texture) else { continue };
+            let Some(mut tex) = self.assets.get_texture(&res).cloned() else {
+                self.fx_sprites.insert((i, usize::MAX), (String::new(), 0.0, 0.0));
+                continue;
+            };
+            // Keep every side within the dynamic texture limit (1024) and the atlas half small.
+            let mut scale_div = 1.0f32;
+            while tex.width > 600 || tex.height > 600 {
+                tex = downscale_rgba_2x(&tex);
+                scale_div *= 2.0;
+            }
+            let _ = scale_div;
+            for (lvl, alpha) in FX_ALPHA_LEVELS.iter().enumerate() {
+                let mut rgba = tex.rgba.clone();
+                for px in rgba.chunks_exact_mut(4) {
+                    if def.additive {
+                        // Additive blending saturates towards white over bright scenes; the draw API
+                        // only alpha-blends, so lift the colour to match the original's look.
+                        for c in &mut px[..3] {
+                            *c = (*c as f32 + (255.0 - *c as f32) * 0.6) as u8;
+                        }
+                    }
+                    px[3] = (px[3] as f32 * alpha) as u8;
+                }
+                let id = format!("tacz:fx/{}_{lvl}", def.identifier.replace(':', "_"));
+                let Ok(ident) = Identifier::parse(&id) else { continue };
+                match host.create_dynamic_texture(&ident, tex.width, tex.height, &rgba) {
+                    Ok(()) | Err(DynamicTextureError::NameTaken) => {
+                        self.fx_sprites.insert((i, lvl), (id, tex.width as f32, tex.height as f32));
+                    }
+                    Err(e) => log::warn!("[tacz] particle texture '{id}' upload failed: {e:?}"),
+                }
+            }
+        }
+    }
+
+    /// Copies the held gun's item state into the Lua state machine's inputs.
+    pub fn set_held_item_env(&mut self, item: &crate::gun_fsm::item_state::GunItemState, max_ammo: u32) {
+        use crate::gunpack::gun_data::FireMode;
+        let env = &mut self.anim_fsm.env;
+        env.fire_mode = match item.fire_mode {
+            FireMode::Auto => 1,
+            FireMode::Semi => 2,
+            FireMode::Burst => 3,
+            FireMode::Unknown => 0,
+        };
+        env.ammo = item.ammo_count as i64;
+        env.max_ammo = max_ammo as i64;
+        env.bullet_in_barrel = item.has_bullet_in_barrel;
+        env.has_ammo_to_consume = item.ammo_count > 0 || item.has_bullet_in_barrel;
+        env.over_heat = item.overheated;
+        env.attachments = item
+            .attachments
+            .iter()
+            .map(|(k, v)| {
+                let name = match k {
+                    crate::gunpack::item_data::AttachmentType::Scope => "SCOPE",
+                    crate::gunpack::item_data::AttachmentType::Muzzle => "MUZZLE",
+                    crate::gunpack::item_data::AttachmentType::Stock => "STOCK",
+                    crate::gunpack::item_data::AttachmentType::Grip => "GRIP",
+                    crate::gunpack::item_data::AttachmentType::Laser => "LASER",
+                    crate::gunpack::item_data::AttachmentType::ExtendedMag => "EXTENDED_MAG",
+                    crate::gunpack::item_data::AttachmentType::None => "NONE",
+                };
+                (name.to_owned(), v.attachment_id.to_string())
+            })
+            .collect();
+    }
+
+    /// Updates walking inputs from the local player's movement since the last tick.
+    pub fn set_movement_env(&mut self, pos: [f64; 3], keys: [bool; 5]) {
+        let [w, a, s, d, sprint_key] = keys;
+        let (dx, dz) = match self.last_player_pos {
+            Some(p) => (pos[0] - p[0], pos[2] - p[2]),
+            None => (0.0, 0.0),
+        };
+        let dy = self.last_player_pos.map(|p| pos[1] - p[1]).unwrap_or(0.0);
+        self.last_player_pos = Some(pos);
+        let speed = (dx * dx + dz * dz).sqrt();
+        self.walk_dist += speed;
+        let env = &mut self.anim_fsm.env;
+        env.walk_dist = self.walk_dist;
+        env.input_up = w;
+        env.input_down = s;
+        env.input_left = a;
+        env.input_right = d;
+        env.on_ground = dy.abs() < 0.02;
+        let kind = if speed < 0.01 {
+            "idle"
+        } else if sprint_key && w && speed > 0.15 {
+            "run"
+        } else {
+            "walk"
+        };
+        self.anim_fsm.set_movement(kind);
+    }
+    pub fn ensure_assets_loaded(&mut self, tacz_dir: &Path) {
+        if !self.assets.loaded {
+            self.assets.load_from_dir(tacz_dir);
+        }
+    }
+
+    /// Returns (and lazily bakes) the Bedrock 3D model for `gun_id`, logging failures once.
+    pub fn get_or_bake_gun_model(
+        &mut self,
+        store: &GunPackStore,
+        gun_id: &ResourceId,
+    ) -> Option<&BakedGeoModel> {
+        let canonical_id = store
+            .normalize_gun_id(gun_id)
+            .unwrap_or_else(|| gun_id.clone());
+        if self.baked_models.contains_key(&canonical_id) {
+            return self.baked_models.get(&canonical_id);
+        }
+        // A failed bake is retried every few seconds (assets may still have been loading).
+        if let Some(&failed_at) = self.failed_models.get(&canonical_id) {
+            if now_millis() - failed_at < 3000 {
+                return None;
+            }
+            self.failed_models.remove(&canonical_id);
+        }
+
+        let Some(disp) = self.assets.resolve_gun_display(store, &canonical_id).cloned() else {
+            log::warn!(
+                "[tacz] display not found for gun_id='{}' (canonical='{}', index_display={:?}, loaded_displays={})",
+                gun_id,
+                canonical_id,
+                store.get_gun_display_id(&canonical_id),
+                self.assets.gun_displays.len(),
+            );
+            self.failed_models.insert(canonical_id, now_millis());
+            return None;
+        };
+        let Some(model_id) = disp.model.as_ref() else {
+            log::warn!("[tacz] display for '{}' has no 'model' field", canonical_id);
+            self.failed_models.insert(canonical_id, now_millis());
+            return None;
+        };
+        let Some(geo_json) = self.assets.read_geo_json(model_id) else {
+            log::warn!(
+                "[tacz] geo model '{}' not found for '{}' (geo_sources={})",
+                model_id,
+                canonical_id,
+                self.assets.geo_sources_len(),
+            );
+            self.failed_models.insert(canonical_id, now_millis());
+            return None;
+        };
+        let geo = match parse_bedrock_geo(&geo_json) {
+            Ok(g) => g,
+            Err(e) => {
+                log::warn!(
+                    "[tacz] failed to parse geo model '{}' for '{}': {e}",
+                    model_id,
+                    canonical_id
+                );
+                self.failed_models.insert(canonical_id, now_millis());
+                return None;
+            }
+        };
+        let baked = bake_model(&geo);
+        log::info!(
+            "[tacz] loaded gun model '{}' for '{}' (bones={}, texture={:?}, hud={:?})",
+            model_id,
+            canonical_id,
+            baked.bones.len(),
+            disp.texture,
+            disp.hud,
+        );
+        self.baked_models.insert(canonical_id.clone(), baked);
+        self.baked_models.get(&canonical_id)
+    }
+
+    /// Uploads the held gun's UV texture via `create_dynamic_texture`, freeing any previous gun UV texture
+    /// so we stay well within Horizon's per-mod dynamic texture budget.
+    pub fn ensure_gun_uv_texture_uploaded(
+        &mut self,
+        host: &mut dyn ClientHost,
+        store: &GunPackStore,
+        gun_id: &ResourceId,
+    ) {
+        let Some(disp) = self.assets.resolve_gun_display(store, gun_id).cloned() else {
+            return;
+        };
+        let Some(tex_res) = disp.texture else {
+            return;
+        };
+        if self.active_gun_uv_source.as_ref() == Some(&tex_res) {
+            return;
+        }
+        if self.failed_gun_uv_textures.contains(&tex_res) {
+            return;
+        }
+
+        // One persistent 512x512 image, updated on every gun change. Creating and freeing a new
+        // image per gun fragments the mod's half of the atlas page until `NoSlot` leaves guns white.
+        let sprite_id = "tacz:gun_uv_active".to_owned();
+        let Ok(ident) = Identifier::parse(&sprite_id) else {
+            self.failed_gun_uv_textures.insert(tex_res);
+            return;
+        };
+        let Some(tex) = self.assets.get_texture(&tex_res).cloned() else {
+            log::warn!("[tacz] gun uv texture '{tex_res}' not found or failed to decode");
+            self.failed_gun_uv_textures.insert(tex_res);
+            return;
+        };
+        // UVs are normalised, so any texture can be resampled (nearest) onto the fixed canvas.
+        let canvas = resample_nearest(&tex, GUN_UV_CANVAS, GUN_UV_CANVAS);
+
+        let result = if self.active_gun_uv_sprite.is_some() {
+            host.update_dynamic_texture(&ident, canvas.width, canvas.height, &canvas.rgba)
+        } else {
+            host.create_dynamic_texture(&ident, canvas.width, canvas.height, &canvas.rgba)
+        };
+        match result {
+            Ok(()) | Err(DynamicTextureError::NameTaken) => {
+                self.active_gun_uv_sprite = Some(sprite_id);
+                self.active_gun_uv_source = Some(tex_res);
+            }
+            Err(e) => {
+                log::warn!("[tacz] gun uv texture upload for '{tex_res}' failed: {e:?}");
+                // No room right now: retry on a later tick instead of giving up for good.
+                if !matches!(e, DynamicTextureError::NoSlot | DynamicTextureError::OverBudget) {
+                    self.failed_gun_uv_textures.insert(tex_res);
+                }
+            }
+        }
+    }
+
+    /// Loads animations for `gun_id` into `self.anim_fsm` when the held gun changes.
+    pub fn switch_held_gun(
+        &mut self,
+        host: Option<&dyn ClientHost>,
+        store: &GunPackStore,
+        gun_id: &ResourceId,
+    ) {
+        self.last_held_gun = Some(gun_id.clone());
+        self.sound.stop_interruptible(host);
+
+        let Some(disp) = self.assets.resolve_gun_display(store, gun_id).cloned() else {
+            log::warn!("[tacz] switch_held_gun: display not found for '{}'", gun_id);
+            return;
+        };
+        let clips = disp
+            .animation
+            .as_ref()
+            .and_then(|id| self.assets.read_animation_json(id))
+            .and_then(|txt| parse_bedrock_animations(&txt).ok())
+            .unwrap_or_default();
+
+        let fallback = disp
+            .use_default_animation
+            .as_deref()
+            .and_then(|kind| {
+                let id_str = match kind {
+                    "pistol" => "tacz:pistol_default",
+                    _ => "tacz:rifle_default",
+                };
+                ResourceId::parse(id_str).ok()
+            })
+            .and_then(|id| self.assets.read_animation_json(&id))
+            .and_then(|txt| parse_bedrock_animations(&txt).ok());
+
+        self.anim_fsm.set_clips(clips, fallback);
+        let entry = disp
+            .state_machine
+            .clone()
+            .unwrap_or_else(|| ResourceId::parse("tacz:default_state_machine").unwrap());
+        let params = disp.state_machine_param.clone().unwrap_or_default();
+        let scripts = self.assets.scripts.clone();
+        self.anim_fsm.attach_state_machine(&scripts, &entry, &params);
+        self.anim_fsm.trigger_draw();
+    }
+
+    /// Advances animations, ADS spring dynamics, recoil, and idle sway on every render frame
+    /// (`Hooks::render_hand`) using high-resolution `Instant` delta time for smooth 60-240+ FPS motion.
+    pub fn advance_render_frame(
+        &mut self,
+        host: Option<&dyn ClientHost>,
+        store: &GunPackStore,
+    ) {
+        let now = Instant::now();
+        let dt_s = self
+            .last_render_instant
+            .map(|prev| now.duration_since(prev).as_secs_f32().clamp(0.0, 0.05))
+            .unwrap_or(1.0 / 60.0);
+        self.last_render_instant = Some(now);
+        if dt_s <= 0.0 {
+            return;
+        }
+
+        self.elapsed_s += dt_s;
+        self.last_dt = dt_s;
+        self.anim_fsm.env.aiming = self.is_aiming;
+        self.anim_fsm.env.aim_progress = self.ads_dynamics.value().clamp(0.0, 1.0) as f64;
+        self.anim_fsm.env.now_ms = now_millis() as f64;
+        self.ads_dynamics
+            .update(dt_s, if self.is_aiming { 1.0 } else { 0.0 });
+        self.recoil.tick(dt_s);
+
+        let anim_sounds = self.anim_fsm.tick(dt_s);
+        if !anim_sounds.is_empty() {
+            let disp = self
+                .last_held_gun
+                .as_ref()
+                .and_then(|gid| self.assets.resolve_gun_display(store, gid).cloned());
+            for key in anim_sounds {
+                self.sound.play_gun_sound(
+                    host,
+                    &mut self.assets,
+                    disp.as_ref(),
+                    &key,
+                    0.7,
+                    1.0,
+                    false,
+                );
+            }
+        }
+    }
+
+    /// Advances world-space effects (tracers, shells, bullet holes) on client tick,
+    /// and falls back to advancing animations only if `render_hand` has not run recently.
+    pub fn tick(&mut self, host: Option<&dyn ClientHost>, store: &GunPackStore, now_ms: i64) {
+        let dt_s = if self.last_tick_ms == 0 {
+            0.05
+        } else {
+            ((now_ms - self.last_tick_ms) as f32 / 1000.0).clamp(0.001, 0.1)
+        };
+        self.last_tick_ms = now_ms;
+
+        self.tracers.tick(dt_s);
+        self.shells.tick(dt_s);
+        self.bullet_holes.tick(dt_s);
+        self.dust.tick(dt_s);
+
+        let render_stale = self
+            .last_render_instant
+            .map(|prev| prev.elapsed().as_secs_f32() > 0.08)
+            .unwrap_or(true);
+        if render_stale {
+            self.advance_render_frame(host, store);
+        }
+    }
+}
+
+/// Side of the fixed gun-skin canvas.
+const GUN_UV_CANVAS: u32 = 512;
+
+/// Nearest-neighbour resample of `tex` to `w` x `h` (exact for integer factors).
+fn resample_nearest(tex: &DecodedTexture, w: u32, h: u32) -> DecodedTexture {
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let sy = ((y as u64 * tex.height as u64) / h as u64) as u32;
+        for x in 0..w {
+            let sx = ((x as u64 * tex.width as u64) / w as u64) as u32;
+            let si = ((sy * tex.width + sx) * 4) as usize;
+            let di = ((y * w + x) * 4) as usize;
+            rgba[di..di + 4].copy_from_slice(&tex.rgba[si..si + 4]);
+        }
+    }
+    DecodedTexture { width: w, height: h, rgba }
+}
+
+pub fn downscale_rgba_2x(tex: &DecodedTexture) -> DecodedTexture {
+    let nw = (tex.width / 2).max(1);
+    let nh = (tex.height / 2).max(1);
+    let mut rgba = vec![0u8; (nw * nh * 4) as usize];
+    for y in 0..nh {
+        for x in 0..nw {
+            let sx = (x * 2).min(tex.width.saturating_sub(1));
+            let sy = (y * 2).min(tex.height.saturating_sub(1));
+            let sx1 = (sx + 1).min(tex.width.saturating_sub(1));
+            let sy1 = (sy + 1).min(tex.height.saturating_sub(1));
+            let p00 = ((sy * tex.width + sx) * 4) as usize;
+            let p10 = ((sy * tex.width + sx1) * 4) as usize;
+            let p01 = ((sy1 * tex.width + sx) * 4) as usize;
+            let p11 = ((sy1 * tex.width + sx1) * 4) as usize;
+            let dst = ((y * nw + x) * 4) as usize;
+            for c in 0..4 {
+                let sum = tex.rgba[p00 + c] as u32
+                    + tex.rgba[p10 + c] as u32
+                    + tex.rgba[p01 + c] as u32
+                    + tex.rgba[p11 + c] as u32;
+                rgba[dst + c] = (sum / 4) as u8;
+            }
+        }
+    }
+    DecodedTexture {
+        width: nw,
+        height: nh,
+        rgba,
+    }
+}
+
+#[cfg(test)]
+mod all_guns_tests {
+    use super::*;
+    use crate::gunpack::meta::Version;
+    use crate::gunpack::store::GunPackStore;
+    use std::path::Path;
+
+    /// Every gun of the reference gunpack must bake a model, find its texture, animations and slot icon.
+    #[test]
+    fn every_reference_gun_bakes_a_model() {
+        let dir = Path::new(r"C:\Users\admin\AppData\Roaming\ModrinthApp\profiles\NeoForge 1.21.1\tacz");
+        if !dir.is_dir() {
+            return;
+        }
+        let store = GunPackStore::load_from_dir(dir, &Version::parse("1.21.1").unwrap()).unwrap();
+        let mut cr = ClientRenderState::default();
+        cr.assets.load_from_dir(dir);
+        let mut bad = Vec::new();
+        for gun_id in store.guns_index.keys() {
+            if cr.get_or_bake_gun_model(&store, gun_id).is_none() {
+                let why = cr
+                    .assets
+                    .resolve_gun_display(&store, gun_id)
+                    .and_then(|d| d.model.clone())
+                    .and_then(|m| cr.assets.read_geo_json(&m))
+                    .map(|j| parse_bedrock_geo(&j).err().unwrap_or_default());
+                bad.push(format!("{gun_id}: {why:?}"));
+                continue;
+            }
+            let disp = cr.assets.resolve_gun_display(&store, gun_id).cloned().unwrap();
+            if disp.texture.as_ref().is_none_or(|t| cr.assets.get_texture(t).is_none()) {
+                bad.push(format!("{gun_id}: texture"));
+            }
+            if disp.slot.as_ref().is_none_or(|t| cr.assets.get_texture(t).is_none()) {
+                bad.push(format!("{gun_id}: slot"));
+            }
+        }
+        assert!(bad.is_empty(), "guns failing: {bad:?}");
+    }
+}
+
+#[cfg(test)]
+mod display_parse_debug {
+    use crate::client_render::display_data::GunDisplay;
+    use crate::gunpack::jsonc::from_jsonc_str;
+    #[test]
+    fn parse_displays_of_failing_guns() {
+        let base = r"C:\Users\admin\AppData\Roaming\ModrinthApp\profiles\NeoForge 1.21.1\tacz\tacz_default_gun\assets\tacz\display\guns";
+        if !std::path::Path::new(base).is_dir() { return; }
+        let mut errs = Vec::new();
+        for e in std::fs::read_dir(base).unwrap().flatten() {
+            let t = std::fs::read_to_string(e.path()).unwrap();
+            if let Err(err) = from_jsonc_str::<GunDisplay>(&t) {
+                errs.push(format!("{:?}: {err}", e.file_name()));
+            }
+        }
+        assert!(errs.is_empty(), "{errs:?}");
+    }
+}
+
+#[cfg(test)]
+mod ammo_display_tests {
+    use crate::client_render::display_data::AmmoDisplay;
+    use crate::gunpack::jsonc::from_jsonc_str;
+
+    #[test]
+    fn ammo_displays_parse_with_hit_particles() {
+        let base = r"C:\Users\admin\AppData\Roaming\ModrinthApp\profiles\NeoForge 1.21.1\tacz\tacz_default_gun\assets\tacz\display\ammo";
+        if !std::path::Path::new(base).is_dir() {
+            return;
+        }
+        let mut with = 0;
+        let mut errs = Vec::new();
+        for e in std::fs::read_dir(base).unwrap().flatten() {
+            let t = std::fs::read_to_string(e.path()).unwrap();
+            match from_jsonc_str::<AmmoDisplay>(&t) {
+                Ok(d) => with += usize::from(!d.hit_surface_particles.is_empty()),
+                Err(err) => errs.push(format!("{:?}: {err}", e.file_name())),
+            }
+        }
+        assert!(errs.is_empty(), "{errs:?}");
+        assert!(with >= 15, "only {with} ammo displays have hit_surface_particles");
+    }
+}

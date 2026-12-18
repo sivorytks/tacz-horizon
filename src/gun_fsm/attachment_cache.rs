@@ -1,0 +1,532 @@
+//! Cached attachment modifier aggregation (`AttachmentCacheProperty`, all 17 TaCZ modifiers).
+//!
+//! Numeric aggregation follows TaCZ's exact formula:
+//! `val = (base + sum(addend)) * max(1.0 + sum(percent), 0.0) * prod(max(multiplier, 0.0))`
+//! followed by each attachment's optional inline Lua function `(val, base) -> y`.
+
+use std::collections::BTreeMap;
+
+use crate::gun_fsm::item_state::GunItemState;
+use crate::gunpack::GunPackError;
+use crate::gunpack::gun_data::{ExplosionData, GunData, IgniteData};
+use crate::gunpack::item_data::{AttachmentData, ModifierValue};
+use crate::gunpack::lua_sandbox::LuaSandbox;
+use crate::gunpack::store::GunPackStore;
+
+/// Aggregated firearm stats with all equipped attachments and fire-mode adjustments applied.
+///
+/// Covers all 17 TaCZ attachment modifiers:
+/// 1. `Ads`, 2. `AmmoSpeed`, 3. `ArmorIgnore`, 4. `Damage`, 5. `EffectiveRange`,
+/// 6. `Explosion`, 7. `HeadShot`, 8. `Ignite`, 9. `Inaccuracy`, 10. `Knockback`,
+/// 11. `Pierce`, 12. `RecoilPush`, 13. `Recoil`, 14. `Rpm`, 15. `Silence`,
+/// 16. `Weight`, 17. `ExtraMovement`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttachmentCacheProperty {
+    /// 1. `Ads`: aim-down-sights transition time in seconds.
+    pub ads_time: f32,
+    /// 2. `AmmoSpeed`: projectile initial speed.
+    pub ammo_speed: f32,
+    /// 3. `ArmorIgnore`: armor penetration ratio clamped to `[0.0, 1.0]`.
+    pub armor_ignore: f32,
+    /// 4. `Damage`: base projectile damage.
+    pub damage: f32,
+    /// 5. `EffectiveRange`: first distance threshold of `damage_adjust` in blocks.
+    pub effective_range: f32,
+    /// 6. `Explosion`: optional explosive payload override.
+    pub explosion: Option<ExplosionData>,
+    /// 7. `HeadShot`: headshot damage multiplier.
+    pub head_shot_multiplier: f32,
+    /// 8. `Ignite`: entity/block ignition flags.
+    pub ignite: IgniteData,
+    /// 9. `Inaccuracy`: per-stance spread (`stand`, `move`, `sneak`, `lie`, `aim`).
+    pub inaccuracy: BTreeMap<String, f32>,
+    /// 10. `Knockback`: projectile knockback strength.
+    pub knockback: f32,
+    /// 11. `Pierce`: maximum entity penetration count (`>= 1`).
+    pub pierce: u32,
+    /// 12. `RecoilPush`: backward camera/view-model kick multiplier.
+    pub recoil_push: f32,
+    /// 13. `Recoil`: pitch and yaw recoil multipliers.
+    pub recoil_pitch_multiplier: f32,
+    pub recoil_yaw_multiplier: f32,
+    /// 14. `Rpm`: effective fire rate in rounds per minute (`>= 1`).
+    pub rpm: u32,
+    /// 15. `Silence`: hearing distance delta and silenced audio toggle.
+    pub silence_distance_addend: i32,
+    pub use_silence_sound: bool,
+    /// 16. `Weight`: total firearm + attachment weight.
+    pub weight: f32,
+    /// 17. `ExtraMovement`: movement speed modifiers (`base`, `aim`, `reload`).
+    pub movement_speed_base: f32,
+    pub movement_speed_aim: f32,
+    pub movement_speed_reload: f32,
+}
+
+/// Evaluates TaCZ's numeric modifier formula over a sequence of [`ModifierValue`] entries:
+/// `val = (base + sum(addend)) * max(1.0 + sum(percent), 0.0) * prod(max(multiplier, 0.0))`,
+/// then applies any inline Lua `function` hooks `(val, base) -> y` in order.
+pub fn aggregate_numeric(
+    base: f32,
+    modifiers: &[&ModifierValue],
+    mut sandbox: Option<&mut LuaSandbox>,
+) -> Result<f32, GunPackError> {
+    let mut sum_addend = 0.0_f64;
+    let mut sum_percent = 0.0_f64;
+    let mut prod_mult = 1.0_f64;
+
+    for m in modifiers {
+        sum_addend += f64::from(m.addend);
+        sum_percent += f64::from(m.percent);
+        prod_mult *= f64::from(m.multiplier).max(0.0);
+    }
+
+    let mut val = (f64::from(base) + sum_addend) * (1.0 + sum_percent).max(0.0) * prod_mult;
+
+    for m in modifiers {
+        if let Some(func) = &m.function
+            && let Some(vm) = sandbox.as_deref_mut()
+        {
+            val = vm.eval_modifier(func, val, f64::from(base))?;
+        }
+    }
+
+    Ok(val as f32)
+}
+
+impl AttachmentCacheProperty {
+    /// Recomputes all 17 cached modifiers for `gun_data` + `item_state` using attachment data
+    /// from `store` and optional Lua `sandbox` for inline modifier functions.
+    pub fn recompute(
+        gun_data: &GunData,
+        item_state: &GunItemState,
+        store: &GunPackStore,
+        mut sandbox: Option<&mut LuaSandbox>,
+    ) -> Result<Self, GunPackError> {
+        // Resolve equipped AttachmentData entries in deterministic slot order.
+        let mut equipped: Vec<&AttachmentData> = Vec::new();
+        for stack in item_state.attachments.values() {
+            if let Some(att_idx) = store.attachments_index.get(&stack.attachment_id)
+                && let Some(att_data) = store.attachments_data.get(&att_idx.data)
+            {
+                equipped.push(att_data);
+            } else if let Some(att_data) = store.attachments_data.get(&stack.attachment_id) {
+                equipped.push(att_data);
+            }
+        }
+
+        let mode_adj = gun_data.fire_mode_adjust.get(&item_state.fire_mode);
+
+        // 1. Ads (supports both `ads` ModifierValue and legacy `ads_addend` shorthand).
+        let mut ads_owned: Vec<ModifierValue> = Vec::new();
+        for a in &equipped {
+            if let Some(m) = &a.ads {
+                ads_owned.push(m.clone());
+            } else if let Some(addend) = a.ads_addend {
+                ads_owned.push(ModifierValue {
+                    addend,
+                    ..ModifierValue::default()
+                });
+            }
+        }
+        let ads_refs: Vec<&ModifierValue> = ads_owned.iter().collect();
+        let ads_time = aggregate_numeric(gun_data.aim_time, &ads_refs, sandbox.as_deref_mut())?
+            .max(0.0);
+
+        // 2. AmmoSpeed
+        let base_speed = gun_data.bullet.speed + mode_adj.map_or(0.0, |a| a.speed);
+        let speed_mods: Vec<&ModifierValue> =
+            equipped.iter().filter_map(|a| a.ammo_speed.as_ref()).collect();
+        let ammo_speed =
+            aggregate_numeric(base_speed, &speed_mods, sandbox.as_deref_mut())?.max(1.0);
+
+        // 3. ArmorIgnore
+        let base_armor_ignore = gun_data
+            .bullet
+            .extra_damage
+            .as_ref()
+            .map_or(0.0, |e| e.armor_ignore)
+            + mode_adj.map_or(0.0, |a| a.armor_ignore);
+        let ai_mods: Vec<&ModifierValue> = equipped
+            .iter()
+            .filter_map(|a| a.armor_ignore.as_ref())
+            .collect();
+        let armor_ignore =
+            aggregate_numeric(base_armor_ignore, &ai_mods, sandbox.as_deref_mut())?
+                .clamp(0.0, 1.0);
+
+        // 4. Damage
+        let base_damage = gun_data.bullet.damage + mode_adj.map_or(0.0, |a| a.damage);
+        let dmg_mods: Vec<&ModifierValue> =
+            equipped.iter().filter_map(|a| a.damage.as_ref()).collect();
+        let damage = aggregate_numeric(base_damage, &dmg_mods, sandbox.as_deref_mut())?.max(0.0);
+
+        // 5. EffectiveRange
+        let base_range = gun_data
+            .bullet
+            .extra_damage
+            .as_ref()
+            .and_then(|e| e.damage_adjust.first())
+            .map_or(50.0, |p| {
+                let d = p.distance.as_f32();
+                if d.is_finite() { d } else { 50.0 }
+            });
+        let range_mods: Vec<&ModifierValue> = equipped
+            .iter()
+            .filter_map(|a| a.effective_range.as_ref())
+            .collect();
+        let effective_range =
+            aggregate_numeric(base_range, &range_mods, sandbox.as_deref_mut())?.max(0.0);
+
+        // 6. Explosion (first attachment enabling explosion overrides base gun explosion).
+        let mut explosion = gun_data.bullet.explosion;
+        for a in &equipped {
+            if let Some(exp) = a.explosion
+                && exp.explode
+            {
+                explosion = Some(exp);
+            }
+        }
+
+        // 7. HeadShot
+        let base_hs = gun_data
+            .bullet
+            .extra_damage
+            .as_ref()
+            .map_or(1.0, |e| e.head_shot_multiplier)
+            + mode_adj.map_or(0.0, |a| a.head_shot_multiplier);
+        let hs_mods: Vec<&ModifierValue> = equipped
+            .iter()
+            .filter_map(|a| a.head_shot.as_ref())
+            .collect();
+        let head_shot_multiplier =
+            aggregate_numeric(base_hs, &hs_mods, sandbox.as_deref_mut())?.max(0.0);
+
+        // 8. Ignite (logical OR across gun and attachments).
+        let mut ignite = gun_data.bullet.ignite.unwrap_or_default();
+        for a in &equipped {
+            if let Some(ig) = a.ignite {
+                ignite.ignite_entity |= ig.ignite_entity;
+                ignite.ignite_block |= ig.ignite_block;
+            }
+        }
+
+        // 9. Inaccuracy (hip stances use `inaccuracy` / `inaccuracy_addend`, `aim` uses `aim_inaccuracy`).
+        let mut hip_owned: Vec<ModifierValue> = Vec::new();
+        for a in &equipped {
+            if let Some(m) = &a.inaccuracy {
+                hip_owned.push(m.clone());
+            } else if let Some(addend) = a.inaccuracy_addend {
+                hip_owned.push(ModifierValue {
+                    addend,
+                    ..ModifierValue::default()
+                });
+            }
+        }
+        let hip_refs: Vec<&ModifierValue> = hip_owned.iter().collect();
+        let aim_refs: Vec<&ModifierValue> = equipped
+            .iter()
+            .filter_map(|a| a.aim_inaccuracy.as_ref())
+            .collect();
+
+        let mut inaccuracy = BTreeMap::new();
+        for (stance, &base_val) in &gun_data.inaccuracy {
+            let (adj, mods) = if stance == "aim" {
+                (mode_adj.map_or(0.0, |a| a.aim_inaccuracy), aim_refs.as_slice())
+            } else {
+                (
+                    mode_adj.map_or(0.0, |a| a.other_inaccuracy),
+                    hip_refs.as_slice(),
+                )
+            };
+            let v = aggregate_numeric(base_val + adj, mods, sandbox.as_deref_mut())?.max(0.0);
+            inaccuracy.insert(stance.clone(), v);
+        }
+
+        // 10. Knockback
+        let base_kb = gun_data.bullet.knockback + mode_adj.map_or(0.0, |a| a.knockback);
+        let kb_mods: Vec<&ModifierValue> =
+            equipped.iter().filter_map(|a| a.knockback.as_ref()).collect();
+        let knockback = aggregate_numeric(base_kb, &kb_mods, sandbox.as_deref_mut())?.max(0.0);
+
+        // 11. Pierce
+        let pierce_mods: Vec<&ModifierValue> =
+            equipped.iter().filter_map(|a| a.pierce.as_ref()).collect();
+        let pierce = aggregate_numeric(
+            gun_data.bullet.pierce as f32,
+            &pierce_mods,
+            sandbox.as_deref_mut(),
+        )?
+        .round()
+        .max(1.0) as u32;
+
+        // 13. Recoil (pitch & yaw multipliers)
+        let mut pitch_mods: Vec<&ModifierValue> = Vec::new();
+        let mut yaw_mods: Vec<&ModifierValue> = Vec::new();
+        for a in &equipped {
+            if let Some(rec) = a.recoil.as_ref().or(a.recoil_modifier.as_ref()) {
+                if let Some(p) = &rec.pitch {
+                    pitch_mods.push(p);
+                }
+                if let Some(y) = &rec.yaw {
+                    yaw_mods.push(y);
+                }
+            }
+        }
+        let recoil_pitch_multiplier =
+            aggregate_numeric(1.0, &pitch_mods, sandbox.as_deref_mut())?.max(0.0);
+        let recoil_yaw_multiplier =
+            aggregate_numeric(1.0, &yaw_mods, sandbox.as_deref_mut())?.max(0.0);
+
+        // 14. Rpm
+        let base_rpm = (gun_data.rpm as i32 + mode_adj.map_or(0, |a| a.rpm)).max(1) as f32;
+        let rpm_mods: Vec<&ModifierValue> =
+            equipped.iter().filter_map(|a| a.rpm.as_ref()).collect();
+        let rpm = aggregate_numeric(base_rpm, &rpm_mods, sandbox.as_deref_mut())?
+            .round()
+            .clamp(1.0, 1200.0) as u32;
+
+        // 15. Silence
+        let mut silence_distance_addend = 0_i32;
+        let mut use_silence_sound = false;
+        for a in &equipped {
+            if let Some(s) = a.silence {
+                silence_distance_addend += s.distance_addend;
+                use_silence_sound |= s.use_silence_sound;
+            }
+        }
+
+        // 16. Weight
+        let weight = (gun_data.weight + equipped.iter().map(|a| a.weight).sum::<f32>()).max(0.0);
+
+        // 12. RecoilPush (inverse weight stabilization factor combined with pitch recoil).
+        let base_weight = gun_data.weight.max(0.5);
+        let recoil_push = (recoil_pitch_multiplier * (base_weight / weight.max(0.5))).max(0.0);
+
+        // 17. ExtraMovement (gun movement speed modifiers, penalized lightly by added attachment weight).
+        let extra_weight = (weight - gun_data.weight).max(0.0);
+        let weight_penalty = extra_weight * 0.01;
+        let movement_speed_base = gun_data.movement_speed.base - weight_penalty;
+        let movement_speed_aim = gun_data.movement_speed.aim - weight_penalty;
+        let movement_speed_reload = gun_data.movement_speed.reload - weight_penalty;
+
+        Ok(Self {
+            ads_time,
+            ammo_speed,
+            armor_ignore,
+            damage,
+            effective_range,
+            explosion,
+            head_shot_multiplier,
+            ignite,
+            inaccuracy,
+            knockback,
+            pierce,
+            recoil_push,
+            recoil_pitch_multiplier,
+            recoil_yaw_multiplier,
+            rpm,
+            silence_distance_addend,
+            use_silence_sound,
+            weight,
+            movement_speed_base,
+            movement_speed_aim,
+            movement_speed_reload,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gun_fsm::item_state::AttachmentStack;
+    use crate::gunpack::ResourceId;
+    use crate::gunpack::item_data::{AttachmentIndex, AttachmentType, RecoilModifier, SilenceData};
+    use crate::gunpack::jsonc::from_jsonc_str;
+
+    #[test]
+    fn numeric_formula_and_lua_inline_modifier() {
+        let m1 = ModifierValue {
+            addend: 2.0,
+            percent: 0.25,
+            multiplier: 1.2,
+            function: None,
+        };
+        let m2 = ModifierValue {
+            addend: 3.0,
+            percent: -0.05,
+            multiplier: 0.5,
+            function: Some("if (x > 8) then y = 8 else y = x end".into()),
+        };
+
+        // Without Lua: (10 + 2 + 3) * (1 + 0.25 - 0.05) * (1.2 * 0.5) = 15 * 1.2 * 0.6 = 10.8
+        let raw = aggregate_numeric(10.0, &[&m1, &m2], None).unwrap();
+        assert!((raw - 10.8).abs() < 1e-4, "expected 10.8, got {raw}");
+
+        // With Lua inline clamp: 10.8 -> 8.0
+        let mut vm = LuaSandbox::new(BTreeMap::new()).unwrap();
+        let clamped = aggregate_numeric(10.0, &[&m1, &m2], Some(&mut vm)).unwrap();
+        assert!((clamped - 8.0).abs() < 1e-4, "expected 8.0, got {clamped}");
+
+        // Negative percent clamps to 0.0
+        let neg = ModifierValue {
+            addend: 0.0,
+            percent: -2.0,
+            multiplier: 1.0,
+            function: None,
+        };
+        assert_eq!(aggregate_numeric(10.0, &[&neg], None).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn recomputes_all_17_modifiers_across_equipped_attachments() {
+        let gun_data: GunData = from_jsonc_str(
+            r#"{
+                "ammo": "tacz:762x39",
+                "ammo_amount": 30,
+                "rpm": 600,
+                "aim_time": 0.20,
+                "weight": 4.0,
+                "movement_speed": { "base": 0.0, "aim": -0.15, "reload": -0.10 },
+                "fire_mode": ["auto", "semi"],
+                "bullet": {
+                    "damage": 10.0,
+                    "speed": 200.0,
+                    "knockback": 0.2,
+                    "pierce": 1,
+                    "extra_damage": {
+                        "armor_ignore": 0.2,
+                        "head_shot_multiplier": 2.0,
+                        "damage_adjust": [
+                            { "distance": 30.0, "damage": 10.0 },
+                            { "distance": "infinite", "damage": 7.0 }
+                        ]
+                    }
+                },
+                "inaccuracy": { "stand": 4.0, "aim": 0.2 }
+            }"#,
+        )
+        .unwrap();
+
+        let mut store = GunPackStore::default();
+        let muzzle_id = ResourceId::parse("tacz:muzzle_test").unwrap();
+        let muzzle_data_id = ResourceId::parse("tacz:muzzle_test_data").unwrap();
+        store.attachments_index.insert(
+            muzzle_id.clone(),
+            AttachmentIndex {
+                name: "test".into(),
+                display: ResourceId::parse("tacz:muzzle_test_display").unwrap(),
+                data: muzzle_data_id.clone(),
+                attachment_type: AttachmentType::Muzzle,
+                tooltip: None,
+                sort: 0,
+                hidden: false,
+            },
+        );
+        store.attachments_data.insert(
+            muzzle_data_id,
+            AttachmentData {
+                weight: 0.5,
+                ads: Some(ModifierValue {
+                    addend: 0.05,
+                    ..ModifierValue::default()
+                }),
+                ammo_speed: Some(ModifierValue {
+                    percent: 0.1,
+                    ..ModifierValue::default()
+                }),
+                armor_ignore: Some(ModifierValue {
+                    addend: 0.15,
+                    ..ModifierValue::default()
+                }),
+                damage: Some(ModifierValue {
+                    addend: 2.0,
+                    ..ModifierValue::default()
+                }),
+                effective_range: Some(ModifierValue {
+                    addend: 10.0,
+                    ..ModifierValue::default()
+                }),
+                head_shot: Some(ModifierValue {
+                    addend: 0.5,
+                    ..ModifierValue::default()
+                }),
+                inaccuracy: Some(ModifierValue {
+                    multiplier: 0.8,
+                    ..ModifierValue::default()
+                }),
+                aim_inaccuracy: Some(ModifierValue {
+                    multiplier: 0.5,
+                    ..ModifierValue::default()
+                }),
+                knockback: Some(ModifierValue {
+                    addend: 0.3,
+                    ..ModifierValue::default()
+                }),
+                pierce: Some(ModifierValue {
+                    addend: 2.0,
+                    ..ModifierValue::default()
+                }),
+                recoil: Some(RecoilModifier {
+                    pitch: Some(ModifierValue {
+                        percent: -0.2,
+                        ..ModifierValue::default()
+                    }),
+                    yaw: Some(ModifierValue {
+                        percent: -0.1,
+                        ..ModifierValue::default()
+                    }),
+                }),
+                rpm: Some(ModifierValue {
+                    addend: 60.0,
+                    ..ModifierValue::default()
+                }),
+                silence: Some(SilenceData {
+                    distance_addend: -16,
+                    use_silence_sound: true,
+                }),
+                ignite: Some(IgniteData {
+                    ignite_entity: true,
+                    ignite_block: false,
+                }),
+                explosion: Some(ExplosionData {
+                    explode: true,
+                    damage: 15.0,
+                    radius: 3.0,
+                    knockback: true,
+                    destroy_block: false,
+                    delay: 0.0,
+                }),
+                ..AttachmentData::default()
+            },
+        );
+
+        let mut state =
+            GunItemState::new_for_gun(ResourceId::parse("tacz:ak47").unwrap(), &gun_data);
+        state.install_attachment(AttachmentType::Muzzle, AttachmentStack::new(muzzle_id));
+
+        let mut vm = LuaSandbox::new(BTreeMap::new()).unwrap();
+        let cache =
+            AttachmentCacheProperty::recompute(&gun_data, &state, &store, Some(&mut vm)).unwrap();
+
+        assert!((cache.ads_time - 0.25).abs() < 1e-5);
+        assert!((cache.ammo_speed - 220.0).abs() < 1e-4);
+        assert!((cache.armor_ignore - 0.35).abs() < 1e-5);
+        assert!((cache.damage - 12.0).abs() < 1e-5);
+        assert!((cache.effective_range - 40.0).abs() < 1e-5);
+        assert!(cache.explosion.unwrap().explode);
+        assert!((cache.head_shot_multiplier - 2.5).abs() < 1e-5);
+        assert!(cache.ignite.ignite_entity);
+        assert!((cache.inaccuracy["stand"] - 3.2).abs() < 1e-5);
+        assert!((cache.inaccuracy["aim"] - 0.1).abs() < 1e-5);
+        assert!((cache.knockback - 0.5).abs() < 1e-5);
+        assert_eq!(cache.pierce, 3);
+        assert!(cache.recoil_push > 0.0 && cache.recoil_push < 1.0);
+        assert!((cache.recoil_pitch_multiplier - 0.8).abs() < 1e-5);
+        assert!((cache.recoil_yaw_multiplier - 0.9).abs() < 1e-5);
+        assert_eq!(cache.rpm, 660);
+        assert_eq!(cache.silence_distance_addend, -16);
+        assert!(cache.use_silence_sound);
+        assert!((cache.weight - 4.5).abs() < 1e-5);
+        assert!(cache.movement_speed_base < 0.0);
+    }
+}

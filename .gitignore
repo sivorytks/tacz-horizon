@@ -1,0 +1,5 @@
+/target/
+/.horizon/
+/mod.wasm
+/.tmp_refs/
+/.tmp_modrinth/
