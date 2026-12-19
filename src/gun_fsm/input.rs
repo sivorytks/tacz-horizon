@@ -33,6 +33,7 @@ pub const KEY_ZOOM: &str = "zoom";
 pub const KEY_CRAWL: &str = "crawl";
 pub const KEY_INSPECT: &str = "inspect";
 pub const KEY_REFIT: &str = "refit";
+pub const KEY_UNLOAD: &str = "unload";
 
 /// Client-side input state for firearm click interception and C2S packet dispatch.
 #[derive(Clone, Debug, Default)]
@@ -40,10 +41,10 @@ pub struct ClientGunInputState {
     pub base_timestamp_ms: i64,
     pub is_aiming: bool,
     pub is_crawling: bool,
-    pub was_attack_down: bool,
     pub attack_up_streak: u32,
     pub last_auto_send_ms: i64,
     pub use_up_streak: u32,
+    pub released_before_use: bool,
 }
 
 /// Registers all TaCZ keybindings on `Options -> Controls`.
@@ -56,6 +57,7 @@ pub fn register_key_mappings(r: &mut dyn Registrar) {
         (KEY_CRAWL, "key.tacz.crawl.desc", "key.keyboard.c"),
         (KEY_INSPECT, "key.tacz.inspect.desc", "key.keyboard.h"),
         (KEY_REFIT, "key.tacz.refit.desc", "key.keyboard.z"),
+        (KEY_UNLOAD, "key.tacz.unload.desc", "key.keyboard.j"),
     ];
 
     for (id, label, default_key) in bindings {
@@ -99,7 +101,7 @@ pub fn handle_client_click_input(
     payloads: Option<&RegisteredPayloads>,
 ) -> Option<ClickInput> {
     let Some(stack) = held_gun_stack(host, gun_item_key) else {
-        input_state.was_attack_down = false;
+        input_state.attack_up_streak = 0;
         return None;
     };
 
@@ -111,8 +113,10 @@ pub fn handle_client_click_input(
 
     let vanilla = event.vanilla;
     let now = now_millis();
-    let clicked_edge =
-        vanilla.attack_clicks > 0 || (vanilla.attack_down && !input_state.was_attack_down);
+    // A held button reads "up" now and then, so only several "up" readings start a new press:
+    // otherwise semi and burst guns would keep firing while it is held.
+    let clicked_edge = vanilla.attack_clicks > 0
+        || (vanilla.attack_down && input_state.attack_up_streak >= 4);
     let held_auto =
         is_auto && vanilla.attack_down && (now - input_state.last_auto_send_ms >= 25);
     let trigger_shoot = clicked_edge || held_auto;
@@ -123,7 +127,18 @@ pub fn handle_client_click_input(
     } else {
         input_state.use_up_streak = input_state.use_up_streak.saturating_add(1);
     }
-    let want_aim = vanilla.use_down || (input_state.is_aiming && input_state.use_up_streak < 4);
+    let want_aim = if crate::config::HOLD_TO_AIM.get() {
+        vanilla.use_down || (input_state.is_aiming && input_state.use_up_streak < 4)
+    } else {
+        // Toggle on a fresh press: released for a few readings before this one.
+        let pressed = vanilla.use_down && input_state.released_before_use;
+        input_state.is_aiming != pressed
+    };
+    if vanilla.use_down {
+        input_state.released_before_use = false;
+    } else if input_state.use_up_streak >= 4 {
+        input_state.released_before_use = true;
+    }
 
     if let Some(net) = payloads {
         if trigger_shoot {
@@ -148,7 +163,6 @@ pub fn handle_client_click_input(
         input_state.is_aiming = want_aim;
     }
 
-    input_state.was_attack_down = vanilla.attack_down;
     // Single "up" readings happen while the button is held (see `use_up_streak`).
     if vanilla.attack_down {
         input_state.attack_up_streak = 0;
@@ -208,6 +222,9 @@ pub fn poll_client_keybinds(
         let _ = net
             .c2s_reload
             .send(host, &ClientMessageReloadGun { timestamp: client_ts });
+    }
+    if host.consume_click(MOD_ID, KEY_UNLOAD) {
+        let _ = net.c2s_unload.send(host, &crate::network::packets::ClientMessageUnloadGun);
     }
     if host.consume_click(MOD_ID, KEY_FIRE_SELECT) {
         let _ = net

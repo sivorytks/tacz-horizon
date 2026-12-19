@@ -1,5 +1,8 @@
 //! Base content registration for TaCZ items, workbench blocks, and projectile entities.
 
+use mod_api::{BlockStateProperty, RenderShape};
+
+use crate::client_render::slot_icon::SlotKind;
 use mod_api::{
     Block, BlocksEvent, GeneralEntityCategory, GeneralSavePolicy, Item, ItemsEvent, Registrar,
 };
@@ -33,6 +36,25 @@ pub const KINETIC_BULLET_HEIGHT: f64 = 0.0625;
 pub const KINETIC_BULLET_TRACKING_CHUNKS: i32 = 5;
 pub const KINETIC_BULLET_UPDATE_INTERVAL: i32 = 5;
 
+/// Creative tabs and the gunpack content pictured on each, as in TaCZ's `ModCreativeTabs`.
+pub const TAB_ICONS: [(&str, SlotKind, &str); 15] = [
+    ("ammo", SlotKind::Ammo, "tacz:762x39"),
+    ("scope", SlotKind::Attachment, "tacz:scope_acog_ta31"),
+    ("muzzle", SlotKind::Attachment, "tacz:muzzle_compensator_trident"),
+    ("stock", SlotKind::Attachment, "tacz:stock_militech_b5"),
+    ("grip", SlotKind::Attachment, "tacz:grip_magpul_afg_2"),
+    ("extended_mag", SlotKind::Attachment, "tacz:extended_mag_3"),
+    ("laser", SlotKind::Attachment, "tacz:laser_compact"),
+    ("pistol", SlotKind::Gun, "tacz:glock_17"),
+    ("sniper", SlotKind::Gun, "tacz:ai_awp"),
+    ("dmr", SlotKind::Gun, "tacz:mk14"),
+    ("rifle", SlotKind::Gun, "tacz:ak47"),
+    ("shotgun", SlotKind::Gun, "tacz:db_short"),
+    ("smg", SlotKind::Gun, "tacz:hk_mp5a5"),
+    ("rpg", SlotKind::Gun, "tacz:rpg7"),
+    ("mg", SlotKind::Gun, "tacz:m249"),
+];
+
 /// Declares the TaCZ workbench blocks (each automatically gets a matching block item).
 pub fn declare_blocks(event: &mut BlocksEvent<'_>) {
     for block_id in [
@@ -40,9 +62,30 @@ pub fn declare_blocks(event: &mut BlocksEvent<'_>) {
         BLOCK_AMMO_WORKBENCH,
         BLOCK_ATTACHMENT_WORKBENCH,
     ] {
-        event
-            .blocks
-            .push(Block::new(block_id, "minecraft:crafting_table").with_item(true));
+        // Drawn by the mod from the gunpack's model, so the block itself draws nothing and
+        // hides no neighbour's face.
+        let mut block = Block::new(block_id, "minecraft:crafting_table").with_item(true);
+        let values = |v: &[&str]| BlockStateProperty::Enum { values: v.iter().map(|s| (*s).to_owned()).collect() };
+        block.state_properties.insert("facing".into(), values(&["north", "south", "west", "east"]));
+        block.state_properties.insert("part".into(), values(&["main", "other"]));
+        block.default_state.insert("facing".into(), "north".into());
+        block.default_state.insert("part".into(), "main".into());
+        block.properties.render_shape = Some(RenderShape::Invisible);
+        block.properties.occludes = Some(false);
+        event.blocks.push(block);
+    }
+}
+
+/// The ammo storage blocks, drawn from the original's models like the benches.
+pub fn declare_storages(event: &mut BlocksEvent<'_>) {
+    for (id, _) in crate::storage::STORAGES {
+        let mut block = Block::new(id.trim_start_matches("tacz:"), "minecraft:crafting_table").with_item(true);
+        let facing = crate::workbench::FACINGS.iter().map(|s| (*s).to_owned()).collect();
+        block.state_properties.insert("facing".into(), BlockStateProperty::Enum { values: facing });
+        block.default_state.insert("facing".into(), "north".into());
+        block.properties.render_shape = Some(RenderShape::Invisible);
+        block.properties.occludes = Some(false);
+        event.blocks.push(block);
     }
 }
 
@@ -60,11 +103,26 @@ pub fn declare_items(event: &mut ItemsEvent<'_>) {
     ammo.max_stack_size = Some(64);
     event.items.push(ammo);
 
+    let mut ammo_box = Item::default();
+    ammo_box.id = "ammo_box".into();
+    ammo_box.template = "minecraft:iron_ingot".into();
+    ammo_box.max_stack_size = Some(1);
+    event.items.push(ammo_box);
+
     let mut attachment = Item::default();
     attachment.id = ITEM_ATTACHMENT.into();
     attachment.template = "minecraft:iron_ingot".into();
     attachment.max_stack_size = Some(1);
     event.items.push(attachment);
+
+    // Creative tab buttons: a tab icon is a bare item id, so each picture needs its own item.
+    for (tab, ..) in TAB_ICONS {
+        let mut icon = Item::default();
+        icon.id = format!("icon_{tab}");
+        icon.template = "minecraft:stick".into();
+        icon.max_stack_size = Some(1);
+        event.items.push(icon);
+    }
 }
 
 /// Registers dynamic content in `Hooks::register`: `kinetic_bullet` general entity type.

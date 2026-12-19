@@ -1,0 +1,9 @@
+{
+  "type": "minecraft:crafting_transmute",
+  "input": "tacz:ammo_storage",
+  "material": "minecraft:gold_ingot",
+  "material_count": 8,
+  "result": {
+    "id": "tacz:ammo_storage_gold"
+  }
+}

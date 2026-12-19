@@ -410,6 +410,13 @@ pub struct ReloadData {
     pub infinite: bool,
 }
 
+impl ReloadData {
+    /// The gun has no magazine of its own (minigun): every shot takes a round from the inventory.
+    pub fn fed_from_inventory(&self) -> bool {
+        self.reload_type == ReloadType::Inventory
+    }
+}
+
 /// Empty and tactical reload durations in seconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReloadTimings {

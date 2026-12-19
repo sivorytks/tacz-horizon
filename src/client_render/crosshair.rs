@@ -57,8 +57,8 @@ pub fn draw_crosshair_and_markers(
         } else {
             0xFFFFFFFF
         };
-        let d0 = 3.0;
-        let d1 = 7.0;
+        let d0 = crate::config::HIT_MARKER_START.get() - 1.0;
+        let d1 = d0 + 4.0;
         // 4 diagonal arms using small quads
         let arms = [
             ([cx - d1, cy - d1], [cx - d0, cy - d0]),

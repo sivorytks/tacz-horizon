@@ -1,0 +1,9 @@
+{
+  "type": "minecraft:crafting_transmute",
+  "input": "tacz:ammo_storage_gold",
+  "material": "minecraft:diamond",
+  "material_count": 8,
+  "result": {
+    "id": "tacz:ammo_storage_diamond"
+  }
+}

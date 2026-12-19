@@ -249,8 +249,17 @@ pub struct GunDisplay {
     pub ammo: Option<GunAmmoDisplay>,
     #[serde(default)]
     pub transform: GunTransformDisplay,
+    /// The simpler model and its texture.
+    #[serde(default)]
+    pub lod: Option<LodDisplay>,
     #[serde(default, deserialize_with = "lenient_sounds")]
     pub sounds: HashMap<String, SoundEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LodDisplay {
+    pub model: ResourceId,
+    pub texture: ResourceId,
 }
 
 /// Entry from `assets/<ns>/display/ammo/<id>.json`.
@@ -328,6 +337,14 @@ pub struct ScopeLensConfig {
     pub vision_mode: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LaserConfig {
+    /// `"0xRRGGBB"`.
+    pub default_color: String,
+    pub length: f32,
+}
+
 /// Entry from `assets/<ns>/display/attachments/<id>.json`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AttachmentDisplay {
@@ -340,9 +357,22 @@ pub struct AttachmentDisplay {
     #[serde(default)]
     pub scope: bool,
     #[serde(default)]
+    pub sight: bool,
+    #[serde(default)]
     pub zoom: Vec<f32>,
+    /// Which `scope_view` (1-based) each zoom level looks through.
+    #[serde(default)]
+    pub views: Vec<u8>,
     #[serde(default)]
     pub fov: Option<f32>,
+    /// `fov` per entry of `zoom`, for attachments with several.
+    #[serde(default)]
+    pub views_fov: Vec<f32>,
+    /// Texels the gun is held lower by at the hip, to keep a tall scope out of the view.
+    #[serde(default)]
+    pub idle_scope_height_adjust: f32,
+    #[serde(default)]
+    pub laser: Option<LaserConfig>,
     #[serde(default)]
     pub scope_lens: Option<ScopeLensConfig>,
     #[serde(default, deserialize_with = "lenient_sounds")]
@@ -444,7 +474,7 @@ pub struct DecodedSound {
 /// Client-side cache of gunpack display configs, Bedrock models, animations, PNGs, and `.ogg` sounds.
 #[derive(Default)]
 pub struct ClientAssetStore {
-    pub gun_displays: HashMap<ResourceId, GunDisplay>,
+    pub gun_displays: HashMap<ResourceId, std::sync::Arc<GunDisplay>>,
     pub ammo_displays: HashMap<ResourceId, AmmoDisplay>,
     pub attachment_displays: HashMap<ResourceId, AttachmentDisplay>,
     /// Raw `assets/<ns>/scripts/*.lua` animation state machine sources.
@@ -621,7 +651,7 @@ impl ClientAssetStore {
                 && let Ok(display) = from_jsonc_str::<GunDisplay>(text)
                 && let Ok(id) = ResourceId::new(ns, sub)
             {
-                self.gun_displays.insert(id, display);
+                self.gun_displays.insert(id, std::sync::Arc::new(display));
             }
             return;
         }
@@ -702,7 +732,7 @@ impl ClientAssetStore {
         &'a self,
         store: &GunPackStore,
         gun_id: &ResourceId,
-    ) -> Option<&'a GunDisplay> {
+    ) -> Option<&'a std::sync::Arc<GunDisplay>> {
         if let Some(display_id) = store.get_gun_display_id(gun_id)
             && let Some(disp) = self.gun_displays.get(display_id)
         {

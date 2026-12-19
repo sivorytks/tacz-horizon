@@ -3,6 +3,7 @@
 use mod_api::BlockEntityDrawContext;
 
 use super::anim_fsm::GunAnimationStateContext;
+use super::mounted::{Mounted, bone_override, mount_bone, scope_view};
 use super::bedrock_geo::{BakedBone, BakedGeoModel, BedrockUv, compute_face_uv, to_horizon_pos};
 use super::sway::WeaponSwayOutput;
 use crate::gunpack::ResourceId;
@@ -82,6 +83,85 @@ struct TrackedDraw<'a> {
     draw: &'a mut dyn BlockEntityDrawContext,
     m: Mat,
     stack: Vec<Mat>,
+    /// Scope glass as the camera sees it: nothing farther than it is drawn inside.
+    holes: Vec<Hole>,
+    /// Walk the model without drawing, to learn where the animation has put the scope.
+    dry: bool,
+    scope_at: Option<Mat>,
+    /// Drawing a lens itself: the opening takes it whatever its depth.
+    in_lens: bool,
+}
+
+/// A circle on the screen (`x / -z`, `y / -z`) and the distance of the glass.
+#[derive(Clone, Copy)]
+struct Hole {
+    centre: [f32; 2],
+    radius: f32,
+    depth: f32,
+}
+
+impl Hole {
+    fn hides(&self, p: [f32; 3]) -> bool {
+        let far = -p[2];
+        far > self.depth
+            && (p[0] / far - self.centre[0]).powi(2) + (p[1] / far - self.centre[1]).powi(2)
+                < self.radius * self.radius
+    }
+
+    /// Whether any part of the quad could fall inside (`p` in view space).
+    fn touches(&self, p: &[[f32; 3]; 4]) -> bool {
+        if p.iter().all(|c| -c[2] <= self.depth) {
+            return false;
+        }
+        if p.iter().any(|c| c[2] >= -1e-4) {
+            return true;
+        }
+        (0..2).all(|k| {
+            let at = p.map(|c| c[k] / -c[2]);
+            at.iter().any(|&v| v > self.centre[k] - self.radius)
+                && at.iter().any(|&v| v < self.centre[k] + self.radius)
+        })
+    }
+}
+
+/// Cells per side of a face that has to be cut around the glass.
+const CELLS: usize = 24;
+
+/// The parts of a quad outside every hole, as quads with their `uv`. `view` is the same quad in
+/// view space. Corner order is top-left, bottom-left, bottom-right, top-right.
+fn around_holes(
+    corners: [[f32; 3]; 4],
+    view: [[f32; 3]; 4],
+    uv: [f32; 4],
+    holes: &[Hole],
+    mut emit: impl FnMut([[f32; 3]; 4], [f32; 4]),
+) {
+    let at = |q: &[[f32; 3]; 4], a: f32, b: f32| lerp3(lerp3(q[0], q[3], a), lerp3(q[1], q[2], a), b);
+    let step = 1.0 / CELLS as f32;
+    for i in 0..CELLS {
+        let (a0, a1) = (i as f32 * step, (i + 1) as f32 * step);
+        let mut from = None;
+        for j in 0..=CELLS {
+            let open = j < CELLS && {
+                let p = at(&view, a0 + step * 0.5, (j as f32 + 0.5) * step);
+                !holes.iter().any(|h| h.hides(p))
+            };
+            let b = j as f32 * step;
+            match (open, from) {
+                (true, None) => from = Some(b),
+                (false, Some(b0)) => {
+                    from = None;
+                    let u = |a: f32| uv[0] + (uv[2] - uv[0]) * a;
+                    let v = |b: f32| uv[1] + (uv[3] - uv[1]) * b;
+                    emit(
+                        [at(&corners, a0, b0), at(&corners, a0, b), at(&corners, a1, b), at(&corners, a1, b0)],
+                        [u(a0), v(b0), u(a1), v(b)],
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 impl TrackedDraw<'_> {
@@ -111,7 +191,27 @@ impl TrackedDraw<'_> {
         self.draw.scale(by);
     }
     fn quad(&mut self, sprite: &str, corners: [[f32; 3]; 4], uv: [f32; 4], tint: u32) -> bool {
-        self.draw.quad(sprite, corners, uv, tint)
+        if self.dry {
+            return true;
+        }
+        if self.holes.is_empty() {
+            return self.draw.quad(sprite, corners, uv, tint);
+        }
+        let view = corners.map(|c| self.m.point(c));
+        let through;
+        let holes: &[Hole] = if self.in_lens {
+            through = self.holes.iter().map(|h| Hole { depth: 0.0, ..*h }).collect::<Vec<_>>();
+            &through
+        } else {
+            &self.holes
+        };
+        if !holes.iter().any(|h| h.touches(&view)) {
+            return self.draw.quad(sprite, corners, uv, tint);
+        }
+        let mut drawn = true;
+        let draw = &mut *self.draw;
+        around_holes(corners, view, uv, holes, |c, uv| drawn &= draw.quad(sprite, c, uv, tint));
+        drawn
     }
 }
 
@@ -124,14 +224,34 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 }
 
 pub(crate) fn shell_bone_index(name: &str) -> Option<usize> {
-    let lower = name.to_ascii_lowercase();
-    if lower == "shell" {
-        Some(0)
-    } else if let Some(rest) = lower.strip_prefix("shell") {
-        rest.parse::<usize>().ok()
-    } else {
-        None
+    let head = name.get(..5)?;
+    if !head.eq_ignore_ascii_case("shell") {
+        return None;
     }
+    match &name[5..] {
+        "" => Some(0),
+        rest => rest.parse::<usize>().ok(),
+    }
+}
+
+/// Positioning helpers that are never drawn.
+const HIDDEN_BONES: &[&str] = &[
+    "camera", "views", "view", "idle_view", "iron_view", "scope_view", "refit_view", "positioning",
+    "fixed", "ground", "thirdperson_hand", "constraint", "stock_pos", "muzzle_pos", "scope_pos",
+    "grip_pos", "laser_pos",
+    // Uninstalled attachment/extended-mag bones are hidden by default (TaCZ conventions).
+    "mag_extended_1", "mag_extended_2", "mag_extended_3", "mag_extended_4", "extend_magazine",
+    "mount", "sight_folded", "iron_sight_folded", "handguard_tactical", "handguard_tac",
+    "oem_stock_heavy", "oem_stock_light", "ar_stock_adapter",
+];
+
+fn is_any(name: &str, list: &[&str]) -> bool {
+    list.iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
+fn ends_with_ignore_case(name: &str, suffix: &str) -> bool {
+    let (n, s) = (name.as_bytes(), suffix.as_bytes());
+    n.len() >= s.len() && n[n.len() - s.len()..].eq_ignore_ascii_case(s)
 }
 
 pub(crate) fn should_skip_bone(
@@ -140,68 +260,13 @@ pub(crate) fn should_skip_bone(
     ammo_count: u32,
     is_reloading: bool,
 ) -> bool {
-    if shell_bone_index(name).is_some() {
-        return true;
-    }
-    let lower = name.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "camera"
-            | "views"
-            | "view"
-            | "idle_view"
-            | "iron_view"
-            | "scope_view"
-            | "refit_view"
-            | "positioning"
-            | "fixed"
-            | "ground"
-            | "thirdperson_hand"
-            | "constraint"
-            | "stock_pos"
-            | "muzzle_pos"
-            | "scope_pos"
-            | "grip_pos"
-            | "laser_pos"
-    ) {
-        return true;
-    }
-    if lower.starts_with("refit_") && lower.ends_with("_view") {
-        return true;
-    }
-    // Hide uninstalled attachment/extended-mag bones by default (TaCZ conventions).
-    if matches!(
-        lower.as_str(),
-        "mag_extended_1"
-            | "mag_extended_2"
-            | "mag_extended_3"
-            | "mag_extended_4"
-            | "extend_magazine"
-            | "mount"
-            | "sight_folded"
-            | "iron_sight_folded"
-            | "handguard_tactical"
-            | "handguard_tac"
-            | "oem_stock_heavy"
-            | "oem_stock_light"
-            | "ar_stock_adapter"
-    ) {
-        return true;
-    }
-    if lower == "muzzle_flash" && !muzzle_flash_active {
-        return true;
-    }
-    if matches!(
-        lower.as_str(),
-        "bullet_in_barrel" | "bullet_in_mag" | "bullet" | "bullet2"
-    ) && ammo_count == 0
-    {
-        return true;
-    }
-    if lower == "additional_magazine" && !is_reloading {
-        return true;
-    }
-    false
+    shell_bone_index(name).is_some()
+        || is_any(name, HIDDEN_BONES)
+        || (name.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("refit_"))
+            && ends_with_ignore_case(name, "_view"))
+        || (!muzzle_flash_active && name.eq_ignore_ascii_case("muzzle_flash"))
+        || (ammo_count == 0 && is_any(name, &["bullet_in_barrel", "bullet_in_mag", "bullet", "bullet2"]))
+        || (!is_reloading && name.eq_ignore_ascii_case("additional_magazine"))
 }
 
 /// Boosts packed block light during the ~55 ms muzzle flash window (1:1 with TaCZ
@@ -282,12 +347,20 @@ fn draw_bone_recursive(
     hand_sprite: Option<(&str, bool)>,
     flash_sprite: &str,
     flash_real: Option<f32>,
+    mounted: &[Mounted],
 ) {
     let bone = &model.bones[bone_idx];
-    let skip = should_skip_bone(&bone.name, muzzle_flash_active, ammo_count, show_additional_mag);
+    let skip = match bone_override(&bone.name, mounted) {
+        Some(shown) => !shown,
+        None => should_skip_bone(&bone.name, muzzle_flash_active, ammo_count, show_additional_mag),
+    };
+    let attached = mounted
+        .iter()
+        .find(|m| bone.name.eq_ignore_ascii_case(mount_bone(m.kind)))
+        .and_then(|m| m.model.as_ref());
     let is_muzzle = bone.name.eq_ignore_ascii_case("muzzle_flash");
     let shell_idx = shell_bone_index(&bone.name);
-    if skip && !is_muzzle && shell_idx.is_none() {
+    if skip && !is_muzzle && shell_idx.is_none() && attached.is_none() {
         return;
     }
 
@@ -350,6 +423,31 @@ fn draw_bone_recursive(
         muzzle_out.shell_poses[sidx] = Some(pose);
     }
     if skip {
+        if let Some((attachment, sprite)) = attached {
+            // Attachment models are authored around their mount point.
+            draw.push();
+            draw.translate(pivot_blk);
+            if bone.name.eq_ignore_ascii_case("scope_pos") {
+                draw.scope_at = Some(draw.m);
+            }
+            let beam = mounted
+                .iter()
+                .find(|m| bone.name.eq_ignore_ascii_case(mount_bone(m.kind)))
+                .and_then(|m| m.beam);
+            for &root in &attachment.root_bones {
+                draw_attachment_recursive(draw, attachment, root, sprite, gun_tint, ads > 0.9, beam);
+            }
+            if ads > 0.9 {
+                for face in attachment.bones.iter().flat_map(|b| &b.faces) {
+                    if face.dir == super::reticle::LENS_SHADE {
+                        let thermal = mounted.iter().any(|m| m.thermal);
+                        let glass = if thermal { super::THERMAL_SPRITE } else { super::LENS_SPRITE };
+                        let _ = draw.quad(glass, face.corners, face.uv, 0xFFFFFF);
+                    }
+                }
+            }
+            draw.pop();
+        }
         draw.pop();
         return;
     }
@@ -357,7 +455,7 @@ fn draw_bone_recursive(
     let is_hand_mesh = bone.name.eq_ignore_ascii_case("lefthand_pos")
         || bone.name.eq_ignore_ascii_case("righthand_pos");
     let is_additional_mag = bone.name.eq_ignore_ascii_case("additional_magazine");
-    let is_illuminated = bone.name.to_ascii_lowercase().ends_with("_illuminated");
+    let is_illuminated = ends_with_ignore_case(&bone.name, "_illuminated");
 
     if bone.name.eq_ignore_ascii_case("muzzle_flash") && muzzle_flash_active {
         let saved = draw.draw.light();
@@ -443,10 +541,85 @@ fn draw_bone_recursive(
             hand_sprite,
             flash_sprite,
             flash_real,
+            mounted,
         );
     }
 
     draw.pop();
+}
+
+fn draw_attachment_recursive(
+    draw: &mut TrackedDraw<'_>,
+    model: &BakedGeoModel,
+    bone_idx: usize,
+    sprite: &str,
+    tint: u32,
+    aiming: bool,
+    beam: Option<(u32, f32)>,
+) {
+    let bone = &model.bones[bone_idx];
+    // Locators are never drawn, and a reticle only shows to an eye behind the sight.
+    if ends_with_ignore_case(&bone.name, "_view")
+        || (!aiming && super::reticle::is_division(&bone.name))
+    {
+        return;
+    }
+    let pivot = to_horizon_pos(bone.pivot);
+    let [bx, by, bz] = bone.bind_rotation;
+    draw.push();
+    if bz.abs() > 1e-4 {
+        draw.rotate_about([0.0, 0.0, 1.0], bz, pivot);
+    }
+    if by.abs() > 1e-4 {
+        draw.rotate_about([0.0, 1.0, 0.0], -by, pivot);
+    }
+    if bx.abs() > 1e-4 {
+        draw.rotate_about([1.0, 0.0, 0.0], -bx, pivot);
+    }
+    if let Some((color, length)) = beam
+        && bone.name.eq_ignore_ascii_case("laser_beam")
+    {
+        draw_laser(draw, pivot, color, length);
+    }
+    // From the hip the glass is its dark self; aiming looks through it (there is no stencil).
+    if !aiming || !super::reticle::is_lens(&bone.name) {
+        let saved = ends_with_ignore_case(&bone.name, "_illuminated").then(|| draw.draw.light());
+        if let Some(light) = saved {
+            draw.draw.set_light(fullbright_like(light));
+        }
+        let was_lens = draw.in_lens;
+        draw.in_lens = super::reticle::is_lens(&bone.name);
+        for face in bone.faces.iter().filter(|f| {
+            f.dir != super::reticle::LENS_SHADE && (!aiming || f.dir != super::reticle::BEHIND_LENS)
+        }) {
+            let _ = draw.quad(sprite, face.corners, face.uv, if saved.is_some() { 0xFFFFFF } else { tint });
+        }
+        draw.in_lens = was_lens;
+        if let Some(light) = saved {
+            draw.draw.set_light(light);
+        }
+    }
+    for &child in &bone.children {
+        draw_attachment_recursive(draw, model, child, sprite, tint, aiming, beam);
+    }
+    draw.pop();
+}
+
+/// The visible beam of a laser: two crossed ribbons running forward, fading towards the end.
+fn draw_laser(draw: &mut TrackedDraw<'_>, [x, y, z]: [f32; 3], color: u32, length: f32) {
+    const HALF: f32 = 0.002;
+    let saved = draw.draw.light();
+    draw.draw.set_light(fullbright_like(saved));
+    let end = z - length;
+    let uv = [0.0, 0.0, 16.0, 16.0];
+    let sprite = super::LASER_SPRITE;
+    let flat = [[x - HALF, y, end], [x - HALF, y, z], [x + HALF, y, z], [x + HALF, y, end]];
+    let tall = [[x, y + HALF, end], [x, y + HALF, z], [x, y - HALF, z], [x, y - HALF, end]];
+    for quad in [flat, tall] {
+        let _ = draw.quad(sprite, quad, uv, color);
+        let _ = draw.quad(sprite, [quad[3], quad[2], quad[1], quad[0]], uv, color);
+    }
+    draw.draw.set_light(saved);
 }
 
 /// Draws a hand bone's placeholder cube as the player's arm: base skin layer plus the sleeve overlay
@@ -534,15 +707,11 @@ pub struct FpMarks {
     pub depth_scale: f32,
 }
 
-/// Uniform scale of the hipfire view-model space (see `render_first_person_gun`). A vertex at
-/// `z = -1.6` blocks lands at `-0.29` blocks, in front of any wall the player can stand against
-/// (the player's collision box keeps the eye at least 0.3 blocks from a block face).
-pub const VIEWMODEL_DEPTH_SCALE: f32 = 0.18;
-
-/// Slightly larger uniform depth scale while aiming down sights (`ads = 1.0`) so close rear
-/// receiver faces (e.g. AK-47 dust cover at `z = -0.19`) stay safely beyond the `0.05` near clip
-/// plane (`0.19 * 0.28 = 0.0532 > 0.05`) without clipping walls.
-pub const VIEWMODEL_ADS_DEPTH_SCALE: f32 = 0.28;
+/// Uniform scale of the view-model space. Keep it at 1: the hand pass clears depth, so walls never
+/// cut the gun, while the game's view bob wraps our geometry from outside in full-size blocks and
+/// would swing a shrunken model `1 / scale` times too far.
+pub const VIEWMODEL_DEPTH_SCALE: f32 = 1.0;
+pub const VIEWMODEL_ADS_DEPTH_SCALE: f32 = 1.0;
 
 pub fn viewmodel_depth_scale(ads: f32) -> f32 {
     let a = ads.clamp(0.0, 1.0);
@@ -568,8 +737,10 @@ pub fn render_first_person_gun(
     arm_skin: Option<(&str, bool)>,
     flash_tex: Option<(&str, f32)>,
     fov_scale: f32,
+    mounted: &[Mounted],
+    refit: Option<crate::client_render::gui::RefitCamera>,
 ) -> FpMarks {
-    let mut tracked = TrackedDraw { draw: raw_draw, m: Mat::IDENTITY, stack: Vec::new() };
+    let mut tracked = TrackedDraw { draw: raw_draw, m: Mat::IDENTITY, stack: Vec::new(), holes: Vec::new(), dry: false, scope_at: None, in_lens: false };
     let draw = &mut tracked;
     let ads = ads_progress.clamp(0.0, 1.0);
     let depth_scale = viewmodel_depth_scale(ads);
@@ -586,9 +757,29 @@ pub fn render_first_person_gun(
     let (iron_pos, iron_rot) = model
         .iron_view
         .unwrap_or(([0.0, 0.70, 0.75], [0.0, 0.0, 0.0]));
+    let (iron_pos, iron_rot) = match scope_view(model, mounted) {
+        Some(pos) => (pos, [0.0; 3]),
+        None => (iron_pos, iron_rot),
+    };
 
+    let hip_drop: f32 = mounted.iter().map(|m| m.hip_drop).sum();
+    let idle_pos = [idle_pos[0], idle_pos[1] + hip_drop, idle_pos[2]];
     let view_pos = lerp3(idle_pos, iron_pos, ads);
     let view_rot = lerp3(idle_rot, iron_rot, ads);
+    // The refit screen looks at the gun from the model's own cameras.
+    let (view_pos, view_rot) = match refit {
+        Some(cam) => {
+            let of = |slot: Option<crate::gunpack::item_data::AttachmentType>| {
+                let name = slot.and_then(|s| serde_json::to_value(s).ok()?.as_str().map(|n| format!("refit_{n}_view")));
+                let find = |n: &str| model.refit_views.iter().find(|v| v.0 == n).map(|v| v.1);
+                name.and_then(|n| find(&n)).or_else(|| find("refit_view")).unwrap_or((view_pos, view_rot))
+            };
+            let ((a_pos, a_rot), (b_pos, b_rot)) = (of(cam.from), of(cam.to));
+            let (pos, rot) = (lerp3(a_pos, b_pos, cam.progress), lerp3(a_rot, b_rot, cam.progress));
+            (lerp3(view_pos, pos, cam.weight), lerp3(view_rot, rot, cam.weight))
+        }
+        None => (view_pos, view_rot),
+    };
 
     let cam_tf = anim.sample_bone("camera");
     let cam_pos = to_horizon_pos(cam_tf.position);
@@ -618,23 +809,21 @@ pub fn render_first_person_gun(
 
     draw.push();
 
-    // Procedural mouse-turn inertia, strafe roll, jump sway, and weapon recoil kick in view space.
+    // The game has already turned the hands by its own lag: turn that back, as TaCZ does.
+    draw.rotate_about([0.0, 1.0, 0.0], -sway.game_lag_deg[1], [0.0, 0.0, 0.0]);
+    draw.rotate_about([1.0, 0.0, 0.0], -sway.game_lag_deg[0], [0.0, 0.0, 0.0]);
+
+    // Weapon inertia and recoil kick in view space. The sway is a model-space distance, so it
+    // shrinks with the model below.
     let recoil_ads_scale = 1.0 - ads * 0.45;
     draw.translate([
-        sway.translation[0],
-        sway.translation[1],
-        sway.translation[2] + recoil_kick * 0.045 * recoil_ads_scale,
+        sway.translation[0] * depth_scale,
+        sway.translation[1] * depth_scale,
+        sway.translation[2] * depth_scale + recoil_kick * 0.045 * recoil_ads_scale,
     ]);
-    if sway.rotation_deg[1].abs() > 1e-4 {
-        draw.rotate_about([0.0, 1.0, 0.0], sway.rotation_deg[1], [0.0, 0.0, 0.0]);
-    }
+    draw.rotate_about([0.0, 1.0, 0.0], sway.rotation_deg[1], [0.0, 0.0, 0.0]);
     let total_pitch = sway.rotation_deg[0] + recoil_pitch * 1.6 * recoil_ads_scale;
-    if total_pitch.abs() > 1e-4 {
-        draw.rotate_about([1.0, 0.0, 0.0], total_pitch, [0.0, 0.0, 0.0]);
-    }
-    if sway.rotation_deg[2].abs() > 1e-4 {
-        draw.rotate_about([0.0, 0.0, 1.0], sway.rotation_deg[2], [0.0, 0.0, 0.0]);
-    }
+    draw.rotate_about([1.0, 0.0, 0.0], total_pitch, [0.0, 0.0, 0.0]);
 
     // The whole view model is drawn in a uniformly shrunk space: its projection on screen is
     // unchanged, but every vertex sits within a few centimetres of the eye, closer than any
@@ -677,25 +866,38 @@ pub fn render_first_person_gun(
     let show_additional_mag =
         (anim.is_reloading() || anim.is_inspecting()) && anim.has_bone_anim("additional_magazine");
 
-    for &root_idx in &model.root_bones {
-        draw_bone_recursive(
-            draw,
-            &mut muzzle,
-            model,
-            root_idx,
-            anim,
-            ads,
-            muzzle_flash_active,
-            ammo_count,
-            show_additional_mag,
-            active_sprite,
-            gun_tint,
-            hand_sprite,
-            flash_sprite,
-            flash_real,
-        );
+    // Aiming, a first pass finds the scope as the animation has it, so the glass is cut there.
+    for dry in [true, false] {
+        if dry && ads <= 0.02 {
+            continue;
+        }
+        draw.dry = dry;
+        if !dry && let Some(at) = draw.scope_at {
+            // TaCZ opens the lens as a circle that grows with the aim.
+            draw.holes = lens_holes(mounted, at, ads.min(1.0));
+        }
+        for &root_idx in &model.root_bones {
+            draw_bone_recursive(
+                draw,
+                &mut muzzle,
+                model,
+                root_idx,
+                anim,
+                ads,
+                muzzle_flash_active,
+                ammo_count,
+                show_additional_mag,
+                active_sprite,
+                gun_tint,
+                hand_sprite,
+                flash_sprite,
+                flash_real,
+                mounted,
+            );
+        }
     }
 
+    draw.holes.clear();
     draw.pop();
     if let Some(orig) = saved_light {
         draw.draw.set_light(orig);
@@ -714,6 +916,33 @@ pub fn render_first_person_gun(
         s[2] *= inv_depth;
     }
     muzzle
+}
+
+/// The glass of the mounted scope on the screen, `m` being the pose it is drawn with.
+fn lens_holes(mounted: &[Mounted], m: Mat, opening: f32) -> Vec<Hole> {
+    let scope = mounted
+        .iter()
+        .find(|m| m.kind == crate::gunpack::item_data::AttachmentType::Scope)
+        .and_then(|m| m.model.as_ref());
+    let Some((scope, _)) = scope else { return Vec::new() };
+    let screen = |p: [f32; 3]| {
+        let p = m.point(p);
+        (p[2] < -1e-4).then(|| ([p[0] / -p[2], p[1] / -p[2]], -p[2]))
+    };
+    scope
+        .bones
+        .iter()
+        .flat_map(|b| &b.faces)
+        .filter(|f| f.dir == super::reticle::LENS_SHADE)
+        .filter_map(|f| {
+            let mid: [f32; 3] = std::array::from_fn(|k| f.corners.iter().map(|c| c[k]).sum::<f32>() / 4.0);
+            let (centre, depth) = screen(mid)?;
+            // The shade's ring covers the outermost part of the glass, so the cut stays inside it.
+            let (edge, _) = screen([f.corners[2][0], mid[1], mid[2]])?;
+            let radius = (edge[0] - centre[0]).hypot(edge[1] - centre[1]) * 0.95 * opening;
+            Some(Hole { centre, radius, depth: depth * 1.004 })
+        })
+        .collect()
 }
 
 /// Draws particle billboards (view space of the shrunk view model, camera at the origin looking
@@ -776,18 +1005,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn depth_scale_keeps_projection_and_stays_in_front_of_walls() {
-        let m = Mat::scaling([VIEWMODEL_DEPTH_SCALE; 3]);
-        let far = [0.12_f32, -0.2, -1.6];
-        let p = m.point(far);
-        // The screen projection (x/z, y/z) is unchanged...
-        assert!((p[0] / p[2] - far[0] / far[2]).abs() < 1e-6);
-        assert!((p[1] / p[2] - far[1] / far[2]).abs() < 1e-6);
-        // ...but the longest barrel is nearer than a wall the player can touch (0.3 blocks),
-        assert!(-p[2] < 0.30);
-        // and the closest sleeve (0.3 blocks in front of the camera) stays beyond the near plane.
-        let near = m.point([0.0, 0.0, -0.3]);
-        assert!(-near[2] > 0.05);
+    fn faces_behind_the_glass_are_cut_around_it() {
+        let hole = Hole { centre: [0.0, 0.0], radius: 0.5, depth: 1.0 };
+        let face = [[-1.0, 1.0, -2.0], [-1.0, -1.0, -2.0], [1.0, -1.0, -2.0], [1.0, 1.0, -2.0]];
+        let mut pieces = Vec::new();
+        around_holes(face, face, [0.0, 0.0, 16.0, 16.0], &[hole], |c, _| pieces.push(c));
+        assert!(!pieces.is_empty());
+        let middle = |c: &[[f32; 3]; 4]| [(c[0][0] + c[2][0]) * 0.5, (c[0][1] + c[2][1]) * 0.5];
+        assert!(pieces.iter().all(|c| {
+            let [x, y] = middle(c);
+            (x / 2.0).hypot(y / 2.0) > 0.4
+        }));
+        // In front of the glass nothing is touched.
+        assert!(!hole.touches(&face.map(|[x, y, _]| [x * 0.3, y * 0.3, -0.5])));
+    }
+
+    #[test]
+    fn view_model_is_not_shrunk_so_the_view_bob_stays_in_proportion() {
+        assert_eq!(viewmodel_depth_scale(0.0), 1.0);
+        assert_eq!(viewmodel_depth_scale(1.0), 1.0);
     }
 
     #[test]

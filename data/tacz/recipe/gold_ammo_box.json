@@ -1,0 +1,23 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "I": "minecraft:gold_ingot",
+    "P": "#minecraft:planks"
+  },
+  "pattern": [
+    "PIP",
+    "P P",
+    "PPP"
+  ],
+  "result": {
+    "id": "tacz:ammo_box",
+    "components": {
+      "minecraft:custom_data": {
+        "Level": 1
+      },
+      "minecraft:item_name": {
+        "translate": "item.tacz.ammo_box.gold"
+      }
+    }
+  }
+}

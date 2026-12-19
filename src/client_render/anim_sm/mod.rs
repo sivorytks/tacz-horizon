@@ -86,6 +86,8 @@ pub struct SmOutput {
 pub struct AnimSm {
     sandbox: LuaSandbox,
     shared: Arc<Mutex<Shared>>,
+    /// Attachments already handed to the script: the Lua table is rebuilt only when they change.
+    sent_attachments: Option<Vec<(String, String)>>,
 }
 
 // SAFETY: the `piccolo` VM (gc-arena with `Rc`/raw GC pointers) is `!Send` only because those
@@ -162,6 +164,7 @@ impl AnimSm {
         entry: &ResourceId,
         clip_lengths: HashMap<String, f32>,
         params: &serde_json::Value,
+        env: &SmEnv,
     ) -> Result<Self, GunPackError> {
         let mut sandbox = LuaSandbox::new(script_map(scripts))?;
         let shared = Arc::new(Mutex::new(Shared {
@@ -259,8 +262,12 @@ impl AnimSm {
 
         let key = format!("{}_{}", entry.namespace(), entry.path());
         let boot = format!("__sm_load(require(\"{key}\"))");
-        exec_chunk(&mut sandbox, "@anim_sm_boot", &boot).map_err(to_err)?;
-        Ok(Self { sandbox, shared })
+        let mut sm = Self { sandbox, shared, sent_attachments: None };
+        // Scripts pose the gun from their `entry` functions, which already ask for the fire mode
+        // and ammo: the inputs have to be there before the load.
+        sm.set_env(env);
+        exec_chunk(&mut sm.sandbox, "@anim_sm_boot", &boot).map_err(to_err)?;
+        Ok(sm)
     }
 
     fn call_global_f64(&mut self, name: &'static str, arg: f64) -> Result<(), String> {
@@ -310,6 +317,10 @@ impl AnimSm {
 
     /// Replaces the per-frame inputs the scripts query.
     pub fn set_env(&mut self, env: &SmEnv) {
+        let attachments_changed = self.sent_attachments.as_ref() != Some(&env.attachments);
+        if attachments_changed {
+            self.sent_attachments = Some(env.attachments.clone());
+        }
         let lua = self.sandbox.lua_mut();
         lua.enter(|ctx| {
             let Value::Table(t) = ctx.get_global("__env") else {
@@ -344,11 +355,13 @@ impl AnimSm {
             set!("charging", Value::Boolean(env.charging));
             set!("over_heat", Value::Boolean(env.over_heat));
             set!("reload_state", Value::Integer(env.reload_state));
-            let att = Table::new(&ctx);
-            for (k, v) in &env.attachments {
-                let _ = att.set(ctx, ctx.intern(k.as_bytes()), Value::String(ctx.intern(v.as_bytes())));
+            if attachments_changed {
+                let att = Table::new(&ctx);
+                for (k, v) in &env.attachments {
+                    let _ = att.set(ctx, ctx.intern(k.as_bytes()), Value::String(ctx.intern(v.as_bytes())));
+                }
+                set!("attachments", Value::Table(att));
             }
-            set!("attachments", Value::Table(att));
         });
     }
 

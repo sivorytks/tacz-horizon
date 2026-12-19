@@ -8,6 +8,11 @@ PLAY_ONCE_HOLD = 0
 PLAY_ONCE_STOP = 1
 LOOP = 2
 
+-- Fire modes, numbered as `set_held_item_env` passes them.
+AUTO = 1
+SEMI = 2
+BURST = 3
+
 INPUT_DRAW = "draw"
 INPUT_PUT_AWAY = "put_away"
 INPUT_SHOOT = "shoot"

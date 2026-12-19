@@ -20,3 +20,10 @@ zlib-rs = "=0.6.9"
 png = "0.17"
 log = "0.4"
 lewton = "0.10"
+
+# Debug info only as deep as backtraces need: faster test builds, several GB less in target/.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

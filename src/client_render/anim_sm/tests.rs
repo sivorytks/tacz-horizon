@@ -79,7 +79,7 @@ fn every_reference_gun_state_machine_runs() {
             
             .map(|_| disp.state_machine_param.clone().unwrap_or_default())
             .unwrap_or_default();
-        let mut sm = match AnimSm::new(&scripts, &entry, lengths, &params) {
+        let mut sm = match AnimSm::new(&scripts, &entry, lengths, &params, &SmEnv::default()) {
             Ok(sm) => sm,
             Err(e) => {
                 failures.push(format!("{gun_id} ({entry}): load: {e}"));
@@ -136,7 +136,7 @@ fn debug_one_gun() {
     let lengths = clip_lengths(&mut assets, disp.animation.as_ref(), disp.use_default_animation.as_deref());
     println!("entry {entry} clips {}", lengths.len());
     let params = serde_json::to_value(&store.get_gun_data(&gun_id).unwrap().script_param).unwrap();
-    let mut sm = AnimSm::new(&scripts, &entry, lengths, &params).unwrap();
+    let mut sm = AnimSm::new(&scripts, &entry, lengths, &params, &SmEnv::default()).unwrap();
     sm.set_env(&SmEnv { fire_mode: 2, ammo: 10, max_ammo: 30, bullet_in_barrel: true, has_ammo_to_consume: true, put_away_time: 0.5, on_ground: true, ..Default::default() });
     println!("trigger draw: {:?}", sm.trigger("draw"));
     for i in 0..60 {
@@ -281,3 +281,12 @@ fn inspect_interruptions_and_edge_cases() {
         assert!(ctx.sm.0.is_some(), "{gun} lua state machine panicked during rapid shoot");
     }
 }
+
+#[test]
+fn fire_mode_constants_match_the_numbers_sent_to_lua() {
+    // Without these, scripts that compare `getFireMode()` with `SEMI` never pose the gun.
+    for (name, value) in [("AUTO", 1), ("SEMI", 2), ("BURST", 3)] {
+        assert!(super::prelude::PRELUDE.contains(&format!("\n{name} = {value}")), "{name}");
+    }
+}
+

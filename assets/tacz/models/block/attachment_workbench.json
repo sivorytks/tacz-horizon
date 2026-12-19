@@ -1,1 +1,1 @@
-{"parent":"minecraft:block/cartography_table"}
+{"parent": "minecraft:block/cartography_table", "display": {"gui": {"rotation": [0, 0, 0], "translation": [0, 0, 0], "scale": [0, 0, 0]}}}

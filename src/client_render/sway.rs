@@ -1,15 +1,17 @@
-//! Procedural first-person weapon inertia (mouse turn lag, strafe roll, jump/landing dip,
-//! and subtle breathing sway), damped smoothly while aiming down sights (ADS).
+//! Procedural first-person weapon inertia, as TaCZ does it: the game's own hand lag is undone
+//! and replaced by a much smaller one, plus a dip on jumping and landing.
 
 use super::dynamics::SecondOrderDynamics;
 
 /// Per-frame procedural offset and rotation applied to the first-person ViewModel.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WeaponSwayOutput {
-    /// View-space translation in blocks (`+x` right, `+y` up, `+z` back).
+    /// Model-space translation in blocks (`+x` right, `+y` up), before the view-model depth scale.
     pub translation: [f32; 3],
-    /// Euler rotation in degrees (`[pitch_x, yaw_y, roll_z]`).
-    pub rotation_deg: [f32; 3],
+    /// Euler rotation in degrees (`[pitch_x, yaw_y]`).
+    pub rotation_deg: [f32; 2],
+    /// The hand rotation the game has already applied (`[x, y]` degrees), to be turned back.
+    pub game_lag_deg: [f32; 2],
 }
 
 /// Wraps a yaw difference in degrees into `[-180.0, 180.0]`.
@@ -21,78 +23,63 @@ pub fn wrap_angle_delta_deg(delta: f32) -> f32 {
     d
 }
 
-/// Spring-driven weapon sway & inertia controller.
+/// Weapon sway & inertia controller.
 #[derive(Clone, Debug)]
 pub struct WeaponSwayController {
-    last_yaw_deg: Option<f32>,
-    last_pitch_deg: Option<f32>,
-    unwrapped_yaw: f32,
-    unwrapped_pitch: f32,
+    /// `[pitch, yaw]` now, and the game's lagging copy of it (`xBob`, `yBob`) for two ticks.
+    rot: [f32; 2],
+    bob: Option<[f32; 2]>,
+    bob_o: [f32; 2],
     last_on_ground: bool,
     jump_progress: f32,
-    yaw_follow: SecondOrderDynamics,
-    pitch_follow: SecondOrderDynamics,
-    strafe_roll: SecondOrderDynamics,
     jump_dip: SecondOrderDynamics,
-    current: WeaponSwayOutput,
 }
 
 impl Default for WeaponSwayController {
     fn default() -> Self {
         Self {
-            last_yaw_deg: None,
-            last_pitch_deg: None,
-            unwrapped_yaw: 0.0,
-            unwrapped_pitch: 0.0,
+            rot: [0.0; 2],
+            bob: None,
+            bob_o: [0.0; 2],
             last_on_ground: true,
             jump_progress: 0.0,
-            yaw_follow: SecondOrderDynamics::new(3.2, 0.85, 0.0, 0.0),
-            pitch_follow: SecondOrderDynamics::new(3.2, 0.85, 0.0, 0.0),
-            strafe_roll: SecondOrderDynamics::new(2.6, 0.9, 0.0, 0.0),
             jump_dip: SecondOrderDynamics::new(3.2, 0.75, 0.0, 0.0),
-            current: WeaponSwayOutput::default(),
         }
     }
 }
 
 impl WeaponSwayController {
-    /// Resets history on world leave / gun switch / death so the weapon does not jerk.
+    /// Resets jump history on world leave / gun switch / death so the weapon does not jerk.
+    /// The turn lag is kept: the game does not reset its own on a slot switch.
     pub fn reset(&mut self) {
-        self.last_yaw_deg = None;
-        self.last_pitch_deg = None;
-        self.unwrapped_yaw = 0.0;
-        self.unwrapped_pitch = 0.0;
         self.last_on_ground = true;
         self.jump_progress = 0.0;
-        self.yaw_follow = SecondOrderDynamics::new(3.2, 0.85, 0.0, 0.0);
-        self.pitch_follow = SecondOrderDynamics::new(3.2, 0.85, 0.0, 0.0);
-        self.strafe_roll = SecondOrderDynamics::new(2.6, 0.9, 0.0, 0.0);
         self.jump_dip = SecondOrderDynamics::new(3.2, 0.75, 0.0, 0.0);
-        self.current = WeaponSwayOutput::default();
     }
 
-    /// Advances procedural sway from player look angles, strafe input (`-1..=1`), vertical motion,
-    /// and ADS progress (`0..=1`).
-    #[allow(clippy::too_many_arguments)]
+    /// One client tick: follow the view exactly as the game's hand sway does.
+    pub fn tick(&mut self, yaw_deg: f32, pitch_deg: f32) {
+        self.rot = [pitch_deg, yaw_deg];
+        let old = self.bob.unwrap_or(self.rot);
+        self.bob_o = old;
+        self.bob = Some([
+            old[0] + (pitch_deg - old[0]) * 0.5,
+            old[1] + wrap_angle_delta_deg(yaw_deg - old[1]) * 0.5,
+        ]);
+    }
+
+    /// Advances the jump spring; `yaw` and `pitch` are the view this frame.
     pub fn update(
         &mut self,
         dt_s: f32,
         yaw_deg: Option<f32>,
         pitch_deg: Option<f32>,
-        strafe_input: f32,
         vertical_vel: f32,
         on_ground: bool,
-        elapsed_s: f32,
-        ads_progress: f32,
-    ) -> WeaponSwayOutput {
+    ) {
         let dt = dt_s.clamp(0.001, 0.05);
         if let (Some(y), Some(p)) = (yaw_deg, pitch_deg) {
-            if let (Some(prev_y), Some(prev_p)) = (self.last_yaw_deg, self.last_pitch_deg) {
-                self.unwrapped_yaw += wrap_angle_delta_deg(y - prev_y);
-                self.unwrapped_pitch += (p - prev_p).clamp(-45.0, 45.0);
-            }
-            self.last_yaw_deg = Some(y);
-            self.last_pitch_deg = Some(p);
+            self.rot = [p, y];
         }
 
         // Jump & landing vertical impulse (mirrors TaCZ `FirstPersonRenderGunEvent.applyJumpingSway`).
@@ -109,44 +96,33 @@ impl WeaponSwayController {
         } else {
             self.jump_progress = (self.jump_progress - dt / 0.30).max(0.0);
         }
-
-        let smooth_yaw = self.yaw_follow.update(dt, self.unwrapped_yaw);
-        let smooth_pitch = self.pitch_follow.update(dt, self.unwrapped_pitch);
-        let yaw_s = (self.unwrapped_yaw - smooth_yaw).clamp(-18.0, 18.0);
-        let pitch_s = (self.unwrapped_pitch - smooth_pitch).clamp(-14.0, 14.0);
-        let strafe_s = self.strafe_roll.update(dt, strafe_input.clamp(-1.0, 1.0));
-        let jump_s = self.jump_dip.update(dt, self.jump_progress);
-
-        let ads = ads_progress.clamp(0.0, 1.0);
-        let hip = 1.0 - ads * 0.88;
-
-        // Breathing idle sway (very subtle in hipfire, nearly gone in ADS).
-        let breath_x = (elapsed_s * 1.3).sin() * 0.0025 * hip;
-        let breath_y = (elapsed_s * 2.1 + 0.7).sin() * 0.0022 * hip;
-
-        // Turning right (+yaw_s) lags weapon left (-x) and rolls/yaws behind the turn.
-        // Looking down (+pitch_s) lags weapon up (+y) and pitches slightly upward.
-        let tx = (-yaw_s * 0.0038 - strafe_s * 0.022) * hip + breath_x;
-        let ty = (pitch_s * 0.0032 - jump_s * 0.035) * hip + breath_y;
-        let tz = (yaw_s.abs() * 0.0007 + strafe_s.abs() * 0.006) * hip;
-
-        let rot_pitch = (pitch_s * 0.36 - jump_s * 2.4) * hip;
-        let rot_yaw = (-yaw_s * 0.42) * hip;
-        let rot_roll = (-yaw_s * 0.35 - strafe_s * 3.8) * hip;
-
-        self.current = WeaponSwayOutput {
-            translation: [tx.clamp(-0.08, 0.08), ty.clamp(-0.08, 0.08), tz.clamp(-0.04, 0.04)],
-            rotation_deg: [
-                rot_pitch.clamp(-8.0, 8.0),
-                rot_yaw.clamp(-10.0, 10.0),
-                rot_roll.clamp(-10.0, 10.0),
-            ],
-        };
-        self.current
+        self.jump_dip.update(dt, self.jump_progress);
     }
 
-    pub fn current(&self) -> WeaponSwayOutput {
-        self.current
+    /// The offsets for a frame `partial` of the way through the tick.
+    pub fn frame(&self, partial: f32, ads_progress: f32) -> WeaponSwayOutput {
+        let bob = self.bob.unwrap_or(self.rot);
+        let lerp = |i: usize| {
+            self.bob_o[i] + wrap_angle_delta_deg(bob[i] - self.bob_o[i]) * partial
+        };
+        let (lag_x, lag_y) = if self.bob.is_some() {
+            (self.rot[0] - lerp(0), wrap_angle_delta_deg(self.rot[1] - lerp(1)))
+        } else {
+            (0.0, 0.0)
+        };
+        // TaCZ: `tanh(lag / 25) * 25`, then 0.05 degrees and 0.1 / 3 texels per degree.
+        let soft = |v: f32| (v / 25.0).tanh() * 25.0;
+        let (x, y) = (soft(lag_x), soft(lag_y));
+        let texel = 0.1 / 16.0 / 3.0;
+        let hip = 1.0 - ads_progress.clamp(0.0, 1.0) * 0.88;
+        // TaCZ moves the gun up to two texels of 1/16 block when jumping.
+        let jump = self.jump_dip.value().clamp(-1.0, 1.0) * 0.125 * hip;
+
+        WeaponSwayOutput {
+            translation: [-y * texel, x * texel - jump, 0.0],
+            rotation_deg: [-x * 0.05, -y * 0.05],
+            game_lag_deg: [lag_x * 0.1, lag_y * 0.1],
+        }
     }
 }
 
@@ -155,32 +131,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn yaw_turn_creates_inertial_lag_and_settles_to_zero() {
+    fn turning_lags_the_gun_and_settles_to_zero() {
         let mut sw = WeaponSwayController::default();
-        sw.update(0.016, Some(0.0), Some(0.0), 0.0, 0.0, true, 0.0, 0.0);
-        // Turn right (+10 deg yaw)
-        let out = sw.update(0.016, Some(10.0), Some(0.0), 0.0, 0.0, true, 0.016, 0.0);
-        assert!(out.translation[0] < -0.002, "turning right should lag gun left: {out:?}");
-        assert!(out.rotation_deg[1] < -0.1, "turning right should yaw-lag gun: {out:?}");
-
-        // Hold steady: inertia settles back toward 0.
-        let mut last = out;
-        for i in 0..80 {
-            last = sw.update(0.016, Some(10.0), Some(0.0), 0.0, 0.0, true, (i + 2) as f32 * 0.016, 0.0);
+        sw.tick(0.0, 0.0);
+        sw.tick(40.0, 0.0);
+        let out = sw.frame(1.0, 0.0);
+        assert!((out.game_lag_deg[1] - 2.0).abs() < 1e-3, "{out:?}");
+        assert!(out.translation[0] < 0.0, "turning right should lag gun left: {out:?}");
+        assert!(out.rotation_deg[1].abs() <= 1.25, "{out:?}");
+        for _ in 0..20 {
+            sw.tick(40.0, 0.0);
         }
-        assert!(last.translation[0].abs() < 0.004);
-        assert!(last.rotation_deg[1].abs() < 0.1);
+        assert!(sw.frame(1.0, 0.0).translation[0].abs() < 1e-4);
     }
 
     #[test]
-    fn ads_strongly_dampens_strafe_and_turn_sway() {
-        let mut hip = WeaponSwayController::default();
-        let mut ads = WeaponSwayController::default();
-        for i in 0..15 {
-            hip.update(0.016, Some(i as f32 * 2.0), Some(0.0), 1.0, 0.0, true, i as f32 * 0.016, 0.0);
-            ads.update(0.016, Some(i as f32 * 2.0), Some(0.0), 1.0, 0.0, true, i as f32 * 0.016, 1.0);
-        }
-        assert!(ads.current().rotation_deg[2].abs() < hip.current().rotation_deg[2].abs() * 0.2);
+    fn a_fast_turn_stays_small() {
+        let mut sw = WeaponSwayController::default();
+        sw.tick(0.0, 0.0);
+        sw.tick(179.0, 0.0);
+        let out = sw.frame(0.0, 0.0);
+        assert!(out.translation[0].abs() < 0.06 && out.rotation_deg[1].abs() <= 1.25, "{out:?}");
     }
 
     #[test]

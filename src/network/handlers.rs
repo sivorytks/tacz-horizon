@@ -33,6 +33,7 @@ pub struct RegisteredPayloads {
     pub c2s_set_attachment_variant: ToServer<ClientMessageSetAttachmentVariant>,
     pub c2s_laser_color: ToServer<ClientMessageLaserColor>,
     pub c2s_craft: ToServer<ClientMessageCraft>,
+    pub c2s_storage: ToServer<ClientMessageStorage>,
 
     // S2C handles
     pub s2c_gun_fire: ToClient<ServerMessageGunFire>,
@@ -83,12 +84,18 @@ pub trait NetworkPacketDispatcher: Send + Sync + 'static {
     );
     fn on_c2s_fire_select(&self, host: &mut dyn ServerHost, player: PlayerRef);
     fn on_c2s_melee(&self, host: &mut dyn ServerHost, player: PlayerRef);
+    fn on_c2s_zoom(&self, _host: &mut dyn ServerHost, _player: PlayerRef) {}
     fn on_c2s_crawl(
         &self,
         host: &mut dyn ServerHost,
         player: PlayerRef,
         msg: ClientMessagePlayerCrawl,
     );
+    fn on_c2s_refit(&self, _host: &mut dyn ServerHost, _player: PlayerRef, _msg: ClientMessageRefitGun) {}
+    fn on_c2s_remove_attachment(&self, _host: &mut dyn ServerHost, _player: PlayerRef, _msg: ClientMessageUnloadAttachment) {}
+    fn on_c2s_install_virtual(&self, _host: &mut dyn ServerHost, _player: PlayerRef, _msg: ClientMessageInstallVirtualAttachment) {}
+    fn on_c2s_craft(&self, _host: &mut dyn ServerHost, _player: PlayerRef, _msg: ClientMessageCraft) {}
+    fn on_c2s_storage(&self, _host: &mut dyn ServerHost, _player: PlayerRef, _msg: ClientMessageStorage) {}
     fn on_c2s_unload(
         &self,
         host: &mut dyn ServerHost,
@@ -240,8 +247,19 @@ pub fn register_payloads_with_dispatcher(
         },
     );
 
-    let c2s_zoom =
-        reg.play_to_server_typed(PayloadId(ID_C2S_ZOOM.into()), noop_handler::<ClientMessagePlayerZoom>);
+    let d_zoom = dispatcher.clone();
+    let c2s_zoom = reg.play_to_server_typed(
+        PayloadId(ID_C2S_ZOOM.into()),
+        move |_pkt: ClientMessagePlayerZoom, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d_zoom
+                && let Ok(player) = ctx.player()
+                && let Ok(host) = ctx.server_host()
+            {
+                d.on_c2s_zoom(host, player);
+            }
+            Ok(())
+        },
+    );
 
     let d_crawl = dispatcher.clone();
     let c2s_crawl = reg.play_to_server_typed(
@@ -270,17 +288,44 @@ pub fn register_payloads_with_dispatcher(
             Ok(())
         },
     );
+    let d = dispatcher.clone();
     let c2s_refit_gun = reg.play_to_server_typed(
         PayloadId(ID_C2S_REFIT_GUN.into()),
-        noop_handler::<ClientMessageRefitGun>,
+        move |pkt: ClientMessageRefitGun, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d
+                && let Ok(player) = ctx.player()
+                && let Ok(host) = ctx.server_host()
+            {
+                d.on_c2s_refit(host, player, pkt);
+            }
+            Ok(())
+        },
     );
+    let d = dispatcher.clone();
     let c2s_unload_attachment = reg.play_to_server_typed(
         PayloadId(ID_C2S_UNLOAD_ATTACHMENT.into()),
-        noop_handler::<ClientMessageUnloadAttachment>,
+        move |pkt: ClientMessageUnloadAttachment, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d
+                && let Ok(player) = ctx.player()
+                && let Ok(host) = ctx.server_host()
+            {
+                d.on_c2s_remove_attachment(host, player, pkt);
+            }
+            Ok(())
+        },
     );
+    let d = dispatcher.clone();
     let c2s_install_virtual_attachment = reg.play_to_server_typed(
         PayloadId(ID_C2S_INSTALL_VIRTUAL_ATTACHMENT.into()),
-        noop_handler::<ClientMessageInstallVirtualAttachment>,
+        move |pkt: ClientMessageInstallVirtualAttachment, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d
+                && let Ok(player) = ctx.player()
+                && let Ok(host) = ctx.server_host()
+            {
+                d.on_c2s_install_virtual(host, player, pkt);
+            }
+            Ok(())
+        },
     );
     let c2s_set_attachment_variant = reg.play_to_server_typed(
         PayloadId(ID_C2S_SET_ATTACHMENT_VARIANT.into()),
@@ -290,8 +335,33 @@ pub fn register_payloads_with_dispatcher(
         PayloadId(ID_C2S_LASER_COLOR.into()),
         noop_handler::<ClientMessageLaserColor>,
     );
-    let c2s_craft =
-        reg.play_to_server_typed(PayloadId(ID_C2S_CRAFT.into()), noop_handler::<ClientMessageCraft>);
+    let d = dispatcher.clone();
+    let c2s_craft = reg.play_to_server_typed(
+        PayloadId(ID_C2S_CRAFT.into()),
+        move |pkt: ClientMessageCraft, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d
+                && let Ok(player) = ctx.player()
+                && let Ok(host) = ctx.server_host()
+            {
+                d.on_c2s_craft(host, player, pkt);
+            }
+            Ok(())
+        },
+    );
+
+    let d = dispatcher.clone();
+    let c2s_storage = reg.play_to_server_typed(
+        PayloadId(ID_C2S_STORAGE.into()),
+        move |pkt: ClientMessageStorage, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d
+                && let Ok(player) = ctx.player()
+                && let Ok(host) = ctx.server_host()
+            {
+                d.on_c2s_storage(host, player, pkt);
+            }
+            Ok(())
+        },
+    );
 
     let d_s2c_fire = dispatcher.clone();
     let s2c_gun_fire = reg.play_to_client_typed(
@@ -469,6 +539,7 @@ pub fn register_payloads_with_dispatcher(
         c2s_set_attachment_variant,
         c2s_laser_color,
         c2s_craft,
+        c2s_storage,
         s2c_gun_fire,
         s2c_gun_reload,
         s2c_gun_draw,

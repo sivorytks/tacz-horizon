@@ -5,6 +5,7 @@ use mod_api::{BlockEntityDrawContext, HumanoidPart, PosedParts};
 
 use super::bedrock_geo::{BakedGeoModel, to_horizon_pos};
 use super::first_person::should_skip_bone;
+use super::mounted::{Mounted, bone_override, mount_bone};
 
 /// Vanilla `PlayerRenderer` uniform body scale (`0.9375 = 15/16`).
 pub const PLAYER_MODEL_SCALE: f32 = 0.9375;
@@ -114,9 +115,18 @@ fn draw_tp_bone_recursive(
     gun_sprite: &str,
     ammo_count: u32,
     is_reloading: bool,
+    mounted: &[Mounted],
 ) {
     let bone = &model.bones[bone_idx];
-    if should_skip_third_person_bone(&bone.name, ammo_count, is_reloading) {
+    let skip = match bone_override(&bone.name, mounted) {
+        Some(shown) => !shown,
+        None => should_skip_third_person_bone(&bone.name, ammo_count, is_reloading),
+    };
+    let attached = mounted
+        .iter()
+        .find(|m| bone.name.eq_ignore_ascii_case(mount_bone(m.kind)))
+        .and_then(|m| m.model.as_ref());
+    if skip && attached.is_none() {
         return;
     }
 
@@ -146,20 +156,47 @@ fn draw_tp_bone_recursive(
         None
     };
 
-    for face in &bone.faces {
-        let _ = draw.quad(gun_sprite, face.corners, face.uv, 0xFFFFFF);
+    if let Some((attachment, sprite)) = attached {
+        // Attachment models are authored around their mount point.
+        draw.push();
+        draw.translate(pivot_blk);
+        for &root in &attachment.root_bones {
+            draw_tp_attachment(draw, attachment, root, sprite);
+        }
+        draw.pop();
+    }
+    if !skip {
+        for face in &bone.faces {
+            let _ = draw.quad(gun_sprite, face.corners, face.uv, 0xFFFFFF);
+        }
     }
 
     if let Some(prev) = saved_light {
         draw.set_light(prev);
     }
 
-    for &child_idx in &bone.children {
-        draw_tp_bone_recursive(draw, model, child_idx, gun_sprite, ammo_count, is_reloading);
+    for &child_idx in bone.children.iter().filter(|_| !skip) {
+        draw_tp_bone_recursive(draw, model, child_idx, gun_sprite, ammo_count, is_reloading, mounted);
     }
 
     if has_rot {
         draw.pop();
+    }
+}
+
+/// An attachment as others see it: no reticle, lens or eye locators.
+fn draw_tp_attachment(draw: &mut dyn BlockEntityDrawContext, model: &BakedGeoModel, bone_idx: usize, sprite: &str) {
+    let bone = &model.bones[bone_idx];
+    if bone.name.ends_with("_view") || super::reticle::is_division(&bone.name) {
+        return;
+    }
+    {
+        for face in bone.faces.iter().filter(|f| f.dir != super::reticle::LENS_SHADE) {
+            let _ = draw.quad(sprite, face.corners, face.uv, 0xFFFFFF);
+        }
+    }
+    for &child in &bone.children {
+        draw_tp_attachment(draw, model, child, sprite);
     }
 }
 
@@ -175,6 +212,7 @@ pub fn render_third_person_gun(
     main_arm_left: bool,
     ammo_count: u32,
     is_reloading: bool,
+    mounted: &[Mounted],
 ) {
     let arm_part = if main_arm_left {
         HumanoidPart::LeftArm
@@ -246,7 +284,7 @@ pub fn render_third_person_gun(
     draw.translate([-hand_anchor[0], -hand_anchor[1], -hand_anchor[2]]);
 
     for &root_idx in &model.root_bones {
-        draw_tp_bone_recursive(draw, model, root_idx, active_sprite, ammo_count, is_reloading);
+        draw_tp_bone_recursive(draw, model, root_idx, active_sprite, ammo_count, is_reloading, mounted);
     }
 
     draw.pop();

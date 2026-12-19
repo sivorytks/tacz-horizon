@@ -10,11 +10,24 @@ pub mod crosshair;
 pub mod display_data;
 pub mod dynamics;
 pub mod first_person;
+pub mod attach_tip;
+pub mod bench;
+pub mod storage_screen;
+pub mod gui;
+pub mod gui_preview;
 pub mod hud;
 pub mod molang;
+pub mod mounted;
 pub mod particles;
 pub mod pip_scope;
 pub mod recoil;
+pub mod reticle;
+
+/// Gradient drawn for laser beams.
+pub const LASER_SPRITE: &str = "tacz:fx/laser_beam";
+/// Scope glass: a faint tint and the soft black edge of the view.
+pub const LENS_SPRITE: &str = "tacz:fx/scope_glass";
+pub const THERMAL_SPRITE: &str = "tacz:fx/thermal_glass";
 pub mod shells_decals;
 pub mod slot_icon;
 pub mod sound;
@@ -56,8 +69,9 @@ pub fn now_millis() -> i64 {
 /// Central client-side render, animation, HUD, and audio state.
 pub struct ClientRenderState {
     pub assets: ClientAssetStore,
-    pub baked_models: HashMap<ResourceId, BakedGeoModel>,
+    pub baked_models: HashMap<ResourceId, Arc<BakedGeoModel>>,
     pub baked_shell_models: HashMap<ResourceId, Option<Arc<BakedGeoModel>>>,
+    pub baked_attachment_models: HashMap<(ResourceId, u8), Option<Arc<BakedGeoModel>>>,
     pub failed_models: HashMap<ResourceId, i64>,
     pub uploaded_hud_textures: HashSet<String>,
     pub failed_hud_textures: HashSet<String>,
@@ -75,6 +89,11 @@ pub struct ClientRenderState {
     pub hand_shells: HandShellPool,
     /// Shell texture id -> uploaded sprite id.
     pub shell_sprites: std::collections::HashMap<String, String>,
+    pub uploaded_shells: HashSet<ResourceId>,
+    /// Ammo type of the held gun and how much of it the inventory holds, counted once per tick.
+    pub reserve_ammo: Option<(ResourceId, u32)>,
+    /// Creative with infinite ammo: the HUD shows 9999, as TaCZ does.
+    pub infinite_reserve: bool,
     pub bullet_holes: BulletHolePool,
     pub dust: shells_decals::DustPool,
     pub world_fx: WorldMuzzleFx,
@@ -106,8 +125,21 @@ pub struct ClientRenderState {
     pub last_dt: f32,
     pub last_player_pos: Option<[f64; 3]>,
     pub walk_dist: f64,
+    /// `walk_dist` a tick ago and when the current one arrived, to interpolate frames between.
+    pub walk_prev: f64,
+    pub walk_at: Option<Instant>,
     pub last_vertical_vel: f32,
     pub last_on_ground: bool,
+    /// The world FOV before aiming changed it: the option the sensitivity is measured against.
+    pub base_world_fov_deg: f32,
+    /// Gun icons are uploaded once, for the attachment tooltips.
+    pub gun_icons_ready: bool,
+    /// The workbench models, once loaded; `None` in a slot for a pack without one.
+    pub benches: Option<Vec<Option<std::sync::Arc<bench::Bench>>>>,
+    /// The ammo box pictures, loaded with the benches.
+    pub ammo_boxes: Vec<Option<std::sync::Arc<bench::Bench>>>,
+    /// The ammo storage models, by tier.
+    pub storages: Vec<Option<std::sync::Arc<bench::Bench>>>,
     /// Timestamp (ms) when `switch_held_gun` last triggered `draw`, used to suppress redundant
     /// `ServerMessageGunDraw` resets arriving a tick or two later.
     pub last_draw_switch_ms: i64,
@@ -127,6 +159,7 @@ impl Default for ClientRenderState {
             assets: ClientAssetStore::default(),
             baked_models: HashMap::new(),
             baked_shell_models: HashMap::new(),
+            baked_attachment_models: HashMap::new(),
             failed_models: HashMap::new(),
             uploaded_hud_textures: HashSet::new(),
             failed_hud_textures: HashSet::new(),
@@ -143,6 +176,9 @@ impl Default for ClientRenderState {
             shells: ShellPool::default(),
             hand_shells: HandShellPool::default(),
             shell_sprites: Default::default(),
+            uploaded_shells: HashSet::new(),
+            reserve_ammo: None,
+            infinite_reserve: false,
             bullet_holes: BulletHolePool::default(),
             dust: shells_decals::DustPool::default(),
             world_fx: WorldMuzzleFx::default(),
@@ -173,8 +209,15 @@ impl Default for ClientRenderState {
             last_dt: 0.016,
             last_player_pos: None,
             walk_dist: 0.0,
+            walk_prev: 0.0,
+            walk_at: None,
             last_vertical_vel: 0.0,
             last_on_ground: true,
+            base_world_fov_deg: 70.0,
+            gun_icons_ready: false,
+            benches: None,
+            ammo_boxes: Vec::new(),
+            storages: Vec::new(),
             last_draw_switch_ms: 0,
             pending_draw_packet: false,
             third_person_held: HashMap::new(),
@@ -207,6 +250,51 @@ impl ClientRenderState {
     pub fn upload_fx_textures(&mut self, host: &mut dyn ClientHost) {
         self.ensure_fx_defs();
         self.upload_shell_textures(host);
+        // Plain glass, and a thermal sight's dull grey screen (no post effect to repaint the world).
+        for (name, glass, veil) in [(LENS_SPRITE, [12, 10, 4], 34.0), (THERMAL_SPRITE, [58, 58, 60], 196.0)] {
+            if self.uploaded_hud_textures.contains(name) {
+                continue;
+            }
+            let Ok(ident) = Identifier::parse(name) else { continue };
+            const SIDE: u32 = 128;
+            let mut rgba = Vec::with_capacity((SIDE * SIDE * 4) as usize);
+            for y in 0..SIDE {
+                for x in 0..SIDE {
+                    let d = |v: u32| (v as f32 + 0.5) / SIDE as f32 * 2.0 - 1.0;
+                    let r = d(x).hypot(d(y));
+                    // Clear to 0.82 of the radius, black from 0.97, nothing past the tube.
+                    let edge = ((r - 0.82) / 0.15).clamp(0.0, 1.0);
+                    let edge = edge * edge;
+                    let alpha = if r > 1.06 { 0.0 } else { veil + edge * (255.0 - veil) };
+                    let [cr, cg, cb] = glass.map(|c: u8| (c as f32 * (1.0 - edge) + 6.0 * edge) as u8);
+                    rgba.extend([cr, cg, cb, alpha as u8]);
+                }
+            }
+            if matches!(
+                host.create_dynamic_texture(&ident, SIDE, SIDE, &rgba),
+                Ok(()) | Err(DynamicTextureError::NameTaken)
+            ) {
+                self.uploaded_hud_textures.insert(name.into());
+            }
+        }
+        if !self.uploaded_hud_textures.contains(LASER_SPRITE)
+            && let Ok(ident) = Identifier::parse(LASER_SPRITE)
+        {
+            // White, opaque at the emitter (bottom row) and gone at the far end.
+            let rgba: Vec<u8> = (0..16u8).flat_map(|row| [255, 255, 255, 12 + row * 14].repeat(2)).collect();
+            if matches!(
+                host.create_dynamic_texture(&ident, 2, 16, &rgba),
+                Ok(()) | Err(DynamicTextureError::NameTaken)
+            ) {
+                self.uploaded_hud_textures.insert(LASER_SPRITE.into());
+            }
+        }
+        let uploaded = |i: usize| {
+            self.fx_sprites.contains_key(&(i, 0)) || self.fx_sprites.contains_key(&(i, usize::MAX))
+        };
+        if (0..self.fx.defs.len()).all(uploaded) {
+            return;
+        }
         for (i, def) in self.fx.defs.clone().iter().enumerate() {
             if self.fx_sprites.contains_key(&(i, 0)) || self.fx_sprites.contains_key(&(i, usize::MAX)) {
                 continue;
@@ -254,7 +342,7 @@ impl ClientRenderState {
             .ammo_displays
             .values()
             .filter_map(|a| a.shell.as_ref().and_then(|s| s.texture.clone()))
-            .filter(|t| !self.shell_sprites.contains_key(&t.to_string()))
+            .filter(|t| !self.uploaded_shells.contains(t))
             .collect();
         for res in wanted {
             let Some(tex) = self.assets.get_texture(&res) else { continue };
@@ -263,6 +351,7 @@ impl ClientRenderState {
             match host.create_dynamic_texture(&ident, tex.width, tex.height, &tex.rgba) {
                 Ok(()) | Err(DynamicTextureError::NameTaken) => {
                     self.shell_sprites.insert(res.to_string(), id);
+                    self.uploaded_shells.insert(res);
                 }
                 Err(e) => log::warn!("[tacz] shell texture '{id}' upload failed: {e:?}"),
             }
@@ -303,7 +392,7 @@ impl ClientRenderState {
     }
 
     /// Updates walking inputs from the local player's movement since the last tick.
-    pub fn set_movement_env(&mut self, pos: [f64; 3], keys: [bool; 5], is_sprinting_entity: bool) {
+    pub fn set_movement_env(&mut self, pos: [f64; 3], keys: [bool; 5], is_sprinting_entity: bool, on_ground: bool) {
         let [w, a, s, d, sprint_key] = keys;
         let (dx, dz) = match self.last_player_pos {
             Some(p) => (pos[0] - p[0], pos[2] - p[2]),
@@ -312,11 +401,17 @@ impl ClientRenderState {
         let dy = self.last_player_pos.map(|p| pos[1] - p[1]).unwrap_or(0.0);
         self.last_player_pos = Some(pos);
         self.last_vertical_vel = (dy as f32).clamp(-1.5, 1.5);
-        self.last_on_ground = dy.abs() < 0.02;
+        self.last_on_ground = on_ground;
         let speed = (dx * dx + dz * dz).sqrt();
-        self.walk_dist += speed;
+        self.walk_prev = self.walk_dist;
+        self.walk_at = Some(Instant::now());
+        // Vanilla's `walkDist`, which TaCZ steps the walk and run cycles by: 0.6 of the ground
+        // covered, and nothing in the air or in flight.
+        if on_ground {
+            self.walk_dist += speed * 0.6;
+        }
         let env = &mut self.anim_fsm.env;
-        env.walk_dist = self.walk_dist;
+        env.walk_dist = self.walk_prev;
         env.input_up = w;
         env.input_down = s;
         env.input_left = a;
@@ -324,7 +419,7 @@ impl ClientRenderState {
         env.on_ground = self.last_on_ground;
         let sprinting = !self.is_aiming
             && (is_sprinting_entity || (sprint_key && w && speed > 0.15) || (w && speed > 0.24));
-        let kind = if speed < 0.01 {
+        let kind = if speed < 0.01 || !on_ground {
             "idle"
         } else if sprinting {
             "run"
@@ -363,6 +458,25 @@ impl ClientRenderState {
             .and_then(|json| parse_bedrock_geo(&json).ok())
             .map(|geo| Arc::new(bake_model(&geo)));
         self.baked_shell_models.insert(model_id.clone(), baked.clone());
+        baked
+    }
+
+    /// An attachment's model, set up to be looked through at its `view` (1-based).
+    pub fn get_or_bake_attachment(&mut self, model_id: &ResourceId, view: u8, scope: bool) -> Option<Arc<BakedGeoModel>> {
+        if let Some(cached) = self.baked_attachment_models.get(&(model_id.clone(), view)) {
+            return cached.clone();
+        }
+        let baked = self
+            .assets
+            .read_geo_json(model_id)
+            .and_then(|json| parse_bedrock_geo(&json).ok())
+            .map(|geo| {
+                let mut model = bake_model(&geo);
+                reticle::look_through(&mut model, view);
+                reticle::clip_to_lenses(&mut model, scope);
+                Arc::new(model)
+            });
+        self.baked_attachment_models.insert((model_id.clone(), view), baked.clone());
         baked
     }
 
@@ -421,7 +535,7 @@ impl ClientRenderState {
         &mut self,
         store: &GunPackStore,
         gun_id: &ResourceId,
-    ) -> Option<&BakedGeoModel> {
+    ) -> Option<&Arc<BakedGeoModel>> {
         let canonical_id = store
             .normalize_gun_id(gun_id)
             .unwrap_or_else(|| gun_id.clone());
@@ -483,7 +597,7 @@ impl ClientRenderState {
             disp.texture,
             disp.hud,
         );
-        self.baked_models.insert(canonical_id.clone(), baked);
+        self.baked_models.insert(canonical_id.clone(), Arc::new(baked));
         self.baked_models.get(&canonical_id)
     }
 
@@ -498,7 +612,7 @@ impl ClientRenderState {
         let Some(disp) = self.assets.resolve_gun_display(store, gun_id).cloned() else {
             return;
         };
-        let Some(tex_res) = disp.texture else {
+        let Some(tex_res) = disp.texture.clone() else {
             return;
         };
         if self.active_gun_uv_source.as_ref() == Some(&tex_res) {
@@ -625,6 +739,11 @@ impl ClientRenderState {
         self.anim_fsm.env.aiming = self.is_aiming;
         self.anim_fsm.env.aim_progress = self.ads_dynamics.value().clamp(0.0, 1.0) as f64;
         self.anim_fsm.env.now_ms = now_millis() as f64;
+        // Walk and run animations are driven by distance walked, which only moves at 20 Hz.
+        if let Some(at) = self.walk_at {
+            let part = f64::from(now.duration_since(at).as_secs_f32() / 0.05).clamp(0.0, 1.0);
+            self.anim_fsm.env.walk_dist = self.walk_prev + (self.walk_dist - self.walk_prev) * part;
+        }
         self.ads_dynamics
             .update(dt_s, if self.is_aiming { 1.0 } else { 0.0 });
         self.recoil.tick(dt_s);
@@ -635,18 +754,8 @@ impl ClientRenderState {
             .and_then(|h| h.local_player().and_then(|p| p.entity().rotation(h)))
             .map(|r| (Some(r[0]), Some(r[1])))
             .unwrap_or((None, None));
-        let strafe_input = (if self.anim_fsm.env.input_right { 1.0 } else { 0.0 })
-            - (if self.anim_fsm.env.input_left { 1.0 } else { 0.0 });
-        self.sway.update(
-            dt_s,
-            yaw_deg,
-            pitch_deg,
-            strafe_input,
-            self.last_vertical_vel,
-            self.last_on_ground,
-            self.elapsed_s,
-            self.ads_dynamics.value(),
-        );
+        self.sway
+            .update(dt_s, yaw_deg, pitch_deg, self.last_vertical_vel, self.last_on_ground);
 
         let anim_sounds = self.anim_fsm.tick(dt_s);
         if !anim_sounds.is_empty() {
@@ -658,7 +767,7 @@ impl ClientRenderState {
                 self.sound.play_gun_sound(
                     host,
                     &mut self.assets,
-                    disp.as_ref(),
+                    disp.as_deref(),
                     &key,
                     0.7,
                     1.0,
@@ -726,13 +835,16 @@ pub fn downscale_rgba_2x(tex: &DecodedTexture) -> DecodedTexture {
             let p01 = ((sy1 * tex.width + sx) * 4) as usize;
             let p11 = ((sy1 * tex.width + sx1) * 4) as usize;
             let dst = ((y * nw + x) * 4) as usize;
-            for c in 0..4 {
-                let sum = tex.rgba[p00 + c] as u32
-                    + tex.rgba[p10 + c] as u32
-                    + tex.rgba[p01 + c] as u32
-                    + tex.rgba[p11 + c] as u32;
-                rgba[dst + c] = (sum / 4) as u8;
+            // Skins are cut out (alpha 0 or 255): averaging alpha would make them see-through, and
+            // averaging in clear texels would darken the edges.
+            let texels = [p00, p10, p01, p11];
+            let alpha = texels.map(|p| u32::from(tex.rgba[p + 3]));
+            let weight: u32 = alpha.iter().sum();
+            for c in 0..3 {
+                let sum: u32 = texels.iter().zip(alpha).map(|(&p, a)| u32::from(tex.rgba[p + c]) * a).sum();
+                rgba[dst + c] = sum.checked_div(weight).unwrap_or(0) as u8;
             }
+            rgba[dst + 3] = alpha.into_iter().max().unwrap_or(0) as u8;
         }
     }
     DecodedTexture {

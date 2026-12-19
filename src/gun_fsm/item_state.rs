@@ -132,7 +132,27 @@ impl GunItemState {
         let Tag::String(raw) = custom.get(&"tacz_gun_state".into())? else {
             return None;
         };
-        Self::from_component_json(&raw.to_string_lossy()).ok()
+        Self::parse_cached(&raw.to_string_lossy())
+    }
+
+    /// The same stacks are read several times every frame (hand, FOV, camera, HUD, slot icons),
+    /// so parsed states are remembered by their exact JSON text.
+    fn parse_cached(json: &str) -> Option<Self> {
+        thread_local! {
+            static CACHE: std::cell::RefCell<std::collections::VecDeque<(Box<str>, GunItemState)>> =
+                Default::default();
+        }
+        CACHE.with_borrow_mut(|cache| {
+            if let Some((_, state)) = cache.iter().find(|(raw, _)| &**raw == json) {
+                return Some(state.clone());
+            }
+            let state = Self::from_component_json(json).ok()?;
+            if cache.len() >= 64 {
+                cache.pop_back();
+            }
+            cache.push_front((json.into(), state.clone()));
+            Some(state)
+        })
     }
 
     /// Reads an uninitialized `GunId` tag from `minecraft:custom_data` (e.g. from `/give ...[custom_data={GunId:"tacz:ak47"}]`).

@@ -95,6 +95,8 @@ pub struct BakedGeoModel {
     pub idle_view: Option<([f32; 3], [f32; 3])>,
     /// `(horizon_pivot_blocks, bedrock_rotation_deg)` for `iron_view`.
     pub iron_view: Option<([f32; 3], [f32; 3])>,
+    /// The refit screen's cameras by lower-case locator name (`refit_view`, `refit_scope_view`).
+    pub refit_views: Vec<(String, ([f32; 3], [f32; 3]))>,
     /// Horizon-space pivot (blocks) of the `thirdperson_hand` locator: the point of the model that
     /// sits in the player's hand when it is drawn from the outside.
     pub thirdperson_hand: Option<[f32; 3]>,
@@ -373,6 +375,19 @@ pub fn compute_face_uv(
     }
 }
 
+/// The arm box every other gun puts on its hand bones: 4x12x4 beside the pivot.
+fn locator_arm_cube(pivot: [f32; 3], left: bool) -> BedrockCube {
+    BedrockCube {
+        origin: [pivot[0] + if left { -8.0 } else { 4.0 }, pivot[1], pivot[2] - 2.0],
+        size: [4.0, 12.0, 4.0],
+        pivot: None,
+        rotation: None,
+        inflate: 0.0,
+        mirror: false,
+        uv: BedrockUv::Box([0.0, 0.0]),
+    }
+}
+
 /// Bakes a [`BedrockGeoModel`] into bone-local UV-mapped quads in Horizon block coordinates.
 pub fn bake_model(model: &BedrockGeoModel) -> BakedGeoModel {
     let mut name_to_idx = HashMap::new();
@@ -382,6 +397,7 @@ pub fn bake_model(model: &BedrockGeoModel) -> BakedGeoModel {
 
     let mut idle_view = None;
     let mut iron_view = None;
+    let mut refit_views = Vec::new();
     let mut thirdperson_hand = None;
     let mut magazine_bone_idx = None;
     let mut bones = Vec::with_capacity(model.bones.len());
@@ -427,6 +443,10 @@ pub fn bake_model(model: &BedrockGeoModel) -> BakedGeoModel {
         } else if bone.name.eq_ignore_ascii_case("iron_view") {
             iron_view = Some(resolve_view(bone_idx));
         }
+        let lower = bone.name.to_ascii_lowercase();
+        if lower.starts_with("refit_") && lower.ends_with("view") {
+            refit_views.push((lower, resolve_view(bone_idx)));
+        }
 
         let is_left_hand = bone.name.eq_ignore_ascii_case("lefthand_pos");
         let is_right_hand = bone.name.eq_ignore_ascii_case("righthand_pos");
@@ -440,7 +460,15 @@ pub fn bake_model(model: &BedrockGeoModel) -> BakedGeoModel {
             cube_idx: usize,
         }
         let mut prev_faces: Vec<PriorFace> = Vec::new();
-        for (cube_idx, cube) in bone.cubes.iter().enumerate() {
+        // Some guns (M870) mark a hand with an empty locator; TaCZ draws the arm there all the same.
+        let locator_arm;
+        let cubes = if bone.cubes.is_empty() && (is_left_hand || is_right_hand) {
+            locator_arm = [locator_arm_cube(bone.pivot, is_left_hand)];
+            &locator_arm[..]
+        } else {
+            &bone.cubes[..]
+        };
+        for (cube_idx, cube) in cubes.iter().enumerate() {
             let [ox, oy, oz] = cube.origin;
             let [w, h, d] = cube.size;
             let inf = cube.inflate;
@@ -638,6 +666,7 @@ pub fn bake_model(model: &BedrockGeoModel) -> BakedGeoModel {
         root_bones,
         idle_view,
         iron_view,
+        refit_views,
         thirdperson_hand,
         magazine_bone_idx,
     }
@@ -886,5 +915,17 @@ mod tests {
                 face.dir
             );
         }
+    }
+
+    #[test]
+    fn empty_hand_locators_still_get_an_arm() {
+        let parsed = parse_bedrock_geo(
+            r#"{"minecraft:geometry":[{"description":{"identifier":"geometry.t","texture_width":64,"texture_height":64},
+               "bones":[{"name":"lefthand_pos","pivot":[0,8,0]},{"name":"righthand_pos","pivot":[0,8,0]},
+                        {"name":"other","pivot":[0,0,0]}]}]}"#,
+        )
+        .unwrap();
+        let faces: Vec<usize> = bake_model(&parsed).bones.iter().map(|b| b.faces.len()).collect();
+        assert_eq!(faces, [6, 6, 0]);
     }
 }

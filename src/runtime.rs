@@ -33,6 +33,10 @@ use crate::gun_fsm::speed_modifier::{
 use crate::gunpack::ResourceId;
 use crate::gunpack::meta::Version;
 use crate::gunpack::store::{GunPackStore, SharedGunPackStore};
+use crate::network::sync_packets::{
+    ClientMessageCraft, ClientMessageStorage, ClientMessageInstallVirtualAttachment, ClientMessageRefitGun,
+    ClientMessageUnloadAttachment,
+};
 use crate::network::handlers::{NetworkPacketDispatcher, RegisteredPayloads};
 use crate::network::packets::*;
 
@@ -88,6 +92,8 @@ pub struct TaczRuntime {
     rng: AtomicU64,
     pub gun_key: OnceLock<ItemKey>,
     pub ammo_key: OnceLock<ItemKey>,
+    pub ammo_box_key: OnceLock<ItemKey>,
+    pub attachment_key: OnceLock<ItemKey>,
     pub payloads: OnceLock<Arc<RegisteredPayloads>>,
     pub client_render: Arc<Mutex<ClientRenderState>>,
 }
@@ -101,6 +107,9 @@ impl TaczRuntime {
             return;
         };
         let _ = std::fs::create_dir_all(&dir);
+        if let Some(instance) = dir.parent() {
+            crate::config::load_server_file(instance);
+        }
         let _ = self.store.reload_from_dir(&dir, &ver);
         crate::gunpack::lang::load_from_dir(&dir);
     }
@@ -117,23 +126,39 @@ impl TaczRuntime {
         (x >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    fn held_gun(&self, host: &dyn ServerHost, player: PlayerRef) -> Option<ItemStack> {
+    pub(crate) fn held_gun(&self, host: &dyn ServerHost, player: PlayerRef) -> Option<ItemStack> {
         let key = *self.gun_key.get()?;
         host.living(player.entity())?
             .hand_item(host, Hand::Main)
             .filter(|s| s.item() == key)
     }
 
+    /// Creative players reload without ammo unless the option says otherwise.
+    pub(crate) fn ammo_is_free(&self, host: &dyn ServerHost, player: PlayerRef) -> bool {
+        !crate::config::CREATIVE_CONSUMES_AMMO.get()
+            && player.has_infinite_materials(host) == Some(true)
+    }
+
+    /// Creative shoots without ammo: the magazine never runs down.
+    fn top_up(gun: &crate::gunpack::gun_data::GunData, item: &mut GunItemState, store: &GunPackStore) {
+        if !gun.reload.fed_from_inventory() {
+            item.ammo_count = item.ammo_count.max(effective_max_ammo(gun, item, Some(store)));
+        }
+    }
+
     fn reserve_ammo(&self, host: &dyn ServerHost, player: PlayerRef, ammo: &ResourceId) -> u32 {
+        if self.ammo_is_free(host, player) {
+            return 9999;
+        }
         let Some(key) = self.ammo_key.get().copied() else {
             return 0;
         };
+        let boxed = self.ammo_box_key.get().copied();
         player
             .inventory(host)
             .unwrap_or_default()
             .iter()
-            .filter(|s| s.item() == key && read_ammo_id_from_stack(s).as_ref() == Some(ammo))
-            .map(|s| s.count())
+            .map(|s| crate::ammo_box::rounds_in(s, key, boxed, ammo))
             .sum()
     }
 
@@ -141,9 +166,23 @@ impl TaczRuntime {
         let Some(key) = self.ammo_key.get().copied() else {
             return;
         };
+        if self.ammo_is_free(host, player) {
+            return;
+        }
         for (slot, stack) in player.inventory_slots(host).unwrap_or_default() {
             if n == 0 {
                 break;
+            }
+            if Some(stack.item()) == self.ammo_box_key.get().copied() {
+                let mut data = crate::ammo_box::BoxData::read(&stack);
+                let taken = data.take(ammo, n);
+                if taken > 0 {
+                    n -= taken;
+                    let mut used = stack.clone();
+                    data.write(&mut used);
+                    let _ = player.set_inventory_slot(host, slot, Some(used));
+                }
+                continue;
             }
             if stack.item() != key || read_ammo_id_from_stack(&stack).as_ref() != Some(ammo) {
                 continue;
@@ -177,7 +216,10 @@ impl TaczRuntime {
             let _ = l.set_hand_item(host, Hand::Main, Some(new_stack));
         }
 
-        if let Some(ammo_key) = self.ammo_key.get().copied() {
+        // Creative shoots without ammo: no starter stacks to clutter the inventory there.
+        if player.has_infinite_materials(host) != Some(true)
+            && let Some(ammo_key) = self.ammo_key.get().copied()
+        {
             for _ in 0..STARTER_AMMO_STACKS {
                 if let Some(mut ammo) = ItemStack::new(ammo_key, 64) {
                     write_ammo_id_to_stack(Some(host), &mut ammo, &gun_data.ammo);
@@ -283,6 +325,16 @@ impl TaczRuntime {
                         );
                     }
                 }
+                FsmOutput::MeleeStarted => {
+                    if let Some(net) = self.payloads.get() {
+                        let _ = net.s2c_gun_melee.send(
+                            host,
+                            player,
+                            &ServerMessageGunMelee { shooter_id: 0 },
+                        );
+                    }
+                }
+                FsmOutput::MeleeHit(hit) => melee_strike(host, player, &hit),
                 FsmOutput::FireModeChanged { fire_mode } => {
                     if let Some(net) = self.payloads.get() {
                         let _ = net.s2c_gun_fire_select.send(
@@ -354,10 +406,16 @@ impl TaczRuntime {
             shooter_vel: vel,
             on_ground: entity.on_ground(host).unwrap_or(true),
             spread_samples: samples,
-            shot_damage_multiplier: 1.0,
+            shot_damage_multiplier: crate::config::DAMAGE_MULTIPLIER.get(),
             effective_range_override: Some(spec.effective_range),
             is_tracer: false,
         };
+        let mut spec = spec.clone();
+        spec.speed *= crate::config::BULLET_SPEED.get();
+        spec.head_shot_multiplier *= crate::config::HEADSHOT_MULTIPLIER.get();
+        spec.armor_ignore =
+            (spec.armor_ignore * crate::config::ARMOR_IGNORE_MULTIPLIER.get()).clamp(0.0, 1.0);
+        let spec = &spec;
         let Ok(mut b) = self.ballistics.lock() else {
             return;
         };
@@ -453,6 +511,7 @@ impl TaczRuntime {
                     d > 0.05 * 0.05
                 })
             });
+            let free = self.ammo_is_free(host, player);
             let speed_plan = self.with_gun(host, player, |s, store, gd, cache, item, state| {
                 state.is_sneaking = sneaking;
                 state.is_moving = moving;
@@ -468,6 +527,10 @@ impl TaczRuntime {
                     item,
                     state,
                 );
+                // Burst rounds after the first are fired from here.
+                if free {
+                    Self::top_up(gd, item, store);
+                }
                 let plan = compute_speed_modifiers(
                     Some(cache),
                     Some(state),
@@ -719,8 +782,36 @@ impl TaczRuntime {
 
     fn on_shoot(&self, host: &mut dyn ServerHost, player: PlayerRef, ts: i64) {
         let now = now_millis();
-        let res = self.with_gun(host, player, |s, _st, gd, cache, item, state| {
-            let (res, out) = s.fsm.try_shoot(now, ts, gd, cache, item, state);
+        let feed = self
+            .held_gun(host, player)
+            .and_then(|stack| GunItemState::read_from_stack(&stack))
+            .and_then(|item| {
+                let store = self.store.load_full();
+                let gd = store.get_gun_data(&item.gun_id)?;
+                let fed = gd.reload.fed_from_inventory();
+                fed.then(|| self.reserve_ammo(host, player, &gd.ammo))
+            });
+        let free = self.ammo_is_free(host, player);
+        let res = self.with_gun(host, player, |s, st, gd, cache, item, state| {
+            if free && item.ammo_count == 0 {
+                Self::top_up(gd, item, st);
+            }
+            // An inventory-fed gun holds one round for exactly the length of the shot.
+            if let Some(reserve) = feed {
+                item.ammo_count = reserve.min(1);
+                item.has_bullet_in_barrel = false;
+            }
+            let (res, mut out) = s.fsm.try_shoot(now, ts, gd, cache, item, state);
+            if feed.is_some() {
+                item.ammo_count = 0;
+                item.has_bullet_in_barrel = false;
+                if res == ShootResult::Success {
+                    out.push(FsmOutput::ConsumeAmmo { ammo_id: gd.ammo.clone(), count: 1 });
+                }
+            }
+            if free {
+                Self::top_up(gd, item, st);
+            }
             (res, out)
         });
         if res == Some(ShootResult::NoAmmo)
@@ -741,6 +832,45 @@ impl TaczRuntime {
                     },
                 );
             }
+        }
+    }
+}
+
+/// TaCZ `doMelee`: everything living within reach and inside the strike's cone is hurt.
+fn melee_strike(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    hit: &crate::gun_fsm::aux_actions::MeleeHitSpec,
+) {
+    let owner = player.entity();
+    let Some(level) = owner.level(host) else {
+        return;
+    };
+    let mut eye = owner.position(host).unwrap_or([0.0; 3]);
+    eye[1] += f64::from(owner.eye_height(host).unwrap_or(1.62));
+    let [yaw, pitch] = owner.rotation(host).unwrap_or([0.0, 0.0]).map(|v| f64::from(v).to_radians());
+    let look = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
+    // Reach is measured from the eye to the target's box; the cone starts a block behind the eye,
+    // so something standing right against the shooter still counts.
+    let centre: [f64; 3] = std::array::from_fn(|i| eye[i] - look[i]);
+    let reach = f64::from(hit.distance) + 2.0;
+    let min = eye.map(|v| v - reach - 2.0);
+    let max = eye.map(|v| v + reach + 2.0);
+    let min_cos = (f64::from(hit.range_angle) / 2.0).to_radians().cos();
+    for e in level.entities_in(host, min, max).unwrap_or_default() {
+        if e == owner || host.living(e).is_none() {
+            continue;
+        }
+        let Some([lo, hi]) = e.bounding_box(host) else {
+            continue;
+        };
+        let near: [f64; 3] = std::array::from_fn(|i| eye[i].clamp(lo[i], hi[i]) - eye[i]);
+        let dist = near.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let to: [f64; 3] = std::array::from_fn(|i| (lo[i] + hi[i]) / 2.0 - centre[i]);
+        let len = to.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let cos = (0..3).map(|i| to[i] * look[i]).sum::<f64>() / len.max(1e-6);
+        if dist <= reach && cos >= min_cos {
+            let _ = e.hurt(host, "minecraft:player_attack", hit.damage.max(1.0), None, Some(owner));
         }
     }
 }
@@ -804,6 +934,9 @@ impl DamageTargetBackend for Damage<'_, '_> {
     }
     fn set_knockback_strength(&mut self, _target_id: i64, _strength: Option<f32>) {}
     fn ignite_entity(&mut self, target_id: i64, seconds: u32) {
+        if !crate::config::IGNITE_ENTITY.get() {
+            return;
+        }
         if let Some(e) = self.0.entity(target_id) {
             let mut h = self.0.host.borrow_mut();
             let _ = e.set_remaining_fire_ticks(&mut **h, seconds as i32 * 20);
@@ -913,6 +1046,9 @@ impl ExplosionWorldBackend for Explosion<'_, '_> {
         out
     }
     fn destroy_blocks(&mut self, center: [f64; 3], radius: f32, blocks: &[[i32; 3]]) {
+        if !crate::config::DESTROY_BLOCKS.get() {
+            return;
+        }
         let mut h = self.shared.host.borrow_mut();
         let _ = self.shared.level.explosion_destroy_blocks(
             &mut **h,
@@ -947,6 +1083,9 @@ impl ExplosionWorldBackend for Explosion<'_, '_> {
             .unwrap_or(false)
     }
     fn add_entity_impulse(&mut self, target_id: i64, delta_vel: [f64; 3]) {
+        if !crate::config::EXPLOSION_KNOCKBACK.get() {
+            return;
+        }
         if let Some(e) = self.found(target_id) {
             let mut h = self.shared.host.borrow_mut();
             // Blast Protection feeds this attribute (0.15 per level).
@@ -971,6 +1110,9 @@ impl NetworkPacketDispatcher for TaczRuntime {
         let Some(item) = GunItemState::read_from_stack(&stack) else { return };
         let store = self.store.load_full();
         let Some(gd) = store.get_gun_data(&item.gun_id) else { return };
+        if gd.reload.fed_from_inventory() {
+            return;
+        }
         let reserve = self.reserve_ammo(host, player, &gd.ammo);
         self.with_gun(host, player, |s, st, gd, _c, item, state| {
             let (r, out) = s.fsm.try_reload(now, reserve, gd, Some(st), item, state);
@@ -1021,14 +1163,75 @@ impl NetworkPacketDispatcher for TaczRuntime {
         });
     }
 
+    /// The scope's next magnification (TaCZ counts up and takes it modulo each list; twelve is a
+    /// multiple of every list length up to four).
+    fn on_c2s_zoom(&self, host: &mut dyn ServerHost, player: PlayerRef) {
+        self.with_gun(host, player, |_s, _st, _gd, _c, item, _state| {
+            if let Some(scope) = item.attachments.get_mut(&crate::gunpack::item_data::AttachmentType::Scope) {
+                scope.zoom_number = (scope.zoom_number + 1) % 12;
+            }
+            ((), Vec::new())
+        });
+    }
+
     fn on_c2s_crawl(&self, host: &mut dyn ServerHost, player: PlayerRef, msg: ClientMessagePlayerCrawl) {
+        if msg.is_crawl && !crate::config::ENABLE_CRAWL.get() {
+            return;
+        }
         if let Ok(mut m) = self.shooters.lock() {
             m.entry(player).or_default().is_crawling = msg.is_crawl;
         }
         let _ = host;
     }
 
-    fn on_c2s_unload(&self, _host: &mut dyn ServerHost, _player: PlayerRef, _msg: ClientMessageUnloadGun) {}
+    fn on_c2s_unload(&self, host: &mut dyn ServerHost, player: PlayerRef, _msg: ClientMessageUnloadGun) {
+        self.unload_ammo(host, player);
+    }
+
+    fn on_c2s_refit(&self, host: &mut dyn ServerHost, player: PlayerRef, msg: ClientMessageRefitGun) {
+        if let Some(kind) = crate::workshop::type_from_index(msg.attachment_type) {
+            self.refit(host, player, kind, u32::try_from(msg.attachment_slot).ok(), None);
+        }
+    }
+
+    fn on_c2s_remove_attachment(&self, host: &mut dyn ServerHost, player: PlayerRef, msg: ClientMessageUnloadAttachment) {
+        if let Some(kind) = crate::workshop::type_from_index(msg.attachment_type) {
+            self.remove_attachment(host, player, kind);
+        }
+    }
+
+    fn on_c2s_install_virtual(&self, host: &mut dyn ServerHost, player: PlayerRef, msg: ClientMessageInstallVirtualAttachment) {
+        if let Some(kind) = crate::workshop::type_from_index(msg.attachment_type)
+            && let Ok(id) = ResourceId::parse(&msg.attachment_id)
+        {
+            self.refit(host, player, kind, None, Some(id));
+        }
+    }
+
+    fn on_c2s_storage(&self, host: &mut dyn ServerHost, player: PlayerRef, msg: ClientMessageStorage) {
+        let (Some(&ammo), Some(&boxed)) = (self.ammo_key.get(), self.ammo_box_key.get()) else {
+            return;
+        };
+        let store = self.store.load_full();
+        crate::storage::serve(
+            host,
+            player,
+            &crate::storage::Keys { ammo, boxed },
+            &store,
+            crate::storage::Request {
+                op: u8::try_from(msg.op).unwrap_or(u8::MAX),
+                pos: [msg.x, msg.y, msg.z],
+                slot: usize::try_from(msg.slot).unwrap_or(usize::MAX),
+                ammo: &msg.ammo_id,
+            },
+        );
+    }
+
+    fn on_c2s_craft(&self, host: &mut dyn ServerHost, player: PlayerRef, msg: ClientMessageCraft) {
+        if let Ok(id) = ResourceId::parse(&msg.recipe_id) {
+            self.craft(host, player, &id);
+        }
+    }
 
     fn on_server_sync_base_timestamp(&self, _host: &mut dyn ServerHost, player: PlayerRef) {
         if let Ok(mut m) = self.shooters.lock() {
@@ -1162,7 +1365,14 @@ impl NetworkPacketDispatcher for TaczRuntime {
     }
 
     fn on_s2c_gun_melee(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunMelee) {
+        let store = self.store.load_full();
         if let Ok(mut cr) = self.client_render.lock() {
+            cr.anim_fsm.melee_uses_stock = cr
+                .last_held_gun
+                .as_ref()
+                .and_then(|g| store.get_gun_data(g))
+                .and_then(|g| g.melee.as_ref()?.default.as_ref())
+                .is_some_and(|d| d.animation_type == "melee_stock");
             cr.anim_fsm.trigger_melee();
         }
     }
@@ -1183,7 +1393,7 @@ impl NetworkPacketDispatcher for TaczRuntime {
             cr.sound.play_gun_sound(
                 Some(host),
                 &mut cr.assets,
-                disp.as_ref(),
+                disp.as_deref(),
                 key,
                 0.8,
                 1.0,
@@ -1203,7 +1413,7 @@ impl NetworkPacketDispatcher for TaczRuntime {
             cr.sound.play_gun_sound(
                 Some(host),
                 &mut cr.assets,
-                disp.as_ref(),
+                disp.as_deref(),
                 "kill",
                 0.9,
                 1.0,
@@ -1243,6 +1453,9 @@ impl NetworkPacketDispatcher for TaczRuntime {
             };
             cr.bullet_holes
                 .spawn_colored([msg.hit_x, msg.hit_y, msg.hit_z], msg.direction, hot_rgb);
+            if !crate::config::HIT_PARTICLES.get() {
+                return;
+            }
             // Dust from the ammo display's `hit_surface_particles`.
             let cfgs = if cfgs.is_empty() {
                 // Ammo without its own config still raises a small puff (TaCZ's default look).
@@ -1285,7 +1498,7 @@ impl NetworkPacketDispatcher for TaczRuntime {
             cr.sound.play_gun_sound(
                 Some(host),
                 &mut cr.assets,
-                disp.as_ref(),
+                disp.as_deref(),
                 &msg.sound_name,
                 msg.volume,
                 msg.pitch,

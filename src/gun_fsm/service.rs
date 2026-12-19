@@ -57,6 +57,8 @@ pub enum FsmOutput {
     FireModeChanged {
         fire_mode: FireMode,
     },
+    /// A stock or bayonet strike began (drives the animation).
+    MeleeStarted,
     ReloadStarted {
         is_empty: bool,
     },
@@ -266,6 +268,7 @@ impl GunFsmService {
         let res = try_melee(now_ms, gun_data, state);
         if res == MeleeStartResult::Started {
             let out = vec![
+                FsmOutput::MeleeStarted,
                 FsmOutput::PlaySound {
                     gun_id: item.gun_id.clone(),
                     sound_name: "melee_push".into(),

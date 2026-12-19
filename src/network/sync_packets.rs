@@ -10,6 +10,7 @@ pub const ID_C2S_INSTALL_VIRTUAL_ATTACHMENT: &str = "tacz:c2s_install_virtual_at
 pub const ID_C2S_SET_ATTACHMENT_VARIANT: &str = "tacz:c2s_set_attachment_variant";
 pub const ID_C2S_LASER_COLOR: &str = "tacz:c2s_laser_color";
 pub const ID_C2S_CRAFT: &str = "tacz:c2s_craft";
+pub const ID_C2S_STORAGE: &str = "tacz:c2s_storage";
 
 pub const ID_S2C_REFRESH_REFIT_SCREEN: &str = "tacz:s2c_refresh_refit_screen";
 pub const ID_S2C_CRAFT: &str = "tacz:s2c_craft";
@@ -60,6 +61,17 @@ pub struct ClientMessageLaserColor {
 pub struct ClientMessageCraft {
     pub recipe_id: String,
     pub menu_id: i32,
+}
+
+/// One action on an ammo storage block (`storage::OP_*`).
+#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
+pub struct ClientMessageStorage {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub op: i32,
+    pub slot: i32,
+    pub ammo_id: String,
 }
 
 // --- S2C GUI Refresh & Chunked GunPack Sync ---
