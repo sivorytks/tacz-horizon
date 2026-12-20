@@ -638,17 +638,19 @@ fn draw_attachment_recursive(
     draw.pop();
 }
 
-/// The visible beam of a laser: two crossed ribbons running forward, fading towards the end.
+/// The visible laser beam: 4-sided hollow prism using TaCZ's default `0.008` block width.
 fn draw_laser(draw: &mut TrackedDraw<'_>, [x, y, z]: [f32; 3], color: u32, length: f32) {
-    const HALF: f32 = 0.002;
+    const HALF: f32 = 0.004;
     let saved = draw.draw.light();
     draw.draw.set_light(fullbright_like(saved));
     let end = z - length;
     let uv = [0.0, 0.0, 16.0, 16.0];
     let sprite = super::LASER_SPRITE;
-    let flat = [[x - HALF, y, end], [x - HALF, y, z], [x + HALF, y, z], [x + HALF, y, end]];
-    let tall = [[x, y + HALF, end], [x, y + HALF, z], [x, y - HALF, z], [x, y - HALF, end]];
-    for quad in [flat, tall] {
+    let top = [[x - HALF, y + HALF, end], [x - HALF, y + HALF, z], [x + HALF, y + HALF, z], [x + HALF, y + HALF, end]];
+    let bot = [[x + HALF, y - HALF, end], [x + HALF, y - HALF, z], [x - HALF, y - HALF, z], [x - HALF, y - HALF, end]];
+    let left = [[x - HALF, y - HALF, end], [x - HALF, y - HALF, z], [x - HALF, y + HALF, z], [x - HALF, y + HALF, end]];
+    let right = [[x + HALF, y + HALF, end], [x + HALF, y + HALF, z], [x + HALF, y - HALF, z], [x + HALF, y - HALF, end]];
+    for quad in [top, bot, left, right] {
         let _ = draw.quad(sprite, quad, uv, color);
         let _ = draw.quad(sprite, [quad[3], quad[2], quad[1], quad[0]], uv, color);
     }

@@ -9,7 +9,8 @@ use super::bedrock_geo::{BakedGeoModel, to_horizon_pos};
 use super::display_data::ShellDisplay;
 
 pub const MAX_SHELLS: usize = 128;
-pub const MAX_HAND_SHELLS: usize = 64;
+/// `ShellRender.java:39`: `SHELL_QUEUE.size() > 128` polls first, keeping up to 129 shells.
+pub const MAX_HAND_SHELLS: usize = 129;
 /// `HitBlockEffectHandler.java:23`: max squared hearing distance (`64^2 = 4096.0`) for impact step sound.
 pub const HIT_BLOCK_STEP_SOUND_MAX_DIST_SQ: f64 = 4096.0;
 /// `HitBlockEffectHandler.java:50`: volume multiplier for block impact step sounds.
@@ -336,21 +337,14 @@ impl HandShellPool {
             cfg.initial_velocity[1] + self.next_unit() * cfg.random_velocity[1],
             cfg.initial_velocity[2] + self.next_unit() * cfg.random_velocity[2],
         ];
-        let accel = if cfg.acceleration[0] == 0.0
-            && cfg.acceleration[1] == 0.0
-            && cfg.acceleration[2] == 0.0
-        {
-            [0.0, -20.0, 0.0]
-        } else {
-            cfg.acceleration
-        };
+        // Match `ShellRender.java:70-124`: keep exact configured acceleration and living time.
         self.shells.push_back(HandEjectedShell {
             pose,
             v0,
-            accel,
+            accel: cfg.acceleration,
             ang_vel: cfg.angular_velocity,
             age_s: 0.0,
-            living_time_s: cfg.living_time.max(0.3),
+            living_time_s: cfg.living_time.max(0.0),
             color: color & 0x00FF_FFFF,
             model,
             sprite: None,
@@ -376,9 +370,13 @@ impl HandShellPool {
         for s in &self.shells {
             let origin = [s.pose[12], s.pose[13], s.pose[14]];
             let t = s.age_s;
-            let dx = (s.v0[0] * t + 0.5 * s.accel[0] * t * t) * depth_scale;
-            let dy = (s.v0[1] * t + 0.5 * s.accel[1] * t * t) * depth_scale;
-            let dz = (s.v0[2] * t + 0.5 * s.accel[2] * t * t) * depth_scale;
+            let lx = s.v0[0] * t + 0.5 * s.accel[0] * t * t;
+            let ly = s.v0[1] * t + 0.5 * s.accel[1] * t * t;
+            let lz = s.v0[2] * t + 0.5 * s.accel[2] * t * t;
+            // Transform displacement by full 3x3 column-major basis of `s.pose` (`ShellRender.java:109-117`).
+            let dx = s.pose[0] * lx + s.pose[4] * ly + s.pose[8] * lz;
+            let dy = s.pose[1] * lx + s.pose[5] * ly + s.pose[9] * lz;
+            let dz = s.pose[2] * lx + s.pose[6] * ly + s.pose[10] * lz;
 
             draw.push();
             draw.translate([origin[0] + dx, origin[1] + dy, origin[2] + dz]);
@@ -411,6 +409,7 @@ pub struct BulletHoleDecal {
     pub normal: [f64; 3],
     pub seed: u8,
     pub age_s: f32,
+    pub life_s: f32,
     pub remaining_s: f32,
     pub hot_rgb: u32,
 }
@@ -430,9 +429,12 @@ impl BulletHolePool {
         if self.holes.len() >= MAX_BULLET_HOLES {
             self.holes.pop_front();
         }
-        let r = 0.065;
+        // Match `BulletHoleParticle.java:67`: `quadSize = 0.05F` -> total width `0.10`.
+        let r = 0.05;
         let seed = (self.seq % 64) as u8;
         let eps = bullet_hole_surface_offset(seed);
+        // Match `BulletHoleParticle.java:105-108`: `life + rand(life / 2)` (`20..30s`).
+        let life_s = 20.0 + ((self.seq.wrapping_mul(1103515245).wrapping_add(12345) >> 16) % 1000) as f32 / 100.0;
         self.seq = self.seq.wrapping_add(1);
         let normal: [f64; 3] = match direction {
             0 => [0.0, -1.0, 0.0],
@@ -486,7 +488,8 @@ impl BulletHolePool {
             normal,
             seed,
             age_s: 0.0,
-            remaining_s: 15.0,
+            life_s,
+            remaining_s: life_s,
             hot_rgb: hot_rgb & 0x00FF_FFFF,
         });
     }
@@ -527,7 +530,8 @@ impl BulletHolePool {
                 [seed + 0.99, 0.0],
             ];
             let heat = (1.0 - h.age_s / 1.5).clamp(0.0, 1.0);
-            let alpha = (h.remaining_s / 0.5).clamp(0.0, 1.0);
+            let fade_window = (h.life_s * 0.02).max(0.05);
+            let alpha = (h.remaining_s / fade_window).clamp(0.0, 1.0);
             let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u32;
             let (er, eg, eb) = if heat > 0.0 {
                 let base_r = (((h.hot_rgb >> 16) & 0xFF).max(245)) as f32;
@@ -563,7 +567,8 @@ impl BulletHolePool {
             // 1:1 with BulletHoleParticle: hot glow fades over 30 ticks (1.5s) into dark scorch,
             // then alpha fades out smoothly over the final 0.5s.
             let glow = (1.0 - h.age_s / 1.5).clamp(0.0, 1.0);
-            let alpha_k = (h.remaining_s / 0.5).clamp(0.0, 1.0);
+            let fade_window = (h.life_s * 0.02).max(0.05);
+            let alpha_k = (h.remaining_s / fade_window).clamp(0.0, 1.0);
             let base_a = 0xCC as f32 + (255.0 - 0xCC as f32) * glow;
             let a = (base_a * alpha_k).round().clamp(0.0, 255.0) as u32;
             let hr = (((h.hot_rgb >> 16) & 0xFF).max(245)) as f32;
@@ -684,11 +689,11 @@ mod tests {
         pose[13] = -0.02;
         pose[14] = -0.15;
 
-        for _ in 0..80 {
+        for _ in 0..140 {
             pool.spawn(pose, &cfg, 0xD4AF37, None);
         }
         assert_eq!(pool.shells.len(), MAX_HAND_SHELLS);
-        assert_eq!(pool.shells[0].accel, [0.0, -20.0, 0.0]);
+        assert_eq!(pool.shells[0].accel, [0.0, 0.0, 0.0]);
         assert!(pool.shells[0].v0[0] >= 5.0 && pool.shells[0].v0[0] <= 6.0);
 
         pool.clear();
@@ -756,10 +761,10 @@ mod tests {
             let xs: Vec<f64> = holes[idx].corners.iter().map(|c| c[0]).collect();
             assert!(xs.windows(2).all(|w| (w[0] - w[1]).abs() < 1e-9));
         }
-        // Half-size 0.065 -> full span 0.13 (0.05 crater + soft outer scorch halo).
+        // Half-size 0.05 -> full span 0.10 (`BulletHoleParticle.java:67`).
         let min_x = holes[2].corners.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min);
         let max_x = holes[2].corners.iter().map(|c| c[0]).fold(f64::NEG_INFINITY, f64::max);
-        assert!(((max_x - min_x) - 0.13).abs() < 1e-9);
+        assert!(((max_x - min_x) - 0.10).abs() < 1e-9);
 
         // Two overlapping hits on the same upward face must be non-coplanar.
         let mut p2 = BulletHolePool::default();
@@ -856,11 +861,16 @@ impl DustPool {
             .unwrap_or(0x8A8175)
             & 0x00FF_FFFF;
         let spread = (cfg.spread_angle as f64).to_radians().tan();
-        for _ in 0..cfg.count.clamp(1, 24) {
+        let cap = MAX_DISPLAY_PARTICLE_COUNT_PER_HIT as u32;
+        for _ in 0..cfg.count.clamp(1, cap) {
             if self.puffs.len() >= 256 {
                 self.puffs.remove(0);
             }
-            let jitter = |s: &mut Self, amp: f64| (s.rnd() * 2.0 - 1.0) * amp;
+            // Approximate Gaussian jitter (Irwin-Hall average of 3 uniforms, matching Java nextGaussian feel).
+            let jitter = |s: &mut Self, amp: f64| {
+                let g = (s.rnd() + s.rnd() + s.rnd() - 1.5) * 1.15;
+                g.clamp(-2.0, 2.0) * amp
+            };
             let ro = cfg.random_offset as f64;
             let so = cfg.surface_offset as f64;
             let pos = [
@@ -972,5 +982,54 @@ mod dust_tests {
         assert!(!pool.quads([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).is_empty());
         pool.tick(1.0);
         assert!(pool.puffs.is_empty());
+    }
+
+    #[test]
+    fn batch_d_shells_holes_and_laser_defaults_match_tacz_java() {
+        assert_eq!(MAX_HAND_SHELLS, 129);
+        let mut hsp = HandShellPool::default();
+        let cfg = ShellDisplay {
+            initial_velocity: [1.0, 0.0, 0.0],
+            random_velocity: [0.0; 3],
+            acceleration: [0.0, 0.0, 0.0],
+            angular_velocity: [0.0; 3],
+            living_time: 0.15,
+            model: None,
+            texture: None,
+        };
+        hsp.spawn([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], &cfg, 0xFFCC44, None);
+        let s = hsp.shells.front().unwrap();
+        assert_eq!(s.accel, [0.0, 0.0, 0.0], "must not override [0,0,0] accel");
+        assert!((s.living_time_s - 0.15).abs() < 1e-6, "must not clamp living_time to 0.3");
+
+        let mut bhp = BulletHolePool::default();
+        bhp.spawn([0.0, 0.0, 0.0], 1);
+        let h = bhp.holes.front().unwrap();
+        let width = (h.corners[2][0] - h.corners[0][0]).abs();
+        assert!((width - 0.10).abs() < 1e-6, "expected 0.10 width, got {width}");
+        assert!(h.life_s >= 20.0 && h.life_s <= 30.0, "expected 20..30s life, got {}", h.life_s);
+
+        let dust_cfg = HitSurfaceParticle {
+            name: "minecraft:cloud".into(),
+            count: 80,
+            life_time: 8.0,
+            color: None,
+            scale: 1.0,
+            surface_offset: DEFAULT_HIT_SURFACE_OFFSET,
+            random_offset: DEFAULT_HIT_RANDOM_OFFSET,
+            normal_speed: DEFAULT_BLOCK_NORMAL_SPEED,
+            random_speed: DEFAULT_BLOCK_RANDOM_SPEED,
+            spread_angle: DEFAULT_BLOCK_SPREAD_ANGLE_DEG,
+        };
+        let mut dust = DustPool::default();
+        dust.spawn([0.0; 3], 1, &dust_cfg);
+        assert_eq!(dust.puffs.len(), MAX_DISPLAY_PARTICLE_COUNT_PER_HIT);
+
+        let laser = crate::client_render::display_data::LaserConfig::default();
+        assert_eq!(laser.default_color, "#FF0000");
+        assert!(laser.can_edit);
+        assert_eq!(laser.length, 25.0);
+        assert!((laser.width - 0.008).abs() < 1e-6);
+        assert_eq!(laser.third_person_length, 2.0);
     }
 }

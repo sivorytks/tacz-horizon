@@ -270,8 +270,16 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
             None
         };
         let beam = display_of(cr, store, &stack.attachment_id).and_then(|d| d.laser.as_ref()).map(|l| {
-            let own = u32::from_str_radix(l.default_color.trim_start_matches("0x"), 16).unwrap_or(0xFF0000);
-            (stack.laser_color.map_or(own, |c| c & 0xFF_FFFF), l.length / 16.0)
+            // Support both `"#RRGGBB"` (`LaserConfig.java:31`) and `"0xRRGGBB"`, keeping length in blocks.
+            let hex = l
+                .default_color
+                .trim()
+                .trim_start_matches('#')
+                .trim_start_matches("0x")
+                .trim_start_matches("0X");
+            let own = u32::from_str_radix(hex, 16).unwrap_or(0xFF0000);
+            let len = if l.length > 0.0 { l.length } else { 25.0 };
+            (stack.laser_color.map_or(own, |c| c & 0xFF_FFFF), len)
         });
         let hip_drop = display_of(cr, store, &stack.attachment_id)
             .filter(|_| kind == AttachmentType::Scope)

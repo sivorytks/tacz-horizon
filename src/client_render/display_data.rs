@@ -459,12 +459,33 @@ pub struct ScopeLensConfig {
     pub vision_noise: f32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LaserConfig {
-    /// `"0xRRGGBB"`.
+    /// `"#RRGGBB"` or `"0xRRGGBB"` (default `"#FF0000"`, `LaserConfig.java:11`).
     pub default_color: String,
+    pub can_edit: bool,
+    /// Beam length in blocks (default `25.0`, `LaserConfig.java:17`).
     pub length: f32,
+    /// First-person beam width in blocks (default `0.008`, `LaserConfig.java:20`).
+    pub width: f32,
+    /// Third-person beam length in blocks (default `2.0`, `LaserConfig.java:23`).
+    pub third_person_length: f32,
+    /// Third-person beam width in blocks (default `0.008`, `LaserConfig.java:26`).
+    pub third_person_width: f32,
+}
+
+impl Default for LaserConfig {
+    fn default() -> Self {
+        Self {
+            default_color: "#FF0000".to_owned(),
+            can_edit: true,
+            length: 25.0,
+            width: 0.008,
+            third_person_length: 2.0,
+            third_person_width: 0.008,
+        }
+    }
 }
 
 /// Entry from `assets/<ns>/display/attachments/<id>.json`.

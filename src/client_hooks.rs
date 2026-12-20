@@ -342,6 +342,16 @@ impl TaczMod {
                     if let Some(old_gun) = cr.last_held_gun.clone()
                         && cr.anim_fsm.trigger_put_away()
                     {
+                        let disp = cr.assets.resolve_gun_display(&store, &old_gun).cloned();
+                        cr.sound.play_gun_sound(
+                            Some(host),
+                            &mut cr.assets,
+                            disp.as_deref(),
+                            "put_away",
+                            1.0,
+                            1.0,
+                            true,
+                        );
                         let pa_s = cr.anim_fsm.put_away_limit_s.unwrap_or(0.4).max(0.05);
                         cr.put_away_until_ms = now_millis() + (pa_s * 1000.0).round() as i64;
                         cr.putting_away = Some((
@@ -599,6 +609,16 @@ impl TaczMod {
                 if let Some(old_gun) = cr.last_held_gun.clone()
                     && cr.anim_fsm.trigger_put_away()
                 {
+                    let disp = cr.assets.resolve_gun_display(&store, &old_gun).cloned();
+                    cr.sound.play_gun_sound(
+                        Some(host),
+                        &mut cr.assets,
+                        disp.as_deref(),
+                        "put_away",
+                        1.0,
+                        1.0,
+                        true,
+                    );
                     let pa_s = cr.anim_fsm.put_away_limit_s.unwrap_or(0.4).max(0.05);
                     cr.put_away_until_ms = now_millis() + (pa_s * 1000.0).round() as i64;
                     cr.putting_away = Some((

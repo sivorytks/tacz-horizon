@@ -486,20 +486,72 @@ impl TaczRuntime {
                     silenced,
                     distance_addend,
                 } => {
-                    let vol = effective_volume(1.0, silenced);
+                    let is_fire = matches!(
+                        sound_name.as_str(),
+                        "shoot" | "silence" | "shoot_3p" | "silence_3p"
+                    );
+                    let vol = if is_fire {
+                        effective_volume(1.0, silenced)
+                    } else {
+                        1.0
+                    };
+                    let pitch = if is_fire {
+                        0.9 + self.next_rand() as f32 * 0.125
+                    } else {
+                        1.0
+                    };
+                    let distance = if is_fire {
+                        crate::client_render::sound::gun_fire_sound_distance(
+                            silenced,
+                            gun_data.fire_sound.fire_multiplier,
+                            gun_data.fire_sound.silence_multiplier,
+                            distance_addend,
+                        )
+                    } else {
+                        effective_sound_distance(16, distance_addend)
+                    };
                     if let Some(net) = self.payloads.get() {
-                        let _ = net.s2c_sound.send(
-                            host,
-                            player,
-                            &ServerMessageSound {
-                                entity_id: player.entity().id() as i32,
-                                gun_id: gun_id.to_string(),
-                                sound_name,
-                                volume: vol,
-                                pitch: 1.0,
-                                distance: effective_sound_distance(64, distance_addend),
-                            },
-                        );
+                        let pkt = ServerMessageSound {
+                            entity_id: player.entity().id() as i32,
+                            gun_id: gun_id.to_string(),
+                            sound_name: sound_name.clone(),
+                            volume: vol,
+                            pitch,
+                            distance,
+                        };
+                        let _ = net.s2c_sound.send(host, player, &pkt);
+                        // Broadcast 3P sound to nearby listeners in the same level (`P3-C5`).
+                        if let Some(src_pos) = player.entity().position(host)
+                            && let Some(src_lvl) = player.entity().level(host)
+                        {
+                            let max_d = (distance as f64 + 16.0).max(32.0);
+                            let max_d2 = max_d * max_d;
+                            let sound_3p = match sound_name.as_str() {
+                                "shoot" => "shoot_3p".to_owned(),
+                                "silence" => "silence_3p".to_owned(),
+                                _ => sound_name.clone(),
+                            };
+                            let pkt_3p = ServerMessageSound {
+                                sound_name: sound_3p,
+                                ..pkt
+                            };
+                            for other in host.players().server_players() {
+                                if other == player {
+                                    continue;
+                                }
+                                if other.entity().level(host) != Some(src_lvl) {
+                                    continue;
+                                }
+                                if let Some(op) = other.entity().position(host) {
+                                    let dx = op[0] - src_pos[0];
+                                    let dy = op[1] - src_pos[1];
+                                    let dz = op[2] - src_pos[2];
+                                    if dx * dx + dy * dy + dz * dz <= max_d2 {
+                                        let _ = net.s2c_sound.send(host, other, &pkt_3p);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -1291,7 +1343,9 @@ impl TaczRuntime {
                                 continue;
                             }
                         }
-                        if let (Some(p), Some(net)) = (owner_player, self.payloads.get()) {
+                        if crate::ballistics::raycast::strip_block_properties(&block_id) != "tacz:target"
+                            && let (Some(p), Some(net)) = (owner_player, self.payloads.get())
+                        {
                             let dir = if normal[1] > 0.5 {
                                 1
                             } else if normal[1] < -0.5 {
@@ -1584,13 +1638,14 @@ impl DamageTargetBackend for Damage<'_, '_> {
         let mut h = self.shared.host.borrow_mut();
         if self.cart_key.is_some() && e.kind(&**h) == self.cart_key {
             if let Some(pos) = e.position(&**h) {
+                let pitch = 0.9 + self.shared.level.with_random(&mut **h, |r| r.next_float()).unwrap_or(0.5) * 0.1;
                 let _ = self.shared.level.play_sound(
                     &mut **h,
                     "tacz:target_block_hit",
                     pos,
                     SoundSource::Blocks,
-                    1.0,
-                    1.0,
+                    8.0,
+                    pitch,
                 );
             }
             return true;
@@ -2314,7 +2369,7 @@ impl NetworkPacketDispatcher for TaczRuntime {
                 &mut cr.assets,
                 disp.as_deref(),
                 key,
-                0.8,
+                1.0,
                 1.0,
                 false,
             );
@@ -2341,7 +2396,7 @@ impl NetworkPacketDispatcher for TaczRuntime {
                 &mut cr.assets,
                 disp.as_deref(),
                 "kill",
-                0.9,
+                1.0,
                 1.0,
                 false,
             );
@@ -2356,13 +2411,23 @@ impl NetworkPacketDispatcher for TaczRuntime {
         if let Ok(mut cr) = self.client_render.lock() {
             cr.tracers.clip_latest([msg.hit_x, msg.hit_y, msg.hit_z]);
             let store = self.store.load_full();
-            let (hot_rgb, cfgs) = {
+            let (hot_rgb, hole_enabled, cfgs) = {
                 let ammo_disp = ResourceId::parse(&msg.ammo_id)
                     .ok()
                     .and_then(|id| store.ammo_index.get(&id).map(|i| i.display.clone()))
                     .and_then(|d| cr.assets.ammo_displays.get(&d));
-                let hot_rgb = ammo_disp
-                    .and_then(|a| a.tracer_color.as_deref())
+                let gun_disp = cr
+                    .last_held_gun
+                    .as_ref()
+                    .and_then(|gid| cr.assets.resolve_gun_display(&store, gid));
+                let hole_enabled = gun_disp
+                    .and_then(|g| g.ammo.as_ref()?.enable_bullet_hole)
+                    .or_else(|| ammo_disp.and_then(|a| a.enable_bullet_hole))
+                    .unwrap_or(true);
+                let tracer_hex = gun_disp
+                    .and_then(|g| g.ammo.as_ref()?.tracer_color.as_deref())
+                    .or_else(|| ammo_disp.and_then(|a| a.tracer_color.as_deref()));
+                let hot_rgb = tracer_hex
                     .and_then(|c| u32::from_str_radix(c.trim_start_matches('#'), 16).ok())
                     .map(|tr| {
                         // Blend tracer color with glowing hot red-orange so fresh impacts read as hot.
@@ -2375,27 +2440,28 @@ impl NetworkPacketDispatcher for TaczRuntime {
                 let cfgs = ammo_disp
                     .map(|a| a.hit_surface_particles.clone())
                     .unwrap_or_default();
-                (hot_rgb, cfgs)
+                (hot_rgb, hole_enabled, cfgs)
             };
-            cr.bullet_holes
-                .spawn_colored([msg.hit_x, msg.hit_y, msg.hit_z], msg.direction, hot_rgb);
+            if hole_enabled {
+                cr.bullet_holes
+                    .spawn_colored([msg.hit_x, msg.hit_y, msg.hit_z], msg.direction, hot_rgb);
+            }
             if !crate::config::HIT_PARTICLES.get() {
                 return;
             }
-            // Dust from the ammo display's `hit_surface_particles`.
+            // Dust from the ammo display's `hit_surface_particles` (`HitSurfaceParticleSpawner` defaults).
             let cfgs = if cfgs.is_empty() {
-                // Ammo without its own config still raises a small puff (TaCZ's default look).
                 vec![crate::client_render::display_data::HitSurfaceParticle {
                     name: "minecraft:cloud".into(),
-                    count: 3,
+                    count: crate::client_render::shells_decals::DEFAULT_BLOCK_PARTICLE_COUNT as u32,
                     life_time: 8.0,
                     color: Some("#8A8175".into()),
                     scale: 0.7,
-                    surface_offset: 0.045,
-                    random_offset: 0.018,
-                    normal_speed: 0.1,
-                    random_speed: 0.02,
-                    spread_angle: 15.0,
+                    surface_offset: crate::client_render::shells_decals::DEFAULT_HIT_SURFACE_OFFSET,
+                    random_offset: crate::client_render::shells_decals::DEFAULT_HIT_RANDOM_OFFSET,
+                    normal_speed: crate::client_render::shells_decals::DEFAULT_BLOCK_NORMAL_SPEED,
+                    random_speed: crate::client_render::shells_decals::DEFAULT_BLOCK_RANDOM_SPEED,
+                    spread_angle: crate::client_render::shells_decals::DEFAULT_BLOCK_SPREAD_ANGLE_DEG,
                 }]
             } else {
                 cfgs
@@ -2436,7 +2502,9 @@ impl NetworkPacketDispatcher for TaczRuntime {
                 .and_then(|gid| cr.assets.resolve_gun_display(&store, &gid).cloned());
             let interruptible = msg.sound_name.starts_with("reload")
                 || msg.sound_name.starts_with("inspect")
-                || msg.sound_name == "draw";
+                || msg.sound_name == "draw"
+                || msg.sound_name == "bolt"
+                || msg.sound_name == "put_away";
             cr.sound.play_gun_sound_at(
                 Some(host),
                 &mut cr.assets,

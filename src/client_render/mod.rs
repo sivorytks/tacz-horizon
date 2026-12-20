@@ -756,7 +756,8 @@ impl ClientRenderState {
 
     /// Clears active weapon animations/sounds when the local player dies.
     pub fn clear_held_on_death(&mut self, host: Option<&dyn ClientHost>) {
-        self.sound.stop_interruptible(host);
+        // Match `SoundPlayManager` reset on death: stop all active sounds, not only interruptible.
+        self.sound.stop_all(host);
         self.anim_fsm.reset();
         self.putting_away = None;
         self.putting_away_mounted.clear();
