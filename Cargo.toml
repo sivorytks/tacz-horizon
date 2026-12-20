@@ -2,6 +2,7 @@
 name = "tacz-horizon"
 version = "0.1.0"
 edition = "2024"
+authors = ["sivorytks", "Claude", "Gemini"]
 license = "GPL-3.0-only"
 publish = false
 description = "Unofficial native Horizon port of Timeless and Classics Zero (TaCZ 1.2.0)."
