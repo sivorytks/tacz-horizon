@@ -50,6 +50,10 @@ pub struct ClientGunInputState {
     pub last_auto_send_ms: i64,
     pub use_up_streak: u32,
     pub released_before_use: bool,
+    /// Remaining client ticks before another crawl toggle is allowed (`P1-H2`: 10 ticks).
+    pub crawl_cooldown_ticks: u32,
+    /// Prevents `AUTO_RELOAD` from sending a reload packet every tick while empty (`P1-L2`).
+    pub auto_reload_sent: bool,
 }
 
 /// Registers all TaCZ keybindings on `Options -> Controls`.
@@ -264,14 +268,28 @@ pub fn poll_client_keybinds(
     if host.consume_click(MOD_ID, KEY_ZOOM) {
         let _ = net.c2s_zoom.send(host, &ClientMessagePlayerZoom);
     }
-    if host.consume_click(MOD_ID, KEY_CRAWL) {
-        input_state.is_crawling = !input_state.is_crawling;
-        let _ = net.c2s_crawl.send(
-            host,
-            &ClientMessagePlayerCrawl {
-                is_crawl: input_state.is_crawling,
-            },
-        );
+    if input_state.crawl_cooldown_ticks > 0 {
+        input_state.crawl_cooldown_ticks -= 1;
+    }
+    if host.consume_click(MOD_ID, KEY_CRAWL) && input_state.crawl_cooldown_ticks == 0 {
+        let player_ok = host.local_player().is_none_or(|p| {
+            let e = p.entity();
+            let alive = host.living(e).and_then(|l| l.health(host)).is_none_or(|hp| hp > 0.0);
+            let spec = p.is_spectator(host).unwrap_or(false);
+            let flying = p.abilities(host).is_some_and(|a| a.flying);
+            let on_ground = !flying && e.on_ground(host).unwrap_or(true);
+            alive && !spec && (input_state.is_crawling || on_ground)
+        });
+        if player_ok {
+            input_state.is_crawling = !input_state.is_crawling;
+            input_state.crawl_cooldown_ticks = 10;
+            let _ = net.c2s_crawl.send(
+                host,
+                &ClientMessagePlayerCrawl {
+                    is_crawl: input_state.is_crawling,
+                },
+            );
+        }
     }
     inspect_pressed
 }

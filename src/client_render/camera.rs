@@ -63,13 +63,61 @@ pub fn compute_gun_fov(base_fov_deg: f32, zoom: f32, ads_progress: f32) -> f32 {
     magnification_to_fov(base_fov_deg, mag)
 }
 
+/// Default `ZoomConfig.SCREEN_DISTANCE_COEFFICIENT` (MDV133).
+pub const DEFAULT_SCREEN_DISTANCE_COEFFICIENT: f32 = 1.33;
+/// Default `ZoomConfig.ZOOM_SENSITIVITY_BASE_MULTIPLIER`.
+pub const DEFAULT_ZOOM_SENSITIVITY_BASE_MULTIPLIER: f32 = 1.0;
+
 /// TaCZ `MouseHandlerMixin`: how much a turn of the mouse counts while zoomed, by the screen
-/// distance standard (MDV133). `ads_progress` eases the zoom in as TaCZ's `easeInExpo` does.
-pub fn zoom_sensitivity(base_fov_deg: f32, zoom: f32, ads_progress: f32) -> f32 {
-    let eased = ease_in_expo(ads_progress.clamp(0.0, 1.0));
+/// distance standard (MDV). `ads_progress` eases the zoom in as TaCZ's `easeInExpo` does and
+/// blends `base_mult` linearly (`1.0 + (base_mult - 1.0) * ads_progress`).
+pub fn zoom_sensitivity_with_base(
+    base_fov_deg: f32,
+    zoom: f32,
+    ads_progress: f32,
+    screen_dist_coeff: f32,
+    base_mult: f32,
+) -> f32 {
+    let p = ads_progress.clamp(0.0, 1.0);
+    let eased = ease_in_expo(p);
     let current = magnification_to_fov(base_fov_deg, 1.0 + (zoom.max(1.0) - 1.0) * eased);
-    let distance = |fov: f32| ((fov * 0.5).to_radians().tan() * 1.33).atan();
-    distance(current) / distance(base_fov_deg)
+    let coeff = screen_dist_coeff.max(0.0);
+    let distance = |fov: f32| ((fov * 0.5).to_radians().tan() * coeff).atan();
+    let ratio = if coeff <= 1e-6 {
+        current / base_fov_deg.max(1.0)
+    } else {
+        distance(current) / distance(base_fov_deg).max(1e-6)
+    };
+    let mult = 1.0 + (base_mult.clamp(0.0, 2.0) - 1.0) * p;
+    ratio * mult
+}
+
+/// Convenience wrapper with default MDV133 and `ZOOM_SENSITIVITY_BASE_MULTIPLIER = 1.0`.
+pub fn zoom_sensitivity(base_fov_deg: f32, zoom: f32, ads_progress: f32) -> f32 {
+    zoom_sensitivity_with_base(
+        base_fov_deg,
+        zoom,
+        ads_progress,
+        DEFAULT_SCREEN_DISTANCE_COEFFICIENT,
+        DEFAULT_ZOOM_SENSITIVITY_BASE_MULTIPLIER,
+    )
+}
+
+/// Clamps raw mouse pitch turn delta `yo` (`0.15` deg per unit in Minecraft) so the player's
+/// pitch stays within `[-max_up_deg, +max_down_deg]` while crawling (`MouseHandlerMixin.java:68`).
+#[inline]
+pub fn clamp_crawl_pitch_delta(
+    current_pitch_deg: f32,
+    yo: f64,
+    max_up_deg: f32,
+    max_down_deg: f32,
+) -> f64 {
+    let min_pitch = -max_up_deg.abs() as f64;
+    let max_pitch = max_down_deg.abs() as f64;
+    let cur = current_pitch_deg as f64;
+    let d_deg = yo * 0.15;
+    let target = (cur + d_deg).clamp(min_pitch, max_pitch);
+    (target - cur) / 0.15
 }
 
 #[cfg(test)]
@@ -81,6 +129,14 @@ mod tests {
         assert!((zoom_sensitivity(70.0, 6.0, 0.0) - 1.0).abs() < 1e-5);
         let (near, far) = (zoom_sensitivity(70.0, 2.0, 1.0), zoom_sensitivity(70.0, 6.0, 1.0));
         assert!(far < near && near < 1.0);
+        // `base_mult` interpolates linearly with `ads_progress`.
+        let half = zoom_sensitivity_with_base(70.0, 1.0, 0.5, 1.33, 0.5);
+        assert!((half - 0.75).abs() < 1e-5);
+        // Crawl pitch clamp keeps pitch in [-45, +30].
+        let clamped_down = clamp_crawl_pitch_delta(25.0, 100.0, 45.0, 30.0);
+        assert!((25.0 + clamped_down * 0.15 - 30.0).abs() < 1e-5);
+        let clamped_up = clamp_crawl_pitch_delta(-40.0, -100.0, 45.0, 30.0);
+        assert!((-40.0 + clamped_up * 0.15 - (-45.0)).abs() < 1e-5);
     }
 
     #[test]

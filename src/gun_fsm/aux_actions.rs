@@ -53,9 +53,8 @@ pub fn heat_lerp_inaccuracy(gun_data: &GunData, item: &GunItemState) -> f32 {
     heat.min_inaccuracy + (heat.max_inaccuracy - heat.min_inaccuracy) * t
 }
 
-/// Toggles aiming (ADS). Starting aim forces sprint transition reset (`sprint_time_s = 0.0`)
-/// and is blocked only when the gun requests `force_aim_exit_on_reload` / `force_aim_exit_on_bolt`
-/// (`LocalPlayerAim.java:96-102`).
+/// Toggles aiming (ADS). Blocked only when the gun requests `force_aim_exit_on_reload` /
+/// `force_aim_exit_on_bolt` (`LivingEntityAim.java:29-56`). Sprint decays smoothly in `tick_sprint`.
 ///
 /// Returns the resulting `state.is_aiming`.
 pub fn try_aim(now_ms: i64, want_aim: bool, gun_data: &GunData, state: &mut ShooterState) -> bool {
@@ -72,7 +71,6 @@ pub fn try_aim(now_ms: i64, want_aim: bool, gun_data: &GunData, state: &mut Shoo
     }
     state.is_aiming = true;
     state.aiming_timestamp = now_ms;
-    state.sprint_time_s = 0.0;
     true
 }
 
@@ -96,8 +94,18 @@ pub fn tick_aim(dt_s: f32, ads_time_s: f32, gun_data: &GunData, state: &mut Shoo
     }
 }
 
+/// Processed sprint state matching `LivingEntitySprint.java:16-21`:
+/// aiming or reload-feeding suppresses sprinting (reload-finishing allows sprint).
+#[inline]
+pub fn processed_sprint_status(raw_sprint: bool, state: &ShooterState) -> bool {
+    !state.is_aiming
+        && (!state.reload_state.is_reloading() || state.reload_state.is_finishing())
+        && raw_sprint
+}
+
 /// Advances sprint transition time (`sprint_time_s` in `[0.0, gun_data.sprint_time]`).
-/// Aiming forces sprint to 0.
+/// When aiming or reload-feeding suppresses sprint (`LivingEntitySprint.java:16-21`),
+/// `sprint_time_s` decays smoothly toward `0.0` rather than snapping.
 pub fn tick_sprint(
     now_ms: i64,
     dt_s: f32,
@@ -106,11 +114,11 @@ pub fn tick_sprint(
     state: &mut ShooterState,
 ) {
     let max_sprint = gun_data.sprint_time.max(0.0);
-    if state.is_aiming || max_sprint <= 0.0 {
+    if max_sprint <= 0.0 {
         state.sprint_time_s = 0.0;
         return;
     }
-    if is_sprinting {
+    if processed_sprint_status(is_sprinting, state) && !state.is_sneaking {
         state.sprint_timestamp = now_ms;
         state.sprint_time_s = (state.sprint_time_s + dt_s.max(0.0)).min(max_sprint);
     } else {
@@ -243,23 +251,20 @@ pub fn try_melee(
     let prep_s = melee.default.as_ref().map_or(0.0, |d| d.prep.max(0.0));
     state.melee_timestamp = now_ms;
     // Match `LivingEntityMelee.java:51, 59, 68`: `(int)Math.max(0, prep * 20)`.
+    // Melee does NOT cancel ADS (`LivingEntityMelee.java:36-77`).
     state.melee_prep_ticks = (prep_s * 20.0).max(0.0) as i32;
-    state.is_aiming = false;
-    state.aiming_progress = 0.0;
     MeleeStartResult::Started
 }
 
 /// Ticks pending melee prep countdown; returns `Some(MeleeHitSpec)` on the tick the strike lands.
-/// Matches `LivingEntityMelee.java:79-95` (prep == 0 fires on the very next tick).
+/// Matches `LivingEntityMelee.java:79-95`: decrements `> 0` and fires on the tick it is `0`.
 pub fn tick_melee(gun_data: &GunData, state: &mut ShooterState) -> Option<MeleeHitSpec> {
     if state.melee_prep_ticks < 0 {
         return None;
     }
     if state.melee_prep_ticks > 0 {
         state.melee_prep_ticks -= 1;
-        if state.melee_prep_ticks > 0 {
-            return None;
-        }
+        return None;
     }
     state.melee_prep_ticks = -1;
     let melee = gun_data.melee.as_ref()?;
@@ -435,16 +440,20 @@ mod tests {
         tick_sprint(100, 0.15, true, &gun, &mut state);
         assert!((state.sprint_time_s - 0.15).abs() < 1e-5);
 
-        // Starting aim clears sprint immediately.
+        // Starting aim suppresses sprint; `tick_sprint` decays `sprint_time_s` smoothly (`LivingEntitySprint.java:16-21`).
         assert!(try_aim(200, true, &gun, &mut state));
-        assert_eq!(state.sprint_time_s, 0.0);
+        assert!(!processed_sprint_status(true, &state));
+        tick_sprint(250, 0.05, true, &gun, &mut state);
+        assert!((state.sprint_time_s - 0.10).abs() < 1e-5);
         tick_aim(0.1, 0.2, &gun, &mut state);
         assert!((state.aiming_progress - 0.5).abs() < 1e-5);
 
-        // Melee prep = 0.1s = 2 ticks; additive cooldown = 0.6 + 0.6 = 1.2s (-5ms grace = 1195ms).
+        // Melee prep = 0.1s = 2 ticks (2->1->0->fire on tick 3 per `LivingEntityMelee.java:79-95`);
+        // melee does NOT cancel ADS; additive cooldown = 0.6 + 0.6 = 1.2s (-5ms grace = 1195ms).
         assert_eq!(try_melee(300, &gun, &mut state), MeleeStartResult::Started);
-        assert!(!state.is_aiming);
+        assert!(state.is_aiming);
         assert_eq!(try_melee(400, &gun, &mut state), MeleeStartResult::Blocked);
+        assert_eq!(tick_melee(&gun, &mut state), None);
         assert_eq!(tick_melee(&gun, &mut state), None);
         let hit = tick_melee(&gun, &mut state).expect("melee hit expected on 2nd tick");
         assert!((hit.damage - 5.0).abs() < 1e-5);

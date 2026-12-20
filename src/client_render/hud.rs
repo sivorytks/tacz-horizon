@@ -179,11 +179,11 @@ pub fn draw_gun_hud(draw: &mut dyn DrawContext, input: &GunHudDrawInput<'_>) {
 
     // Reserve ammo (`%04d`, 0.8x scale, gray) to the right of the magazine count (`GunHudOverlay.java:100`).
     let res_str = format_reserve_ammo(input.reserve, input.infinite_reserve);
-    let res_x = width - 70.0 + cur_str.chars().count() as f32 * 9.0 + 2.0;
+    let res_x = width - 68.0 + cur_str.chars().count() as f32 * 9.0;
     if res_str.chars().all(|c| c.is_ascii_digit()) {
         draw_scaled_digits(draw, &res_str, res_x, height - 43.0, 0.8, 0xFFAAAAAA);
     } else {
-        draw.text(&res_str, [res_x, height - 43.0], 0xFFAAAAAA, true);
+        draw.text(&res_str, [res_x, height - 43.0], 0xFFAAAAAA, false);
     }
 
     // Gun HUD silhouette texture at (width - 117, height - 44), 39x13 px

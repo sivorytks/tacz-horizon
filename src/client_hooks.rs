@@ -184,21 +184,33 @@ impl TaczMod {
             false
         };
 
-        // TaCZ `AutoReload`: one request per empty magazine.
-        if config::AUTO_RELOAD.get()
-            && let Some(item) = held.as_ref()
-            && item.ammo_count == 0
-            && !item.has_bullet_in_barrel
-            && self.runtime.client_render.lock().is_ok_and(|cr| !cr.anim_fsm.is_reloading())
+        // TaCZ `AutoReload`: one request per empty magazine (`P1-L2`).
+        let mag_empty = held
+            .as_ref()
+            .is_some_and(|item| item.ammo_count == 0 && !item.has_bullet_in_barrel);
+        if !config::AUTO_RELOAD.get() || !mag_empty {
+            if let Ok(mut input) = self.client_input.lock() {
+                input.auto_reload_sent = false;
+            }
+        } else if self.runtime.client_render.lock().is_ok_and(|cr| !cr.anim_fsm.is_reloading())
             && let Some(net) = self.payloads.get()
         {
-            let base = self.client_input.lock().map(|i| i.base_timestamp_ms).unwrap_or(0);
-            let _ = net.c2s_reload.send(
-                host,
-                &crate::network::packets::ClientMessageReloadGun {
-                    timestamp: now_millis().saturating_sub(base),
-                },
-            );
+            let send = self.client_input.lock().ok().and_then(|mut input| {
+                if input.auto_reload_sent {
+                    None
+                } else {
+                    input.auto_reload_sent = true;
+                    Some(input.base_timestamp_ms)
+                }
+            });
+            if let Some(base) = send {
+                let _ = net.c2s_reload.send(
+                    host,
+                    &crate::network::packets::ClientMessageReloadGun {
+                        timestamp: now_millis().saturating_sub(base),
+                    },
+                );
+            }
         }
 
         // TaCZ `tickAutoBolt`: pump and bolt guns cycle by themselves once the trigger is let go.
@@ -640,14 +652,20 @@ impl TaczMod {
                     let max_ammo = effective_max_ammo(gd, item, Some(&store));
                     cr.set_held_item_env(item, max_ammo);
                     let has_reserve = player.has_infinite_materials(&*host) == Some(true)
-                        || (self.ammo_item_key.get().copied()).is_some_and(|ammo_key| {
-                            let boxed = self.runtime.ammo_box_key.get().copied();
-                            player
-                                .inventory(&*host)
-                                .unwrap_or_default()
-                                .iter()
-                                .any(|s| crate::ammo_box::rounds_in(s, ammo_key, boxed, &gd.ammo) > 0)
-                        });
+                        || if item.uses_dummy_ammo() {
+                            item.dummy_ammo > 0
+                        } else {
+                            (self.ammo_item_key.get().copied()).is_some_and(|ammo_key| {
+                                let boxed = self.runtime.ammo_box_key.get().copied();
+                                player
+                                    .inventory(&*host)
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .any(|s| {
+                                        crate::ammo_box::rounds_in(s, ammo_key, boxed, &gd.ammo) > 0
+                                    })
+                            })
+                        };
                     cr.sync_held_gun_env_from_store(&store, item, has_reserve);
                     cr.anim_fsm.env.put_away_time = gd.put_away_time.max(0.0) as f64;
                 }
@@ -680,12 +698,17 @@ impl TaczMod {
                         host.is_key_down("key.keyboard.d"),
                         host.is_key_down("key.keyboard.left.control"),
                     ];
-                    let is_sprinting = player.entity().is_sprinting(host).unwrap_or(false);
+                    let is_sprinting_raw = player.entity().is_sprinting(host).unwrap_or(false);
+                    let is_sprinting = is_sprinting_raw
+                        && !cr.is_aiming
+                        && (!cr.anim_fsm.is_reloading()
+                            || matches!(cr.anim_fsm.env.reload_state, 2 | 4));
                     let crouch_key = host.is_key_down("key.keyboard.left.shift");
                     let is_crouching = crouch_key
                         || player.entity().is_crouching(host).unwrap_or(false);
                     let flying = player.abilities(host).is_some_and(|a| a.flying);
                     let on_ground = !flying && player.entity().on_ground(host).unwrap_or(true);
+                    cr.anim_fsm.env.crawl = is_crawling_client;
                     cr.set_movement_env(
                         [pos[0], pos[1], pos[2]],
                         keys,
@@ -693,7 +716,7 @@ impl TaczMod {
                         on_ground,
                         is_crouching,
                     );
-                    let sprint_move = is_sprinting || (keys[4] && keys[0]);
+                    let sprint_move = is_sprinting || (!cr.is_aiming && keys[4] && keys[0]);
                     let can_slide = store
                         .get_gun_data(&item.gun_id)
                         .map(|g| g.can_slide)
@@ -1221,12 +1244,24 @@ impl TaczMod {
     pub(crate) fn on_player_turn(&self, host: &dyn ClientHost, event: &mut PlayerTurnEvent) -> Flow {
         if let Some(item) = self.held_gun_item_state(host) {
             let store = self.runtime.store.load_full();
+            let crawling = self.client_input.lock().is_ok_and(|i| i.is_crawling);
             if let Ok(cr) = self.runtime.client_render.lock() {
                 let ads = cr.aim_progress;
                 let zoom = held_zoom(&cr, &store, &item);
                 let by = f64::from(zoom_sensitivity(cr.base_world_fov_deg, zoom, ads));
                 event.xo *= by;
                 event.yo *= by;
+                if crawling
+                    && let Some(p) = host.local_player()
+                    && let Some(rot) = p.entity().rotation(host)
+                {
+                    event.yo = crate::client_render::camera::clamp_crawl_pitch_delta(
+                        rot[1],
+                        event.yo,
+                        config::DEFAULT_CRAWL_MAX_UP_ANGLE,
+                        config::DEFAULT_CRAWL_MAX_DOWN_ANGLE,
+                    );
+                }
             }
         }
         Flow::Continue

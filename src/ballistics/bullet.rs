@@ -454,7 +454,7 @@ impl KineticBulletEntity {
             pitch_deg,
             yaw_deg,
             gravity: bullet_data.gravity.max(0.0),
-            friction: bullet_data.friction.clamp(0.0, 1.0),
+            friction: bullet_data.friction.max(0.0),
             pierce: bullet_data.pierce.max(1),
             base_damage: bullet_data.damage.max(0.0),
             bullet_count: bullet_data.bullet_amount.max(1),

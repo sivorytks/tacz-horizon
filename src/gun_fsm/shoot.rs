@@ -165,6 +165,7 @@ pub fn get_shoot_cooldown_ms_with_heat(
 
 /// Validates the TaCZ network timestamp window:
 /// `alpha = now_ms - base_timestamp - client_ts` must lie in `[-300, 300 + 2 * tick_ms]`.
+/// Bypassed when `SERVER_SHOOT_NETWORK_CHECK` is disabled (`GunConfig.java`).
 #[inline]
 pub fn validate_shoot_alpha(
     now_ms: i64,
@@ -172,6 +173,9 @@ pub fn validate_shoot_alpha(
     client_ts: i64,
     tick_ms: i64,
 ) -> bool {
+    if !crate::config::SERVER_SHOOT_NETWORK_CHECK.get() {
+        return true;
+    }
     let alpha = now_ms - base_timestamp - client_ts;
     let max_alpha = SHOOT_ALPHA_BASE_MAX_MS + 2 * tick_ms.max(0);
     (SHOOT_ALPHA_MIN_MS..=max_alpha).contains(&alpha)
@@ -424,18 +428,13 @@ pub fn tick_charging(
 }
 
 /// Cycles the firearm's [`FireMode`] to the next mode declared in `gun_data.fire_mode`.
+/// Matches `LivingEntityFireSelect.java:22-36`: allowed during reload, bolt, and draw.
 pub fn try_fire_select(
-    now_ms: i64,
+    _now_ms: i64,
     gun_data: &GunData,
     item: &mut GunItemState,
-    state: &ShooterState,
+    _state: &ShooterState,
 ) -> FireSelectResult {
-    if state.reload_state.is_reloading()
-        || state.is_bolting
-        || get_draw_cooldown_ms(now_ms, gun_data, state) > 0
-    {
-        return FireSelectResult::Blocked;
-    }
     if gun_data.fire_mode.len() <= 1 {
         return FireSelectResult::NoAlternative;
     }
@@ -732,10 +731,11 @@ mod tests {
             FireSelectResult::Changed(FireMode::Auto)
         );
 
+        // Match `LivingEntityFireSelect.java:22-36`: fire select is allowed during reload.
         state.reload_state = ReloadState::EmptyReloadFeeding;
         assert_eq!(
             try_fire_select(1_300, &gun, &mut item, &state),
-            FireSelectResult::Blocked
+            FireSelectResult::Changed(FireMode::Burst)
         );
     }
 

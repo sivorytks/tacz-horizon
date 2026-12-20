@@ -2035,15 +2035,24 @@ impl NetworkPacketDispatcher for TaczRuntime {
     }
 
     fn on_c2s_crawl(&self, host: &mut dyn ServerHost, player: PlayerRef, msg: ClientMessagePlayerCrawl) {
+        let entity = player.entity();
         let mut want = msg.is_crawl && crate::config::ENABLE_CRAWL.get();
         if want {
+            let alive = host
+                .living(entity)
+                .and_then(|l| l.health(host))
+                .is_none_or(|hp| hp > 0.0);
+            let spec = player.is_spectator(host).unwrap_or(false);
+            let on_ground = entity.on_ground(host).unwrap_or(true);
+            let in_water = entity.is_in_water(host).unwrap_or(false);
+            let is_passenger = entity.root_vehicle(host).is_some_and(|v| v != entity);
             let store = self.store.load_full();
             let can_crawl = self
                 .held_gun(host, player)
                 .and_then(|s| GunItemState::read_from_stack(&s))
                 .and_then(|it| store.get_gun_data(&it.gun_id).map(|g| g.can_crawl))
                 .unwrap_or(false);
-            if !can_crawl {
+            if !alive || spec || !on_ground || in_water || is_passenger || !can_crawl {
                 want = false;
             }
         }
@@ -2055,7 +2064,6 @@ impl NetworkPacketDispatcher for TaczRuntime {
         } else {
             false
         };
-        let entity = player.entity();
         if want {
             let _ = entity.set_swimming(host, true);
         } else if was_crawling && !entity.is_in_water(host).unwrap_or(false) {
@@ -2342,9 +2350,8 @@ impl NetworkPacketDispatcher for TaczRuntime {
         }
     }
 
-    fn on_s2c_gun_fire_select(&self, host: &mut dyn ClientHost, _msg: ServerMessageGunFireSelect) {
+    fn on_s2c_gun_fire_select(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunFireSelect) {
         if let Ok(mut cr) = self.client_render.lock() {
-            cr.sound.stop_interruptible(Some(host));
             cr.anim_fsm.trigger_fire_select();
         }
     }

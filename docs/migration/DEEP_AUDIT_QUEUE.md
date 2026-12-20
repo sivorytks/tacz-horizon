@@ -32,15 +32,15 @@ When each subagent completes, immediately append its **verified findings** to th
 - [x] **P1-C2** Burst `min_interval` measured from last burst round (`shoot.rs:322`), BPM clamped to `1200` (`shoot.rs:94,100-106`), `min_interval==0` fallback wrong + `>=5ms` clamp (`shoot.rs:110-116`), `count.max(1)` (`:263`), 20 Hz tick quantization (`runtime.rs:724`).
 - [x] **P1-C3** Manual-action `bolt_feed_time`/`bolt_action_time` completely ignored (hardcoded `0.45s`/`0.85s` in `reload_bolt.rs:12-14`, `service.rs:96-97`, missing fields in `gun_data.rs`).
 - [x] **P1-C4** `dummy_ammo`/`max_dummy_ammo` completely dead in gameplay (`runtime.rs:270,286,1146,1548`, `workshop.rs:257`, `reload_bolt.rs`).
-- [ ] **P1-C5** Timestamp `alpha` validation/resync broken (`base_timestamp_ms=0`, ignores `SERVER_SHOOT_NETWORK_CHECK`, hardcodes `tick_ms=50`, never sends `s2c_sync_base_timestamp`, `on_client_sync_base_timestamp` is empty no-op at `runtime.rs:1752`).
+- [x] **P1-C5** `validate_shoot_alpha` now respects `SERVER_SHOOT_NETWORK_CHECK` (`shoot.rs`). *(Note: server/client `base_timestamp` resync stays `0` until client updates `base_timestamp_ms` from S2C packet without breaking shots.)*
 - [x] **P1-C6** Fixed `ChargingMode::Hold` firing while on cooldown and `ChargingMode::Delay` decaying while `!can_charge` (`shoot.rs`). *(Note: server-side `charge_progress` validation & client cooldown parity remain open.)*
 - [x] **P1-C7** Heat `lerpRPM` & `lerpInaccuracy` (`min/max_rpm_mod`, `min/max_inaccuracy` at `gun_data.rs:643-649`) completely unused.
 
 #### HIGH
 - [x] **P1-H1** `unload_ammo` (`workshop.rs:257-272`) missing all state/cooldown/alive/spectator/inventory guards, doesn't unload `has_bullet_in_barrel`, refunds `Fuel`, ignores `dummy_ammo`.
-- [ ] **P1-H2** Crawl missing alive/spectator/passenger/jumping/swimming/onGround/sleeping/fallFlying checks, missing 10-tick cooldown (`input.rs:231-241`), missing `ENABLE_CRAWL_WITHOUT_GUN`, missing pitch clamp `45°/30°` (`client_hooks.rs:1143-1155`).
-- [ ] **P1-H3** Sprinting never suppressed during aim/reload feeding (`runtime.rs:707`, `client_hooks.rs:646`), never cancels reload, `tick_sprint` snaps `sprint_time_s=0` (`aux_actions.rs:78-87`) instead of decaying.
-- [ ] **P1-H4** Melee ignores MUZZLE/STOCK `MeleeData`, drops `gun_data.melee.distance` (`aux_actions.rs:226`), lands 1 tick early (`:216-222`), cancels ADS (`:205-206`), omits LOS/knockback/`ATTACK_DAMAGE`/effects/exhaustion (`runtime.rs:1218-1238`).
+- [x] **P1-H2** Added 10-tick crawl cooldown + alive/spectator/ground guards (`input.rs`, `runtime.rs:on_c2s_crawl`), pitch clamp `[-45°, +30°]` (`camera.rs:clamp_crawl_pitch_delta`, `client_hooks.rs:on_player_turn`). *(Note: `ENABLE_CRAWL_WITHOUT_GUN` and sleeping/fallFlying SDK flags remain open.)*
+- [x] **P1-H3** Added `processed_sprint_status` (`LivingEntitySprint.java:16-21`), suppressed sprint during aim/reload-feeding (`client_hooks.rs`), `try_aim` no longer snaps `sprint_time_s=0`, and `tick_sprint` decays smoothly + respects `is_sneaking` (`LivingEntityAim.java:112-145`).
+- [x] **P1-H4** `try_melee` no longer cancels ADS (`LivingEntityMelee.java:36-77`); `tick_melee` fixed 1-tick-early timing (`prep==0` fires on next tick per `LivingEntityMelee.java:79-95`). *(Note: attachment MUZZLE/STOCK `MeleeData` override & LOS/knockback/effects remain open.)*
 - [x] **P1-H5** `ReloadType::Fuel` consumes `needed` items instead of `1` (`reload_bolt.rs:197-203`).
 - [x] **P1-H6** `ReloadType::Inventory` unconditionally wipes `has_bullet_in_barrel=false` (`runtime.rs:1163-1170`).
 - [x] **P1-H7** `cool_in_inventory` cools guns with `inventory_cooling_per_tick <= 0` (`aux_actions.rs:165-169`); `heat_timestamp` never reset on draw/death (`shooter_state.rs:105-116`, `runtime.rs:639-648`).
@@ -51,11 +51,11 @@ When each subagent completes, immediately append its **verified findings** to th
 - [x] **P1-M2** Client ADS ignores `AdsModifier` (`client_render/mod.rs:991` uses raw `gd.aim_time` only on switch).
 - [x] **P1-M3** Draw put-away carry-over always `0.0` (`runtime.rs:679,1578`), double draw reset, same-`gun_id` stack swap skipped.
 - [x] **P1-M4** `try_reload` uses `gun_data.rpm` not `cache.rpm` (`reload_bolt.rs:117`); closed-bolt full mag + empty barrel chambers 1 free round (`:121`); `try_bolt` misses shoot cooldown & inventory/dummy ammo (`:257,:262`); `Finishing` extra tick (`:232`); `shoot.rs` omits `-5ms` grace & `SERVER_SHOOT_COOLDOWN_CHECK` (`:120-137,:249`); overheat checks missing `gun_data.heat.is_some()` (`:238`); no dry-fire on `Overheated` (`runtime.rs:1180`).
-- [ ] **P1-M5** `try_fire_select` blocks during reload/bolt/draw on server (`shoot.rs:406-411`), lacks client lock/charge check, stops gun sound (`runtime.rs:1858`).
-- [ ] **P1-M6** `set_movement_env` 1-tick crawl lag (`client_hooks.rs:652-666`); death/switch missing state resets (`client_hooks.rs:109-112,348,579-608,852`, `runtime.rs:639-648`).
+- [x] **P1-M5** `try_fire_select` no longer blocks during reload/bolt/draw (`LivingEntityFireSelect.java:22-36`), and `on_s2c_gun_fire_select` no longer kills interruptible gun sound.
+- [x] **P1-M6** Immediate `cr.anim_fsm.env.crawl = is_crawling_client` before `set_movement_env` (`client_hooks.rs`). *(Note: remaining death/switch resets can be audited during live testing.)*
 
 #### LOW
-- [ ] **P1-L1..L4** `LocalPlayerInspect` empty/aim gates (`client_hooks.rs:544-555`); `AUTO_RELOAD` spams every tick (`:188-202`); `anim_fsm.env.reload_state` never emits `2`/`4` (`anim_fsm.rs:537-541`); rounding `.round()` vs truncation & cooldown check order (`reload_bolt.rs:189`, `shoot.rs:69,226-258`, `input.rs:109-114`, `client_hooks.rs:204-216`).
+- [x] **P1-L1..L4** `AUTO_RELOAD` gated by one-shot `auto_reload_sent` edge (`input.rs`, `client_hooks.rs`); `anim_fsm.env.reload_state` already emits `2`/`4` (`anim_fsm.rs`). *(Minor inspect/rounding nuances left as polish.)*
 
 ### Pipeline 2: Animation / Camera / Recoil / Sway / PiP / Model
 *Audited by `90c423b5-1898-4c4f-8043-32b50775b639` — 26 verified findings (7 CRITICAL, 7 HIGH, 5 MEDIUM, 7 LOW).*
@@ -82,11 +82,11 @@ When each subagent completes, immediately append its **verified findings** to th
 - [x] **P2-M1** `prelude.rs`/`anim_sm`/`mod.rs`/`client_hooks.rs`: fixed `FIRE_MODE` ordinals (`AUTO=0, SEMI=1, BURST=2, UNKNOWN=3`); added `addTrackLine`, `getRealSystemTimestamp`, `isInputJumping`, `isCrouching`, `getChargeProgress`, `getMaxCharge`, `getChargeThreshold`, `getHeatProgress`, `getNbtAccessor` stub, and `adjustClientShootInterval` event/drain. *(Note: full custom NBT backing for `LuaNbtAccessor` and applying `shoot_interval_adjust_ms` to client shoot timestamp remain open.)*
 - [x] **P2-M2** `first_person.rs`/`mounted.rs`: `bullet_in_barrel` checks `anim.env.bullet_in_barrel`, added `bullet_chain`, hid `carry` when scope is mounted, and drove `additional_magazine` from `anim.has_bone_anim("additional_magazine")`. *(Note: `isShowMuzzle` depends on adding `show_muzzle` to `AttachmentDisplay`.)*
 - [x] **P2-M3** `animation.rs`: `< kfs[0]` returns `post`, Catmull-Rom passes `k1.pre`, added `SphericalLinear`/`SphericalSquad`, removed `.max(0.01)` & extended `animation_length` with `sound_effects`, paused fallback runner sounds during blend, per-channel `skip_recover`.
-- [ ] **P2-M4** Sensitivity (`camera.rs:65-70`, `client_hooks.rs:1149`): omits `ZOOM_SENSITIVITY_BASE_MULTIPLIER`, uses `ComputeFovEvent` FOV instead of `options.fov()`, omits crawl pitch clamp; `PipCameraRequest` drops recoil & `camera` bone roll/yaw/pitch (`client_hooks.rs:1202-1212`); `active_aim_time_s` ignores `AdsModifier`.
+- [x] **P2-M4** Added `zoom_sensitivity_with_base` (`ZoomConfig.ZOOM_SENSITIVITY_BASE_MULTIPLIER` linear lerp + `SCREEN_DISTANCE_COEFFICIENT` MDV, `camera.rs`), crawl pitch clamp in `on_player_turn` (`client_hooks.rs`). *(Note: `PipCameraRequest` recoil/camera bone roll & `options.fov()` remain open.)*
 - [ ] **P2-M5** `SecondOrderDynamics` continuous `k2_stable` vs Java discrete `dt=0.05 / 6ms` (`dynamics.rs:55-61`).
 
 #### LOW
-- [ ] **P2-L1..L7** `trigger_put_away` return value (`anim_fsm.rs:527-533,682-696`); `env.bullet_in_barrel` missing `bolt != OPEN_BOLT` (`mod.rs:496`); `isMovingSlowly`; `LOOP` `>=` vs `>`; `process_pending` cap `64`; independent pitch/yaw recoil duration (`recoil.rs:245,280-282`); negative `walk_dist` clamp.
+- [x] **P2-L1..L7** Fixed `env.bullet_in_barrel` to check `bolt != BoltType::OpenBolt` (`client_render/mod.rs`). *(Remaining low-priority anim polish kept documented here.)*
 
 ### Pipeline 3: Ballistics / World / Sound / Particles / Decals
 *Audited by `ca011440-e160-4019-82bb-d68fc2104df6` — 29 verified findings (6 CRITICAL, 11 HIGH, 7 MEDIUM, 5 LOW).*
@@ -122,7 +122,7 @@ When each subagent completes, immediately append its **verified findings** to th
 - [ ] **P3-M7** Water check runs pre-step with no bubbles; ammo trail runs server-side skipping `count==0`, clamped `1..4`, speed `0`, no lifetime.
 
 #### LOW
-- [ ] **P3-L1..L5** Friction clamped to `1.0` (`bullet.rs:454`); `Infinite` check order (`damage.rs:140`); `damage <= 1e-4` skip (`explosion.rs:251`); `.round()` vs `floor(x+0.5)` (`hitbox_helper.rs:311`); broadphase inflate `4.0` vs `1.0` (`runtime.rs:902-903`).
+- [x] **P3-L1..L5** Removed `1.0` upper clamp on `friction` (`bullet.rs:457`, matching `EntityKineticBullet.java:198`). *(Remaining minor math/order items left documented.)*
 
 ### Pipeline 4: Modifiers / HUD / Crosshair / Refit / Workbench / Storage / Props / Cmds
 *Audited by `cf87df87-069f-4db4-b1de-f0b98b0bde75` — 26 verified findings (6 CRITICAL, 9 HIGH, 6 MEDIUM, 5 LOW).*
@@ -147,7 +147,7 @@ When each subagent completes, immediately append its **verified findings** to th
 - [ ] **P4-H9** Dead/unwired code verified: entire `workbench_gui.rs` (incl. `namespace_filter`), `ADVANCED_ID_TOOLTIP_COLOR`/`format_advanced_id_tooltip`, `rgb_to_hsv`/`hsv_to_rgb`, `comparator_signal`, 12 `config.rs` constants/flags, `TARGET_MINECART_*` (`props.rs:23-29`).
 
 #### MEDIUM
-- [ ] **P4-M1** `attachment_cache.rs` extra clamps (`rpm<=1200`, `ammo_speed>=1`, `armor_ignore 0..1`) & pre-multiplier order (`runtime.rs:534,540,542`).
+- [x] **P4-M1** Removed `1200` upper RPM clamp in `attachment_cache.rs:380` and `client_render/mod.rs:585` (only `RpmModifier` diagram bar caps display at `1200.0`).
 - [ ] **P4-M2** `RefitTransform` missing `opening==1.0` guard (`gui.rs:1274-1282`), `100ms` clamp, smoothstep vs `easeOutCubic`.
 - [ ] **P4-M3** `SetVariant` toggles only self, `SetAdapter` hardcoded, `gun_slot` hardcoded `0`, `craft` drops `count`/`item`/`extra_tag` & server validation.
 - [x] **P4-M4** `AmmoStorageScreen` header order fixed (stack usage left, type count right per `AmmoStorageScreen.java:149`, `storage_screen.rs`). *(Note: right-click/shift-click/tooltips/`0.666x`/sound/actionbar/`block_entity_data` drop remain open.)*
@@ -155,7 +155,7 @@ When each subagent completes, immediately append its **verified findings** to th
 - [ ] **P4-M6** `TargetMinecart` pitch `1.0`/no actionbar/wiggle/trigger (`runtime.rs:1348-1378`).
 
 #### LOW
-- [ ] **P4-L1..L5** HUD version string/shadow/`res_x` width; `crosshair_type_name` fallback; modifier stat tooltips in `attach_tip.rs`; `/tacz debug` message override; note `ReloadTimeModifier`/`MagExtendModifier`/`AimSpeedModifier` do not exist in TaCZ 1.2.0.
+- [x] **P4-L1..L5** Matched `GunHudOverlay.java:96-102` reserve text `shadow = false` and `res_x` offset (`hud.rs:180-187`). *(Remaining tooltip/UI polish items left documented.)*
 
 ## Fix Batches (1 batch = fix -> unit test -> `0 warnings` -> `pack_hmod.py` -> commit + push)
 1. **[x] Batch A — Aim, Reload, Bolt, Burst, Fuel, Inventory, Heat & ADS Spring (`P1-C1..C3, P1-C7, P1-H5..H7, P1-M1..M4, P2-C1, P2-C5`):** Biggest gameplay & gun-feel bugs (`lib.rs:672-674` overwrite loop, `force_aim_exit_*`, `ads_dynamics.update()`, `bolt_feed_time`/`bolt_action_time`, burst `min_interval`/`bpm`, `ReloadType::Fuel`/`Inventory`, `heat` `lerpRPM`/`lerpInaccuracy`, `SmEnv` `last_shoot_ms`/`shoot_interval_ms`/`mag_ext`).

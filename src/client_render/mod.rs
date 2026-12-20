@@ -560,7 +560,15 @@ impl ClientRenderState {
             .map_or(0, |d| d.extended_mag_level as i64);
         self.anim_fsm.env.mag_ext = mag_ext;
         if let Some(gd) = store.get_gun_data(&item.gun_id) {
-            self.anim_fsm.env.has_ammo_to_consume = gd.reload.infinite || has_reserve_ammo;
+            // Match `ModernKineticGunScriptAPI.java:223` (`bolt != Bolt.OPEN_BOLT`) and `useDummyAmmo`.
+            self.anim_fsm.env.bullet_in_barrel = item.has_bullet_in_barrel
+                && gd.bolt != crate::gunpack::gun_data::BoltType::OpenBolt;
+            self.anim_fsm.env.has_ammo_to_consume = gd.reload.infinite
+                || if item.uses_dummy_ammo() {
+                    item.dummy_ammo > 0
+                } else {
+                    has_reserve_ammo
+                };
             self.anim_fsm.env.over_heat = gd.heat.is_some() && item.overheated;
             self.anim_fsm.env.heat_progress = gd
                 .heat
@@ -582,7 +590,7 @@ impl ClientRenderState {
             let rpm = cache
                 .as_ref()
                 .map_or(gd.rpm, |c| c.rpm)
-                .clamp(1, 1200);
+                .max(1);
             let interval_ms = match item.fire_mode {
                 FireMode::Burst => crate::gun_fsm::shoot::burst_min_interval_ms(gd, rpm),
                 _ => crate::gun_fsm::shoot::rpm_to_interval_ms_with_heat(rpm, gd, item),

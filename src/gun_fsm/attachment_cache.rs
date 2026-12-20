@@ -379,7 +379,7 @@ impl AttachmentCacheProperty {
             equipped.iter().filter_map(|a| a.rpm.as_ref()).collect();
         let rpm = aggregate_numeric(base_rpm, &rpm_mods, sandbox.as_deref_mut())?
             .round()
-            .clamp(1.0, 1200.0) as u32;
+            .max(1.0) as u32;
 
         // 15. Silence (`SilenceModifier.java:36-62`: prefer `distance` Modifier over legacy `distance_addend`).
         let mut silence_owned: Vec<ModifierValue> = Vec::new();
