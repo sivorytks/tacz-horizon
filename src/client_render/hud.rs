@@ -203,7 +203,6 @@ pub fn draw_gun_hud(draw: &mut dyn DrawContext, input: &GunHudDrawInput<'_>) {
 
     // Fire mode icon under the reserve count: original PNG sprite when uploaded, else procedural fallback.
     let fx = res_x;
-    let fy = height - 43.0 + 7.5;
     let white = 0xFFFFFFFF;
     let drew_mode = input.fire_mode_sprite.is_some_and(|(id, tw, th)| {
         draw.sprite(id, [0.0, 0.0, tw as f32, th as f32], [fx - 0.5, height - 38.0, 10.0, 10.0], Some(white))

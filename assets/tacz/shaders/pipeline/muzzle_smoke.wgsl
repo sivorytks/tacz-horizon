@@ -12,11 +12,7 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
 
     let density = 1.0 - smoothstep(0.15, 1.0, nr);
     let edge = 1.0 - smoothstep(0.88, 1.0, r);
-    // Soft-particle fade against the opaque world depth copy (`RenderPipeline::reads_scene_depth`).
-    let frag_dist = distance(input.position, frame.eye);
-    let scene_dist = pipeline_scene_distance(input);
-    let soft_depth = clamp((scene_dist - frag_dist) / 0.35, 0.0, 1.0);
-    let soft = density * density * edge * soft_depth;
+    let soft = density * density * edge;
     let shade = 0.88 + 0.18 * clamp(1.0 - nr, 0.0, 1.0);
 
     return vec4<f32>(input.color.rgb * shade, soft * input.color.a);

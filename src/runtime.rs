@@ -559,8 +559,8 @@ impl TaczRuntime {
         }
         // Match `GunSoundAngerEvent.java:27-93`: alert nearby hostile mobs on unsilenced shots.
         if !spec.is_silenced
-            && !host.player_is_creative(player).unwrap_or(false)
-            && !host.player_is_spectator(player).unwrap_or(false)
+            && !player.is_creative(host).unwrap_or(false)
+            && !player.is_spectator(host).unwrap_or(false)
         {
             let radius = crate::ballistics::damage::gun_sound_anger_radius(
                 crate::config::DEFAULT_GUN_SOUND_HOSTILE_MOB_ANGER_DISTANCE,
@@ -578,18 +578,19 @@ impl TaczRuntime {
                         continue;
                     }
                     let Some(mob) = host.mob(e) else { continue };
-                    if !host.entity_is_alive(e).unwrap_or(false)
-                        || host.mob_target(mob).is_some()
-                        || !host.mob_is_aggressive(mob).unwrap_or(false)
+                    let alive = host.living(e).and_then(|l| l.alive(host)).unwrap_or(false);
+                    if !alive
+                        || mob.target(host).is_some()
+                        || !mob.is_aggressive(host).unwrap_or(false)
                     {
                         continue;
                     }
-                    if let Some(ep) = host.entity_position(e) {
+                    if let Some(ep) = e.position(host) {
                         let dx = ep[0] - pos[0];
                         let dy = ep[1] - pos[1];
                         let dz = ep[2] - pos[2];
                         if dx * dx + dy * dy + dz * dz <= r_sq {
-                            let _ = host.mob_set_target(mob, Some(shooter_living));
+                            let _ = mob.set_target(host, Some(shooter_living));
                         }
                     }
                 }

@@ -57,19 +57,9 @@ fn replaceable(state: &str) -> bool {
         .any(|b| name.strip_prefix("minecraft:") == Some(*b))
 }
 
-/// Extracts horizontal facing yaw (degrees) from `PlacementContext::source` (Horizon SDK `c666da0+`).
+/// Extracts horizontal facing yaw (degrees) from `PlacementContext::yaw` (Horizon SDK `7ec3f5b`).
 pub fn placement_yaw(ctx: &mod_api::PlacementContext) -> f32 {
-    match ctx.source {
-        mod_api::PlacementSource::Player { yaw, .. } => yaw,
-        mod_api::PlacementSource::Directional { direction } => match direction {
-            mod_api::Direction::South => 0.0,
-            mod_api::Direction::West => 90.0,
-            mod_api::Direction::North => 180.0,
-            mod_api::Direction::East => 270.0,
-            _ => 0.0,
-        },
-        _ => 0.0,
-    }
+    ctx.yaw
 }
 
 #[derive(Clone)]

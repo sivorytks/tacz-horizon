@@ -2,7 +2,7 @@
 //! concurrency cap (`MAX_CONCURRENT_SOUNDS`), interruptible sound tracking, and gunpack `.ogg`
 //! PCM playback via Horizon SDK `ClientHost::play_local_pcm`.
 
-use mod_api::{ClientHost, SoundEffects, SoundPlay, SoundRef, SoundSource, SoundState};
+use mod_api::{ClientHost, SoundPlay, SoundRef, SoundSource, SoundState};
 
 use super::display_data::{ClientAssetStore, GunDisplay};
 use crate::gunpack::ResourceId;
@@ -12,87 +12,6 @@ pub const DEFAULT_UNLOAD_SOUND: &str = "tacz:attachments/attachment_general_unin
 
 /// `SoundConfig` concurrency defaults referenced by `SoundPlayManager.java`.
 pub const MAX_CONCURRENT_SOUNDS: usize = 16;
-
-/// Selects Horizon `c666da0+` acoustic filtering & reverb sends for firearm sound events.
-/// Returns `SoundEffects::NONE` for non-gunshot sounds so reloads/UI stay dry and crisp.
-pub fn shot_acoustics(sound_key: &str, enclosed: bool, y: f64) -> SoundEffects {
-    let is_silenced = sound_key.starts_with("silence");
-    let is_shoot = is_silenced || sound_key.starts_with("shoot");
-    if !is_shoot {
-        return SoundEffects::NONE;
-    }
-    if is_silenced {
-        return SoundEffects {
-            gain: 1.0,
-            direct: 1.0,
-            lowpass: 6500.0,
-            highpass: 0.0,
-            room: if enclosed { 0.16 } else { 0.04 },
-            hall: if enclosed && y < 55.0 { 0.08 } else { 0.0 },
-            cavern: 0.0,
-            reverb_lowpass: 4500.0,
-        };
-    }
-    if !enclosed {
-        // Subtle open-field tail.
-        return SoundEffects {
-            gain: 1.0,
-            direct: 1.0,
-            lowpass: 20_000.0,
-            highpass: 0.0,
-            room: 0.04,
-            hall: 0.06,
-            cavern: 0.0,
-            reverb_lowpass: 8000.0,
-        };
-    }
-    if y < 55.0 {
-        // Underground cavern: deep echo.
-        SoundEffects {
-            gain: 1.0,
-            direct: 1.0,
-            lowpass: 18_500.0,
-            highpass: 0.0,
-            room: 0.25,
-            hall: 0.28,
-            cavern: 0.48,
-            reverb_lowpass: 4200.0,
-        }
-    } else {
-        // Indoors / room: tight punchy reflection.
-        SoundEffects {
-            gain: 1.0,
-            direct: 1.0,
-            lowpass: 19_000.0,
-            highpass: 0.0,
-            room: 0.42,
-            hall: 0.14,
-            cavern: 0.0,
-            reverb_lowpass: 6500.0,
-        }
-    }
-}
-
-/// Checks whether the listener currently has a solid block ceiling within 16 blocks overhead.
-fn is_enclosed_above(host: &dyn ClientHost, pos: [f64; 3]) -> bool {
-    let Some(level) = host.local_player().and_then(|p| p.entity().level(host)) else {
-        return false;
-    };
-    let bx = pos[0].floor() as i32;
-    let by = pos[1].floor() as i32;
-    let bz = pos[2].floor() as i32;
-    for dy in 1..=16 {
-        if let Some(state) = level.block_state(host, [bx, by + dy, bz])
-            && let Some(name) = host.block_state_string(state)
-            && !name.starts_with("minecraft:air")
-            && !name.starts_with("minecraft:cave_air")
-            && !name.starts_with("minecraft:void_air")
-        {
-            return true;
-        }
-    }
-    false
-}
 
 /// Computes effective audible distance in blocks after applying a silencer's `distance_addend`.
 pub fn effective_sound_distance(base_distance: i32, silence_addend: i32) -> i32 {
@@ -293,13 +212,8 @@ impl SoundPlayManager {
             base_vol
         };
         let final_pitch = (pitch * entry_pitch).clamp(0.5, 2.0);
-        let effects = if let (Some(h), Some(pos)) = (host, position) {
-            shot_acoustics(sound_key, is_enclosed_above(h, pos), pos[1])
-        } else {
-            shot_acoustics(sound_key, false, 64.0)
-        };
         let build_play = |ev: &str, p: f32| {
-            let mut play = match position {
+            let play = match position {
                 Some(pos) => SoundPlay::at(ev, SoundSource::Players, pos),
                 None => {
                     let mut u = SoundPlay::ui(ev);
@@ -307,11 +221,7 @@ impl SoundPlayManager {
                     u
                 }
             };
-            play = play.with_volume(final_vol).with_pitch(p);
-            if effects.valid() {
-                play = play.with_effects(effects);
-            }
-            play
+            play.with_volume(final_vol).with_pitch(p)
         };
 
         if let Some(pcm) = assets.get_decoded_sound(&id) {
@@ -392,22 +302,6 @@ mod tests {
         mgr.stop_all(None);
         assert!(mgr.active_handles.is_empty());
         assert_eq!(mgr.interruptible_count(), 0);
-    }
-
-    #[test]
-    fn shot_acoustics_selects_valid_reverb_and_filter_profiles() {
-        let dry = shot_acoustics("reload_tactical", true, 30.0);
-        assert_eq!(dry, SoundEffects::NONE);
-        let outdoor = shot_acoustics("shoot", false, 70.0);
-        let indoor = shot_acoustics("shoot", true, 70.0);
-        let cave = shot_acoustics("shoot", true, 20.0);
-        let silenced = shot_acoustics("silence", true, 70.0);
-        for e in [dry, outdoor, indoor, cave, silenced] {
-            assert!(e.valid(), "invalid SoundEffects: {e:?}");
-        }
-        assert!(indoor.room > outdoor.room);
-        assert!(cave.cavern > indoor.cavern);
-        assert!(silenced.lowpass < outdoor.lowpass);
     }
 
     #[test]

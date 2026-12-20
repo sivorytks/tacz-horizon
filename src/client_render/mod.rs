@@ -8,7 +8,8 @@ pub mod bedrock_geo;
 pub mod camera;
 pub mod crosshair;
 pub mod display_data;
-pub mod dropped_item;
+// Requires Horizon c666da0+ (`EntityRenderState::item`); preserved on branch `port/c666da0`.
+// pub mod dropped_item;
 pub mod dynamics;
 pub mod first_person;
 pub mod attach_tip;

@@ -453,35 +453,20 @@ impl Hooks for TaczMod {
         });
     }
 
-    fn register_entity_renderers(
-        &self,
-        _cx: &RegistrationContext,
-        event: &mut mod_api::RegisterEntityRenderersEvent<'_>,
-    ) {
-        event.renderers.register(
-            "minecraft:item".into(),
-            Arc::new(crate::client_render::dropped_item::DroppedItemRenderer {
-                runtime: self.runtime.clone(),
-            }),
-        );
-    }
-
     fn register_render_pipelines(
         &self,
         _cx: &RegistrationContext,
         event: &mut RegisterRenderPipelinesEvent<'_>,
     ) {
-        for (id, blend, depth_read) in [
-            ("tacz:muzzle_flash", PipelineBlend::Additive, false),
-            ("tacz:muzzle_smoke", PipelineBlend::Translucent, true),
-            ("tacz:bullet_hole", PipelineBlend::Translucent, true),
+        for (id, blend) in [
+            ("tacz:muzzle_flash", PipelineBlend::Additive),
+            ("tacz:muzzle_smoke", PipelineBlend::Translucent),
+            ("tacz:bullet_hole", PipelineBlend::Translucent),
         ] {
             if let Ok(ident) = Identifier::parse(id) {
-                let mut pipe = RenderPipeline::new(ident.clone(), ident, blend, WorldDepth::Tested);
-                if depth_read {
-                    pipe = pipe.reads_scene_depth();
-                }
-                event.pipelines.push(pipe.optional());
+                event.pipelines.push(
+                    RenderPipeline::new(ident.clone(), ident, blend, WorldDepth::Tested).optional(),
+                );
             }
         }
     }

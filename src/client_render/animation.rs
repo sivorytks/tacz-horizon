@@ -350,6 +350,8 @@ fn sample_channel(ch: &AnimChannel, time_s: f32) -> [f32; 3] {
             let idx = kfs.partition_point(|k| k.time_s <= time_s).saturating_sub(1);
             let k1 = &kfs[idx];
             let k2 = &kfs[(idx + 1).min(last)];
+            let dt = (k2.time_s - k1.time_s).max(1e-6);
+            let alpha = ((time_s - k1.time_s) / dt).clamp(0.0, 1.0);
             if k1.lerp_mode == KeyframeLerpMode::Step {
                 // Match `Step.java:22-33`: switch to `k2.pre` at `alpha >= 1.0` when advancing.
                 return if alpha >= 1.0 && idx != last {
@@ -358,8 +360,6 @@ fn sample_channel(ch: &AnimChannel, time_s: f32) -> [f32; 3] {
                     k1.post
                 };
             }
-            let dt = (k2.time_s - k1.time_s).max(1e-6);
-            let alpha = ((time_s - k1.time_s) / dt).clamp(0.0, 1.0);
             if k1.lerp_mode == KeyframeLerpMode::CatmullRom
                 || k2.lerp_mode == KeyframeLerpMode::CatmullRom
             {
