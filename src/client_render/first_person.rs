@@ -3,8 +3,9 @@
 use mod_api::BlockEntityDrawContext;
 
 use super::anim_fsm::GunAnimationStateContext;
-use super::mounted::{Mounted, bone_override, mount_bone, scope_view};
+use super::animation::slerp_euler_zyx_deg;
 use super::bedrock_geo::{BakedBone, BakedGeoModel, BedrockUv, compute_face_uv, to_horizon_pos};
+use super::mounted::{Mounted, bone_override, mount_bone, scope_view};
 use super::sway::WeaponSwayOutput;
 use crate::gunpack::ResourceId;
 
@@ -187,15 +188,27 @@ pub(crate) fn should_skip_bone(
     name: &str,
     muzzle_flash_active: bool,
     ammo_count: u32,
-    is_reloading: bool,
+    show_additional_mag: bool,
+) -> bool {
+    should_skip_bone_with_chamber(name, muzzle_flash_active, ammo_count, ammo_count > 0, show_additional_mag)
+}
+
+pub(crate) fn should_skip_bone_with_chamber(
+    name: &str,
+    muzzle_flash_active: bool,
+    ammo_count: u32,
+    has_bullet_in_barrel: bool,
+    show_additional_mag: bool,
 ) -> bool {
     shell_bone_index(name).is_some()
         || is_any(name, HIDDEN_BONES)
         || (name.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("refit_"))
             && ends_with_ignore_case(name, "_view"))
         || (!muzzle_flash_active && name.eq_ignore_ascii_case("muzzle_flash"))
-        || (ammo_count == 0 && is_any(name, &["bullet_in_barrel", "bullet_in_mag", "bullet", "bullet2"]))
-        || (!is_reloading && name.eq_ignore_ascii_case("additional_magazine"))
+        || (!has_bullet_in_barrel && name.eq_ignore_ascii_case("bullet_in_barrel"))
+        || (ammo_count == 0
+            && is_any(name, &["bullet_in_mag", "bullet_chain", "bullet", "bullet2"]))
+        || (!show_additional_mag && name.eq_ignore_ascii_case("additional_magazine"))
 }
 
 /// Boosts packed block light during the ~55 ms muzzle flash window (1:1 with TaCZ
@@ -280,7 +293,13 @@ fn draw_bone_recursive(
     let bone = &model.bones[bone_idx];
     let skip = match bone_override(&bone.name, mounted) {
         Some(shown) => !shown,
-        None => should_skip_bone(&bone.name, muzzle_flash_active, ammo_count, show_additional_mag),
+        None => should_skip_bone_with_chamber(
+            &bone.name,
+            muzzle_flash_active,
+            ammo_count,
+            anim.env.bullet_in_barrel,
+            show_additional_mag,
+        ),
     };
     let attached = mounted
         .iter()
@@ -793,9 +812,9 @@ pub fn render_first_person_gun(
     };
 
     let hip_drop: f32 = mounted.iter().map(|m| m.hip_drop).sum();
-    let idle_pos = [idle_pos[0], idle_pos[1] + hip_drop, idle_pos[2]];
+    // Quaternion SLERP for view rotations (`MathUtil.applyMatrixLerp` in `FirstPersonRenderGunEvent.java:204,218-219`).
     let view_pos = lerp3(idle_pos, iron_pos, ads);
-    let view_rot = lerp3(idle_rot, iron_rot, ads);
+    let view_rot = slerp_euler_zyx_deg(idle_rot, iron_rot, ads);
     // The refit screen looks at the gun from the model's own cameras.
     let refit_w = refit.as_ref().map_or(0.0, |c| c.weight.clamp(0.0, 1.0));
     let (view_pos, view_rot) = match refit {
@@ -806,16 +825,18 @@ pub fn render_first_person_gun(
                 name.and_then(|n| find(&n)).or_else(|| find("refit_view")).unwrap_or((view_pos, view_rot))
             };
             let ((a_pos, a_rot), (b_pos, b_rot)) = (of(cam.from), of(cam.to));
-            let (pos, rot) = (lerp3(a_pos, b_pos, cam.progress), lerp3(a_rot, b_rot, cam.progress));
-            (lerp3(view_pos, pos, cam.weight), lerp3(view_rot, rot, cam.weight))
+            let (pos, rot) = (lerp3(a_pos, b_pos, cam.progress), slerp_euler_zyx_deg(a_rot, b_rot, cam.progress));
+            (lerp3(view_pos, pos, cam.weight), slerp_euler_zyx_deg(view_rot, rot, cam.weight))
         }
         None => (view_pos, view_rot),
     };
+    // Match `FirstPersonRenderGunEvent.java:220-221`: apply `hip_drop * (1 - ads)` AFTER refit lerp.
+    let view_pos = [view_pos[0], view_pos[1] + hip_drop * (1.0 - ads), view_pos[2]];
 
     let live_motion = 1.0 - refit_w;
+    // Match `AnimateGeoItemRenderer.java:131-165`: `camera` bone only binds rotation (never position).
     let cam_tf = anim.sample_bone("camera");
-    let cam_pos = to_horizon_pos(cam_tf.position).map(|v| v * live_motion);
-    let cam_rot_scale = ((1.0 - ads) + ads / ads_zoom.max(1.0).sqrt()).clamp(0.25, 1.0) * live_motion;
+    let cam_rot_scale = ((1.0 - ads) + ads / ads_zoom.max(1.0).sqrt()) * live_motion;
     let total_rot = [
         view_rot[0] + cam_tf.rotation[0] * cam_rot_scale,
         view_rot[1] + cam_tf.rotation[1] * cam_rot_scale,
@@ -891,12 +912,8 @@ pub fn render_first_person_gun(
         raw_draw.rotate_about([0.0, 0.0, 1.0], -total_rot[2], [0.0, 0.0, 0.0]);
     }
 
-    // Move model so `view_pos + cam_pos` sits at camera origin (0, 0, 0)
-    let origin_t = [
-        -view_pos[0] - cam_pos[0],
-        -view_pos[1] - cam_pos[1],
-        -view_pos[2] - cam_pos[2],
-    ];
+    // Move model so `view_pos` sits at camera origin (0, 0, 0) (`camera` bone is rotation-only).
+    let origin_t = [-view_pos[0], -view_pos[1], -view_pos[2]];
     root_m = root_m.mul(Mat::translation(origin_t));
     raw_draw.translate(origin_t);
 
@@ -906,8 +923,9 @@ pub fn render_first_person_gun(
     };
     let hand_sprite = arm_skin;
     let active_sprite = gun_sprite.unwrap_or("block/white_concrete");
-    let show_additional_mag =
-        (anim.is_reloading() || anim.is_inspecting()) && anim.has_bone_anim("additional_magazine");
+    // Match `BedrockGunModel.java:444`: `additional_magazine` visibility is driven by the
+    // animation channel itself, not gated to reload/inspect states.
+    let show_additional_mag = anim.has_bone_anim("additional_magazine");
 
     let mut tracked = TrackedDraw {
         draw: raw_draw,

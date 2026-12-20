@@ -96,7 +96,7 @@ pub fn bone_override(name: &str, mounted: &[Mounted]) -> Option<bool> {
         {
             return Some(true);
         }
-        if is("sight") || is("sight_illuminated") {
+        if is("sight") || is("sight_illuminated") || is("carry") {
             return Some(false);
         }
     }
@@ -130,11 +130,11 @@ pub fn bone_override(name: &str, mounted: &[Mounted]) -> Option<bool> {
 pub fn scope_view(gun: &BakedGeoModel, mounted: &[Mounted]) -> Option<([f32; 3], [f32; 3])> {
     let scope_m = mounted.iter().find(|m| m.kind == AttachmentType::Scope)?;
     let (scope, _) = scope_m.model.as_ref()?;
-    let at = gun
+    let scope_bone = gun
         .bones
         .iter()
-        .find(|b| b.name.eq_ignore_ascii_case("scope_pos"))
-        .map(|b| to_horizon_pos(b.pivot))?;
+        .find(|b| b.name.eq_ignore_ascii_case("scope_pos"))?;
+    let at = to_horizon_pos(scope_bone.pivot);
     let wanted = if scope_m.scope_view_index <= 1 {
         "scope_view".to_owned()
     } else {
@@ -147,13 +147,34 @@ pub fn scope_view(gun: &BakedGeoModel, mounted: &[Mounted]) -> Option<([f32; 3],
         .or_else(|| scope.scope_views.iter().find(|(n, _)| n == "scope_view"))
         .or_else(|| scope.scope_views.first())
         .map(|(_, v)| *v)?;
+    // Apply `scope_pos` bind rotation (intrinsic Z->Y->X matching BedrockPart) to the scope's
+    // local `scope_view` offset & rotation (`FirstPersonRenderGunEvent.getPositioningNodeInverse`).
+    let mut local = [view_pos[0], view_pos[1] + scope_m.adapter_y_offset, view_pos[2]];
+    let [bx, by, bz] = scope_bone.bind_rotation;
+    let rot_z = |v: [f32; 3], deg: f32| {
+        let (s, c) = deg.to_radians().sin_cos();
+        [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]]
+    };
+    let rot_y = |v: [f32; 3], deg: f32| {
+        let (s, c) = deg.to_radians().sin_cos();
+        [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c]
+    };
+    let rot_x = |v: [f32; 3], deg: f32| {
+        let (s, c) = deg.to_radians().sin_cos();
+        [v[0], v[1] * c - v[2] * s, v[1] * s + v[2] * c]
+    };
+    if bx.abs() > 1e-4 {
+        local = rot_x(local, -bx);
+    }
+    if by.abs() > 1e-4 {
+        local = rot_y(local, -by);
+    }
+    if bz.abs() > 1e-4 {
+        local = rot_z(local, bz);
+    }
     Some((
-        [
-            at[0] + view_pos[0],
-            at[1] + view_pos[1] + scope_m.adapter_y_offset,
-            at[2] + view_pos[2],
-        ],
-        view_rot,
+        [at[0] + local[0], at[1] + local[1], at[2] + local[2]],
+        [view_rot[0] + bx, view_rot[1] + by, view_rot[2] + bz],
     ))
 }
 
@@ -182,8 +203,9 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
         let parts = display_of(cr, store, &stack.attachment_id)
             .and_then(|d| {
                 let model = d.model.clone()?;
-                // Reflex sights flagged `scope` have square windows: no round glass on those.
-                let glass = d.scope && !model.path().contains("sight_");
+                // Use the display's `scope` flag directly (no filename heuristic); reflex sights
+                // without a `LENS_SHADE` quad still resolve `lens_shade = None` cleanly.
+                let glass = d.scope;
                 let view = d.views.get(stack.zoom_number as usize % d.views.len().max(1));
                 Some((model, d.texture.clone()?, view.copied(), glass))
             });
@@ -204,10 +226,15 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
             .and_then(|d| d.scope_lens.as_ref())
             .map(super::pip_scope::ScopeLensParams::from_config)
             .unwrap_or_default();
+        let scope_view_index = parts
+            .as_ref()
+            .and_then(|(_, _, view, _)| *view)
+            .unwrap_or(1)
+            .max(1);
         let lens_shade = if kind == AttachmentType::Scope {
             model
                 .as_ref()
-                .and_then(|(m, _)| super::pip_scope::find_active_lens_shade(m))
+                .and_then(|(m, _)| super::pip_scope::find_active_lens_shade_for_view(m, scope_view_index))
         } else {
             None
         };
@@ -256,11 +283,6 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
         } else {
             0.0
         };
-        let scope_view_index = parts
-            .as_ref()
-            .and_then(|(_, _, view, _)| *view)
-            .unwrap_or(1)
-            .max(1);
         out.push(Mounted {
             kind,
             level,
@@ -360,5 +382,65 @@ mod tests {
         assert!((slot_adapter_y_offset(Some("tacz:riser_rail_mid")) - 0.75 / 16.0).abs() < 1e-6);
         assert!((slot_adapter_y_offset(Some("tacz:riser_rail_unity")) - 0.85 / 16.0).abs() < 1e-6);
         assert!((slot_adapter_y_offset(Some("tacz:riser_rail_high")) - 1.825 / 16.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scope_view_applies_scope_pos_bind_rotation() {
+        let gun = BakedGeoModel {
+            identifier: "test:gun".to_owned(),
+            bones: vec![super::super::bedrock_geo::BakedBone {
+                name: "scope_pos".to_owned(),
+                parent_idx: None,
+                children: vec![],
+                pivot: [0.0, 16.0, 0.0],
+                bind_rotation: [0.0, 0.0, 90.0],
+                faces: vec![],
+                part: None,
+                part_aim: None,
+                bounds: Some(([0.0; 3], [0.0; 3])),
+            }],
+            root_bones: vec![0],
+            idle_view: None,
+            iron_view: None,
+            refit_views: vec![],
+            scope_views: vec![],
+            thirdperson_hand: None,
+            ground: None,
+            magazine_bone_idx: None,
+            center: Some([0.0; 3]),
+        };
+        let scope = Arc::new(BakedGeoModel {
+            identifier: "test:scope".to_owned(),
+            bones: vec![],
+            root_bones: vec![],
+            idle_view: None,
+            iron_view: None,
+            refit_views: vec![],
+            scope_views: vec![("scope_view".to_owned(), ([0.0, 1.0, 0.0], [1.0, 2.0, 3.0]))],
+            thirdperson_hand: None,
+            ground: None,
+            magazine_bone_idx: None,
+            center: Some([0.0; 3]),
+        });
+        let mounted = vec![Mounted {
+            kind: AttachmentType::Scope,
+            level: 0,
+            beam: None,
+            aim_fov: None,
+            hip_drop: 0.0,
+            thermal: false,
+            lens_shade: None,
+            lens_params: Default::default(),
+            reticle_data: None,
+            model: Some((scope, "tacz:test".to_owned())),
+            scope_view_index: 1,
+            adapter: None,
+            adapter_y_offset: 0.0,
+        }];
+        let (pos, rot) = scope_view(&gun, &mounted).expect("scope_view");
+        // Rotating [0, 1, 0] around +Z by 90 deg produces [-1, 0, 0].
+        assert!((pos[0] - (-1.0)).abs() < 1e-4, "pos={pos:?}");
+        assert!((pos[1] - 1.0).abs() < 1e-4, "pos={pos:?}");
+        assert!((rot[2] - 93.0).abs() < 1e-4, "rot={rot:?}");
     }
 }

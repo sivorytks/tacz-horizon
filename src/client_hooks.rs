@@ -682,10 +682,13 @@ impl TaczMod {
                         can_slide && !cr.is_aiming && on_ground && sprint_move && crouch_key;
                     cr.anim_fsm.env.crawl = is_crawling_client;
                     cr.anim_fsm.env.charging = charging_active;
+                    cr.anim_fsm.env.input_jumping = host.is_key_down("key.keyboard.space");
+                    cr.anim_fsm.env.real_now_ms = now_millis() as f64;
                 }
             }
             cr.ensure_remote_gun_uv_textures(host, &store, Some(player.entity().id()));
             cr.tick(Some(host), &store, now_millis());
+            let _shoot_interval_adj = std::mem::take(&mut cr.anim_fsm.shoot_interval_adjust_ms);
             // Apply real aim-moving camera recoil (1:1 with TaCZ `CameraSetupEvent.applyCameraRecoil`)
             // via `set_local_rotation` so both single-shot kick/recovery and sustained full-auto
             // climb move the actual player look angles smoothly without Distortion Effects scaling.
@@ -891,9 +894,15 @@ impl TaczMod {
         // `f1` (`cr.aim_progress`, linear) drives FOV, mouse sensitivity, recoil, and Lua.
         let ads = cr.ads_dynamics.value();
         let ads_linear = cr.aim_progress;
-        let kick = cr.recoil.visual_kick;
-        let pitch = cr.recoil.visual_pitch;
-        let sway = cr.sway.frame(event.render.partial, ads);
+        // Match `FirstPersonRenderGunEvent.java:279-288`: 300 ms `easeOutCubic` Perlin shoot sway
+        // & Y-rotation noise replace synthetic exponential kick/pitch decay.
+        let ([shoot_sx, shoot_sy], shoot_ry_deg) = cr.recoil.shoot_sway_offset(ads);
+        let kick = 0.0;
+        let pitch = 0.0;
+        let mut sway = cr.sway.frame(event.render.partial, ads);
+        sway.translation[0] += shoot_sx;
+        sway.translation[1] += shoot_sy;
+        sway.rotation_deg[1] += shoot_ry_deg;
         let gun_disp = cr.assets.resolve_gun_display(&store, &item.gun_id).cloned();
         let ads_zoom = item
             .attachments
@@ -1263,7 +1272,10 @@ impl TaczMod {
             cr.last_world_fov_deg = event.degrees;
         } else {
             crate::client_render::pip_scope::clear_camera_request();
-            event.degrees = compute_gun_fov(event.degrees, zoom, ads);
+            let target_fov = compute_gun_fov(event.degrees, zoom, ads);
+            let dt = cr.last_dt.clamp(0.001, 0.05);
+            let smoothed = cr.world_fov_dynamics.update(dt, target_fov);
+            event.degrees = if smoothed.is_finite() { smoothed.clamp(1.0, 179.0) } else { target_fov };
             cr.last_world_fov_deg = event.degrees;
         }
     }
@@ -1453,12 +1465,8 @@ impl TaczMod {
         let store = self.runtime.store.load_full();
         if let Ok(cr) = self.runtime.client_render.lock() {
             let ads = cr.ads_dynamics.value().clamp(0.0, 1.0);
-            let zoom = cr
-                .assets
-                .resolve_gun_display(&store, &item.gun_id)
-                .map(|d| d.iron_zoom)
-                .unwrap_or(1.2);
-            let ads_scale = ((1.0 - ads) + ads / zoom.max(1.0).sqrt()).clamp(0.25, 1.0);
+            let zoom = held_zoom(&cr, &store, &item);
+            let ads_scale = (1.0 - ads) + ads / zoom.max(1.0).sqrt();
             let cam_rot = cr.anim_fsm.sample_bone("camera").rotation;
             let (sub_dp, sub_dy) = cr.recoil.subtick_visual_offset();
             event.pitch = (event.pitch + sub_dp + cam_rot[0] * ads_scale).clamp(-90.0, 90.0);
@@ -1473,12 +1481,8 @@ impl TaczMod {
         let store = self.runtime.store.load_full();
         if let Ok(cr) = self.runtime.client_render.lock() {
             let ads = cr.ads_dynamics.value().clamp(0.0, 1.0);
-            let zoom = cr
-                .assets
-                .resolve_gun_display(&store, &item.gun_id)
-                .map(|d| d.iron_zoom)
-                .unwrap_or(1.2);
-            let ads_scale = ((1.0 - ads) + ads / zoom.max(1.0).sqrt()).clamp(0.25, 1.0);
+            let zoom = held_zoom(&cr, &store, &item);
+            let ads_scale = (1.0 - ads) + ads / zoom.max(1.0).sqrt();
             let cam_rot = cr.anim_fsm.sample_bone("camera").rotation;
             // TaCZ `CameraRotateListener` negates roll relative to Bedrock Z rotation.
             event.roll += -cam_rot[2] * ads_scale;

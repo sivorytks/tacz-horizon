@@ -171,6 +171,10 @@ pub struct ClientRenderState {
     pub recoil: RecoilController,
     pub sway: WeaponSwayController,
     pub ads_dynamics: SecondOrderDynamics,
+    /// `CameraSetupEvent.WORLD_FOV_DYNAMICS` (`(0.5, 1.2, 0.5) * TACZ_SPRING_RATE_SCALE`).
+    pub world_fov_dynamics: SecondOrderDynamics,
+    /// `CameraSetupEvent.ITEM_MODEL_FOV_DYNAMICS` (`(0.5, 1.2, 0.5) * TACZ_SPRING_RATE_SCALE`).
+    pub item_model_fov_dynamics: SecondOrderDynamics,
     /// Linear ADS progress (`f1` in `FirstPersonRenderGunEvent.java:118`), driving FOV/sens/Lua.
     /// `ads_dynamics` holds the smoothed spring output (`f2 = AIMING_DYNAMICS.update(f1)`),
     /// driving first-person gun transform, animation constraints, and sway.
@@ -298,6 +302,18 @@ impl Default for ClientRenderState {
                 camera::AIMING_DYNAMICS_PARAMS.1,
                 camera::AIMING_DYNAMICS_PARAMS.2,
                 0.0,
+            ),
+            world_fov_dynamics: SecondOrderDynamics::new(
+                camera::CAMERA_FOV_DYNAMICS_PARAMS.0 * TACZ_SPRING_RATE_SCALE,
+                camera::CAMERA_FOV_DYNAMICS_PARAMS.1,
+                camera::CAMERA_FOV_DYNAMICS_PARAMS.2,
+                70.0,
+            ),
+            item_model_fov_dynamics: SecondOrderDynamics::new(
+                camera::CAMERA_FOV_DYNAMICS_PARAMS.0 * TACZ_SPRING_RATE_SCALE,
+                camera::CAMERA_FOV_DYNAMICS_PARAMS.1,
+                camera::CAMERA_FOV_DYNAMICS_PARAMS.2,
+                70.0,
             ),
             aim_progress: 0.0,
             active_aim_time_s: 0.2,
@@ -495,10 +511,10 @@ impl ClientRenderState {
         use crate::gunpack::gun_data::FireMode;
         let env = &mut self.anim_fsm.env;
         env.fire_mode = match item.fire_mode {
-            FireMode::Auto => 1,
-            FireMode::Semi => 2,
-            FireMode::Burst => 3,
-            FireMode::Unknown => 0,
+            FireMode::Auto => 0,
+            FireMode::Semi => 1,
+            FireMode::Burst => 2,
+            FireMode::Unknown => 3,
         };
         env.ammo = item.ammo_count as i64;
         env.max_ammo = max_ammo as i64;
@@ -546,6 +562,18 @@ impl ClientRenderState {
         if let Some(gd) = store.get_gun_data(&item.gun_id) {
             self.anim_fsm.env.has_ammo_to_consume = gd.reload.infinite || has_reserve_ammo;
             self.anim_fsm.env.over_heat = gd.heat.is_some() && item.overheated;
+            self.anim_fsm.env.heat_progress = gd
+                .heat
+                .as_ref()
+                .filter(|h| h.max > 0.0)
+                .map_or(0.0, |h| (item.heat_amount / h.max).clamp(0.0, 1.0) as f64);
+            if let Some(cd) = gd.charging_for(item.fire_mode) {
+                self.anim_fsm.env.max_charge = cd.max_charge as f64;
+                self.anim_fsm.env.charge_threshold = cd.fire_threshold as f64;
+            } else {
+                self.anim_fsm.env.max_charge = 0.0;
+                self.anim_fsm.env.charge_threshold = 0.0;
+            }
             let cache = crate::gun_fsm::attachment_cache::AttachmentCacheProperty::recompute(
                 gd, item, store, None,
             )
@@ -599,6 +627,7 @@ impl ClientRenderState {
         env.input_left = a;
         env.input_right = d;
         env.on_ground = self.last_on_ground;
+        env.crouching = is_crouching;
         // Exact match to TaCZ `TickAnimationEvent.java:31-37`: driven by `input.getMoveVector()`,
         // NOT horizontal velocity (so abrupt W->S reversals crossfade smoothly without snapping to
         // idle, and airborne motion stays in run/walk so Lua blends into run_hold/idle).
@@ -692,6 +721,18 @@ impl ClientRenderState {
             camera::AIMING_DYNAMICS_PARAMS.1,
             camera::AIMING_DYNAMICS_PARAMS.2,
             0.0,
+        );
+        self.world_fov_dynamics = SecondOrderDynamics::new(
+            camera::CAMERA_FOV_DYNAMICS_PARAMS.0 * TACZ_SPRING_RATE_SCALE,
+            camera::CAMERA_FOV_DYNAMICS_PARAMS.1,
+            camera::CAMERA_FOV_DYNAMICS_PARAMS.2,
+            self.base_world_fov_deg.max(1.0),
+        );
+        self.item_model_fov_dynamics = SecondOrderDynamics::new(
+            camera::CAMERA_FOV_DYNAMICS_PARAMS.0 * TACZ_SPRING_RATE_SCALE,
+            camera::CAMERA_FOV_DYNAMICS_PARAMS.1,
+            camera::CAMERA_FOV_DYNAMICS_PARAMS.2,
+            70.0,
         );
         self.active_aim_time_s = 0.2;
         self.fx.clear();

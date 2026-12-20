@@ -181,12 +181,16 @@ pub fn refit_camera(open: bool, now_ms: i64) -> Option<RefitCamera> {
     };
     s.ticked_ms = now_ms;
     s.opening = (s.opening + if open { step } else { -step }).clamp(0.0, 1.0);
-    let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+    // Match `FirstPersonRenderGunEvent.java:211`: `Easing.easeOutCubic` for refit camera transition.
+    let ease_out_cubic = |t: f32| {
+        let u = 1.0 - t.clamp(0.0, 1.0);
+        1.0 - u * u * u
+    };
     (s.opening > 0.0).then(|| RefitCamera {
-        weight: smooth(s.opening),
+        weight: ease_out_cubic(s.opening),
         from: s.old_slot,
         to: s.slot,
-        progress: smooth(((now_ms - s.changed_ms) as f32 / TRANSFORM_MS).clamp(0.0, 1.0)),
+        progress: ease_out_cubic(((now_ms - s.changed_ms) as f32 / TRANSFORM_MS).clamp(0.0, 1.0)),
     })
 }
 

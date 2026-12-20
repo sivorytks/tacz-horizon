@@ -63,6 +63,8 @@ pub struct GunAnimationStateContext {
     sound_marks: HashMap<(i64, i64), (i64, f32)>,
     /// Indices of `context:popShellFrom` calls since the last drain.
     pub shell_events: Vec<i64>,
+    /// Accumulated `context:adjustClientShootInterval(alpha)` deltas (ms) since last drain.
+    pub shoot_interval_adjust_ms: f64,
     pub hide_crosshair: bool,
     pub reload_elapsed_s: f32,
     pub reload_feed_s: f32,
@@ -327,8 +329,10 @@ impl GunAnimationStateContext {
         bone_name: &str,
         ads_dampen: Option<f32>,
     ) -> BoneTransform {
+        // Match `AnimationController.java:131-133`: evaluate tracks strictly in index order,
+        // applying blending and non-blending writes immediately so a later non-blending track
+        // overrides an earlier blending track on shared channels.
         let mut result = BoneTransform::default();
-        let mut add = BoneTransform::default();
         let blend_scale = ads_dampen.map(|ads| 1.0 - ads.clamp(0.0, 1.0) * 0.92);
         let use_indexed = bone_idx.is_some() && self.active_compiled.len() == self.tracks.len();
 
@@ -413,17 +417,17 @@ impl GunAnimationStateContext {
                 };
                 if let Some(p) = eff.position {
                     for i in 0..3 {
-                        add.position[i] += p[i] * weight;
+                        result.position[i] += p[i] * weight;
                     }
                 }
                 if let Some(r) = eff.rotation {
                     for i in 0..3 {
-                        add.rotation[i] += r[i] * weight;
+                        result.rotation[i] += r[i] * weight;
                     }
                 }
                 if let Some(s) = eff.scale {
                     for i in 0..3 {
-                        add.scale[i] *= 1.0 + (s[i] - 1.0) * weight;
+                        result.scale[i] *= 1.0 + (s[i] - 1.0) * weight;
                     }
                 }
             } else {
@@ -437,11 +441,6 @@ impl GunAnimationStateContext {
                     result.scale = s;
                 }
             }
-        }
-        for i in 0..3 {
-            result.position[i] += add.position[i];
-            result.rotation[i] += add.rotation[i];
-            result.scale[i] *= add.scale[i];
         }
         result
     }
@@ -837,6 +836,7 @@ impl GunAnimationStateContext {
                     self.tracks = out.tracks;
                     self.refresh_active_compiled();
                     self.shell_events.extend(out.shells);
+                    self.shoot_interval_adjust_ms += out.shoot_interval_adjust_ms;
                     self.hide_crosshair = out.hide_crosshair;
                     self.sm_derive_state();
                     return self.sm_collect_sounds();
@@ -1207,6 +1207,41 @@ mod tests {
         }
         assert!((f1 - 0.75).abs() < 1e-5);
         assert!(f2 > 0.0 && f2 < 1.0, "expected f2 in (0,1), got {f2}");
+    }
+
+    #[test]
+    fn later_non_blending_track_overrides_earlier_blending_track() {
+        let anims = parse_bedrock_animations(
+            r#"{
+                "format_version": "1.8.0",
+                "animations": {
+                    "blend_bump": { "loop": true, "bones": { "root": { "position": [0, 5, 0] } } },
+                    "main_override": { "loop": true, "bones": { "root": { "position": [0, 2, 0] } } }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut fsm = GunAnimationStateContext::default();
+        fsm.set_clips(anims, None);
+        let mk = |idx: i64, name: &str, blending: bool| TrackOut {
+            line: 0,
+            idx,
+            serial: idx + 1,
+            name: name.to_owned(),
+            time: 0.0,
+            length: 1.0,
+            blending,
+            looping: true,
+            trans_t: 0.0,
+            trans_dur: 0.0,
+            prev_name: String::new(),
+            prev_time: 0.0,
+            prev_skip_recover: false,
+        };
+        fsm.tracks = vec![mk(0, "blend_bump", true), mk(1, "main_override", false)];
+        assert!((fsm.sm_sample_bone("root").position[1] - 2.0).abs() < 1e-4);
+        fsm.tracks = vec![mk(0, "main_override", false), mk(1, "blend_bump", true)];
+        assert!((fsm.sm_sample_bone("root").position[1] - 7.0).abs() < 1e-4);
     }
 }
 

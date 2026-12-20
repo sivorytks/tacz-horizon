@@ -45,6 +45,7 @@ struct Shared {
     tracks: Vec<TrackOut>,
     shells: Vec<i64>,
     hide_crosshair: bool,
+    shoot_interval_adjust_ms: f64,
 }
 
 /// Inputs the scripts query through `context:*` (pushed every frame).
@@ -61,18 +62,25 @@ pub struct SmEnv {
     pub aim_progress: f64,
     pub put_away_time: f64,
     pub now_ms: f64,
+    pub real_now_ms: f64,
     pub last_shoot_ms: f64,
     pub shoot_interval_ms: f64,
     pub shoot_cooldown_ms: f64,
     pub on_ground: bool,
+    pub crouching: bool,
     pub input_up: bool,
     pub input_down: bool,
     pub input_left: bool,
     pub input_right: bool,
+    pub input_jumping: bool,
     pub walk_dist: f64,
     pub slide: bool,
     pub charging: bool,
+    pub charge_progress: f64,
+    pub max_charge: f64,
+    pub charge_threshold: f64,
     pub over_heat: bool,
+    pub heat_progress: f64,
     pub reload_state: i64,
     pub attachments: Vec<(String, String)>,
 }
@@ -84,6 +92,8 @@ pub struct SmOutput {
     /// Indices passed to `context:popShellFrom`.
     pub shells: Vec<i64>,
     pub hide_crosshair: bool,
+    /// Sum of `context:adjustClientShootInterval(delta)` calls during this step.
+    pub shoot_interval_adjust_ms: f64,
 }
 
 /// Pre-interned `__env` field keys so `set_env` never calls `ctx.intern(...)` per frame.
@@ -100,18 +110,25 @@ struct EnvKeys {
     aim_progress: StashedString,
     put_away_time: StashedString,
     now_ms: StashedString,
+    real_now_ms: StashedString,
     last_shoot_ms: StashedString,
     shoot_interval_ms: StashedString,
     shoot_cooldown_ms: StashedString,
     on_ground: StashedString,
+    crouching: StashedString,
     input_up: StashedString,
     input_down: StashedString,
     input_left: StashedString,
     input_right: StashedString,
+    input_jumping: StashedString,
     walk_dist: StashedString,
     slide: StashedString,
     charging: StashedString,
+    charge_progress: StashedString,
+    max_charge: StashedString,
+    charge_threshold: StashedString,
     over_heat: StashedString,
+    heat_progress: StashedString,
     reload_state: StashedString,
     attachments: StashedString,
 }
@@ -132,18 +149,25 @@ impl EnvKeys {
             aim_progress: s(b"aim_progress"),
             put_away_time: s(b"put_away_time"),
             now_ms: s(b"now_ms"),
+            real_now_ms: s(b"real_now_ms"),
             last_shoot_ms: s(b"last_shoot_ms"),
             shoot_interval_ms: s(b"shoot_interval_ms"),
             shoot_cooldown_ms: s(b"shoot_cooldown_ms"),
             on_ground: s(b"on_ground"),
+            crouching: s(b"crouching"),
             input_up: s(b"input_up"),
             input_down: s(b"input_down"),
             input_left: s(b"input_left"),
             input_right: s(b"input_right"),
+            input_jumping: s(b"input_jumping"),
             walk_dist: s(b"walk_dist"),
             slide: s(b"slide"),
             charging: s(b"charging"),
+            charge_progress: s(b"charge_progress"),
+            max_charge: s(b"max_charge"),
+            charge_threshold: s(b"charge_threshold"),
             over_heat: s(b"over_heat"),
+            heat_progress: s(b"heat_progress"),
             reload_state: s(b"reload_state"),
             attachments: s(b"attachments"),
         }
@@ -323,10 +347,12 @@ impl AnimSm {
                             _ => String::new(),
                         };
                         let a = stack.get(1).to_integer().unwrap_or(0);
+                        let f = stack.get(1).to_number().unwrap_or(0.0);
                         let mut g = sh_ev.borrow_mut();
                         match kind.as_str() {
                             "shell" => g.shells.push(a),
                             "hide_crosshair" => g.hide_crosshair = a != 0,
+                            "adjust_shoot_interval" => g.shoot_interval_adjust_ms += f,
                             _ => {}
                         }
                         stack.clear();
@@ -433,18 +459,25 @@ impl AnimSm {
             set!(aim_progress, Value::Number(env.aim_progress));
             set!(put_away_time, Value::Number(env.put_away_time));
             set!(now_ms, Value::Number(env.now_ms));
+            set!(real_now_ms, Value::Number(env.real_now_ms));
             set!(last_shoot_ms, Value::Number(env.last_shoot_ms));
             set!(shoot_interval_ms, Value::Number(env.shoot_interval_ms));
             set!(shoot_cooldown_ms, Value::Number(env.shoot_cooldown_ms));
             set!(on_ground, Value::Boolean(env.on_ground));
+            set!(crouching, Value::Boolean(env.crouching));
             set!(input_up, Value::Boolean(env.input_up));
             set!(input_down, Value::Boolean(env.input_down));
             set!(input_left, Value::Boolean(env.input_left));
             set!(input_right, Value::Boolean(env.input_right));
+            set!(input_jumping, Value::Boolean(env.input_jumping));
             set!(walk_dist, Value::Number(env.walk_dist));
             set!(slide, Value::Boolean(env.slide));
             set!(charging, Value::Boolean(env.charging));
+            set!(charge_progress, Value::Number(env.charge_progress));
+            set!(max_charge, Value::Number(env.max_charge));
+            set!(charge_threshold, Value::Number(env.charge_threshold));
             set!(over_heat, Value::Boolean(env.over_heat));
+            set!(heat_progress, Value::Number(env.heat_progress));
             set!(reload_state, Value::Integer(env.reload_state));
             if attachments_changed {
                 let att = Table::new(&ctx);
@@ -466,6 +499,7 @@ impl AnimSm {
             tracks: std::mem::take(&mut g.tracks),
             shells: std::mem::take(&mut g.shells),
             hide_crosshair: g.hide_crosshair,
+            shoot_interval_adjust_ms: std::mem::take(&mut g.shoot_interval_adjust_ms),
         })
     }
 }

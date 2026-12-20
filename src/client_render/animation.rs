@@ -20,6 +20,8 @@ pub enum KeyframeLerpMode {
     Linear,
     CatmullRom,
     Step,
+    SphericalLinear,
+    SphericalSquad,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,6 +95,8 @@ fn parse_lerp_mode(kf_obj: &serde_json::Map<String, Value>) -> KeyframeLerpMode 
     match kf_obj.get("lerp_mode").and_then(|m| m.as_str()) {
         Some("catmullrom") => KeyframeLerpMode::CatmullRom,
         Some("step") => KeyframeLerpMode::Step,
+        Some("spherical_linear") => KeyframeLerpMode::SphericalLinear,
+        Some("spherical_squad") => KeyframeLerpMode::SphericalSquad,
         _ => KeyframeLerpMode::Linear,
     }
 }
@@ -182,6 +186,8 @@ pub fn parse_bedrock_animations(json_text: &str) -> Result<BedrockAnimationFile,
                 if let Ok(t) = time_str.parse::<f32>()
                     && let Some(effect) = val.get("effect").and_then(|e| e.as_str())
                 {
+                    // Match `ObjectAnimation.java:68-74`: sound channel extends `maxEndTimeS`.
+                    max_time = max_time.max(t);
                     sound_effects.push((t, effect.to_owned()));
                 }
             }
@@ -192,7 +198,7 @@ pub fn parse_bedrock_animations(json_text: &str) -> Result<BedrockAnimationFile,
             name.clone(),
             BedrockAnimation {
                 loop_mode,
-                animation_length: max_time.max(0.01),
+                animation_length: max_time.max(0.0),
                 bones,
                 sound_effects,
             },
@@ -250,6 +256,108 @@ fn quat_to_euler_zyx_deg(q: [f32; 4]) -> [f32; 3] {
     [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]
 }
 
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+    ]
+}
+
+fn quat_conj(q: [f32; 4]) -> [f32; 4] {
+    [q[0], -q[1], -q[2], -q[3]]
+}
+
+fn quat_log(q: [f32; 4]) -> [f32; 4] {
+    let v_len = (q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    let theta = v_len.atan2(q[0]);
+    let s = if v_len > 5.0e-4 { theta / v_len } else { 1.0 };
+    [0.0, q[1] * s, q[2] * s, q[3] * s]
+}
+
+fn quat_exp(q: [f32; 4]) -> [f32; 4] {
+    let v_len = (q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    let cw = v_len.cos();
+    let s = if cw < 0.9995 && v_len > 1e-9 {
+        v_len.sin() / v_len
+    } else {
+        1.0
+    };
+    [cw, q[1] * s, q[2] * s, q[3] * s]
+}
+
+fn slerp_quat(q1: [f32; 4], mut q2: [f32; 4], t: f32) -> [f32; 4] {
+    let mut dot = q1[0] * q2[0] + q1[1] * q2[1] + q1[2] * q2[2] + q1[3] * q2[3];
+    if dot < 0.0 {
+        dot = -dot;
+        q2 = [-q2[0], -q2[1], -q2[2], -q2[3]];
+    }
+    let dot = dot.clamp(0.0, 1.0);
+    // Match `SLerp.java:37` / `ObjectAnimationRunner.java:423`: `1.0 - dot <= 1e-6`.
+    let raw = if 1.0 - dot <= 1e-6 {
+        [
+            q1[0] + (q2[0] - q1[0]) * t,
+            q1[1] + (q2[1] - q1[1]) * t,
+            q1[2] + (q2[2] - q1[2]) * t,
+            q1[3] + (q2[3] - q1[3]) * t,
+        ]
+    } else {
+        let theta = dot.acos();
+        let sin_theta = theta.sin().max(1e-9);
+        let w1 = ((1.0 - t) * theta).sin() / sin_theta;
+        let w2 = (t * theta).sin() / sin_theta;
+        [
+            q1[0] * w1 + q2[0] * w2,
+            q1[1] * w1 + q2[1] * w2,
+            q1[2] * w1 + q2[2] * w2,
+            q1[3] * w1 + q2[3] * w2,
+        ]
+    };
+    let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2] + raw[3] * raw[3])
+        .sqrt()
+        .max(1e-9);
+    [raw[0] / len, raw[1] / len, raw[2] / len, raw[3] / len]
+}
+
+fn squad_intermediate(mut q0: [f32; 4], q1: [f32; 4], mut q2: [f32; 4]) -> [f32; 4] {
+    if q1[0] * q0[0] + q1[1] * q0[1] + q1[2] * q0[2] + q1[3] * q0[3] < 0.0 {
+        q0 = [-q0[0], -q0[1], -q0[2], -q0[3]];
+    }
+    if q1[0] * q2[0] + q1[1] * q2[1] + q1[2] * q2[2] + q1[3] * q2[3] < 0.0 {
+        q2 = [-q2[0], -q2[1], -q2[2], -q2[3]];
+    }
+    let l1 = quat_log(quat_mul(quat_conj(q0), q1));
+    let l2 = quat_log(quat_mul(quat_conj(q1), q2));
+    let sum = [
+        (l1[0] - l2[0]) * 0.25,
+        (l1[1] - l2[1]) * 0.25,
+        (l1[2] - l2[2]) * 0.25,
+        (l1[3] - l2[3]) * 0.25,
+    ];
+    quat_mul(q1, quat_exp(sum))
+}
+
+/// Spherical quadrangle interpolation (SQUAD) between intrinsic Z-Y-X Bedrock Euler triples,
+/// matching `CustomInterpolator.java:121-192`.
+pub(crate) fn squad_euler_zyx_deg(
+    a0: [f32; 3],
+    a1: [f32; 3],
+    a2: [f32; 3],
+    a3: [f32; 3],
+    t: f32,
+) -> [f32; 3] {
+    let q0 = euler_zyx_deg_to_quat(a0);
+    let q1 = euler_zyx_deg_to_quat(a1);
+    let q2 = euler_zyx_deg_to_quat(a2);
+    let q3 = euler_zyx_deg_to_quat(a3);
+    let s1 = squad_intermediate(q0, q1, q2);
+    let s2 = squad_intermediate(q1, q2, q3);
+    let p = slerp_quat(q1, q2, t);
+    let c = slerp_quat(s1, s2, t);
+    quat_to_euler_zyx_deg(slerp_quat(p, c, 2.0 * t * (1.0 - t)))
+}
+
 /// Spherical linear interpolation (SLERP) between two intrinsic Z-Y-X Bedrock Euler angle triples
 /// (in degrees), taking the shortest rotational hemisphere.
 pub(crate) fn slerp_euler_zyx_deg(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -261,42 +369,8 @@ pub(crate) fn slerp_euler_zyx_deg(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] 
         return b;
     }
     let q1 = euler_zyx_deg_to_quat(a);
-    let mut q2 = euler_zyx_deg_to_quat(b);
-    let mut dot = q1[0] * q2[0] + q1[1] * q2[1] + q1[2] * q2[2] + q1[3] * q2[3];
-    if dot < 0.0 {
-        dot = -dot;
-        q2 = [-q2[0], -q2[1], -q2[2], -q2[3]];
-    }
-    let dot = dot.clamp(0.0, 1.0);
-    // Match `SLerp.java:37` / `ObjectAnimationRunner.java:423`: `1.0 - dot <= 1e-6`.
-    let q = if 1.0 - dot <= 1e-6 {
-        let raw = [
-            q1[0] + (q2[0] - q1[0]) * t,
-            q1[1] + (q2[1] - q1[1]) * t,
-            q1[2] + (q2[2] - q1[2]) * t,
-            q1[3] + (q2[3] - q1[3]) * t,
-        ];
-        let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2] + raw[3] * raw[3])
-            .sqrt()
-            .max(1e-9);
-        [raw[0] / len, raw[1] / len, raw[2] / len, raw[3] / len]
-    } else {
-        let theta = dot.acos();
-        let sin_theta = theta.sin().max(1e-9);
-        let w1 = ((1.0 - t) * theta).sin() / sin_theta;
-        let w2 = (t * theta).sin() / sin_theta;
-        let raw = [
-            q1[0] * w1 + q2[0] * w2,
-            q1[1] * w1 + q2[1] * w2,
-            q1[2] * w1 + q2[2] * w2,
-            q1[3] * w1 + q2[3] * w2,
-        ];
-        let len = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2] + raw[3] * raw[3])
-            .sqrt()
-            .max(1e-9);
-        [raw[0] / len, raw[1] / len, raw[2] / len, raw[3] / len]
-    };
-    quat_to_euler_zyx_deg(q)
+    let q2 = euler_zyx_deg_to_quat(b);
+    quat_to_euler_zyx_deg(slerp_quat(q1, q2, t))
 }
 
 pub(crate) fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
@@ -341,7 +415,8 @@ fn sample_channel(ch: &AnimChannel, time_s: f32) -> [f32; 3] {
                 return [0.0; 3];
             }
             if time_s < kfs[0].time_s {
-                return kfs[0].pre;
+                // Match `ObjectAnimationChannel.computeAlpha -> 0` + `Linear.interpolate(0, 1, 0)` (`post`).
+                return kfs[0].post;
             }
             let last = kfs.len() - 1;
             if time_s >= kfs[last].time_s {
@@ -360,12 +435,23 @@ fn sample_channel(ch: &AnimChannel, time_s: f32) -> [f32; 3] {
                     k1.post
                 };
             }
-            if k1.lerp_mode == KeyframeLerpMode::CatmullRom
+            if k1.lerp_mode == KeyframeLerpMode::SphericalLinear
+                && k2.lerp_mode == KeyframeLerpMode::SphericalLinear
+            {
+                slerp_euler_zyx_deg(k1.post, k2.pre, alpha)
+            } else if k1.lerp_mode == KeyframeLerpMode::SphericalSquad
+                || k2.lerp_mode == KeyframeLerpMode::SphericalSquad
+            {
+                let k0 = &kfs[idx.saturating_sub(1)];
+                let k3 = &kfs[(idx + 2).min(last)];
+                squad_euler_zyx_deg(k0.post, k1.pre, k2.pre, k3.pre, alpha)
+            } else if k1.lerp_mode == KeyframeLerpMode::CatmullRom
                 || k2.lerp_mode == KeyframeLerpMode::CatmullRom
             {
                 let k0 = &kfs[idx.saturating_sub(1)];
                 let k3 = &kfs[(idx + 2).min(last)];
-                catmull_rom3(k0.post, k1.post, k2.pre, k3.pre, alpha)
+                // Match `CustomInterpolator.java:92-95`: `(k0.post, k1.pre, k2.pre, k3.pre)`.
+                catmull_rom3(k0.post, k1.pre, k2.pre, k3.pre, alpha)
             } else {
                 lerp3(k1.post, k2.pre, alpha)
             }
@@ -467,20 +553,26 @@ impl ObjectAnimationRunner {
         let Some(anim) = &self.current else {
             return sounds;
         };
+        let mut in_transition = false;
         if self.transition_duration_s > 0.0 {
             self.transition_elapsed_s =
                 (self.transition_elapsed_s + dt_s.max(0.0)).min(self.transition_duration_s);
             if self.transition_elapsed_s >= self.transition_duration_s {
                 self.prev_pose.clear();
                 self.prev_skip_recover = false;
+            } else {
+                in_transition = true;
             }
         }
         let prev_t = self.last_sound_check_s;
         self.elapsed_s += dt_s.max(0.0);
 
-        for (t, effect) in &anim.sound_effects {
-            if *t > prev_t && *t <= self.elapsed_s {
-                sounds.push(effect.clone());
+        // Match `ObjectAnimationRunner.java:254-267`: sound effects pause during transitions.
+        if !in_transition {
+            for (t, effect) in &anim.sound_effects {
+                if *t > prev_t && *t <= self.elapsed_s {
+                    sounds.push(effect.clone());
+                }
             }
         }
         self.last_sound_check_s = self.elapsed_s;
@@ -488,7 +580,11 @@ impl ObjectAnimationRunner {
         if self.elapsed_s >= anim.animation_length {
             match anim.loop_mode {
                 AnimLoopMode::Loop => {
-                    self.elapsed_s %= anim.animation_length.max(0.01);
+                    if anim.animation_length > 0.0 {
+                        self.elapsed_s %= anim.animation_length;
+                    } else {
+                        self.elapsed_s = 0.0;
+                    }
                     self.last_sound_check_s = -1e-4;
                 }
                 AnimLoopMode::HoldOnLastFrame | AnimLoopMode::Once => {
@@ -520,14 +616,29 @@ impl ObjectAnimationRunner {
         if !self.prev_pose.is_empty()
             && self.transition_duration_s > 0.0
             && self.transition_elapsed_s < self.transition_duration_s
-            && !(self.prev_skip_recover && !cur.bones.contains_key(bone_name))
         {
             let alpha = ease_out_quartic(self.transition_elapsed_s / self.transition_duration_s);
             let prev_tf = self.prev_pose.get(bone_name).copied().unwrap_or_default();
+            let cur_tl = cur.bones.get(bone_name);
+            let has_pos = cur_tl.is_some_and(|t| t.position.is_some());
+            let has_rot = cur_tl.is_some_and(|t| t.rotation.is_some());
+            let has_scale = cur_tl.is_some_and(|t| t.scale.is_some());
             return BoneTransform {
-                position: lerp3(prev_tf.position, cur_tf.position, alpha),
-                rotation: slerp_euler_zyx_deg(prev_tf.rotation, cur_tf.rotation, alpha),
-                scale: lerp3(prev_tf.scale, cur_tf.scale, alpha),
+                position: if self.prev_skip_recover && !has_pos {
+                    cur_tf.position
+                } else {
+                    lerp3(prev_tf.position, cur_tf.position, alpha)
+                },
+                rotation: if self.prev_skip_recover && !has_rot {
+                    cur_tf.rotation
+                } else {
+                    slerp_euler_zyx_deg(prev_tf.rotation, cur_tf.rotation, alpha)
+                },
+                scale: if self.prev_skip_recover && !has_scale {
+                    cur_tf.scale
+                } else {
+                    lerp3(prev_tf.scale, cur_tf.scale, alpha)
+                },
             };
         }
         cur_tf
@@ -653,7 +764,8 @@ mod tests {
         }"#;
         let file = parse_bedrock_animations(src).unwrap();
         let anim = &file.animations["toggle"];
-        assert_eq!(sample_anim_bone(anim, "bullet_in_barrel", 0.5).scale, [0.0, 0.0, 0.0]);
+        // Match `ObjectAnimationChannel.computeAlpha -> 0.0` + `Linear.interpolate(0, 0, 0)` (`post`).
+        assert_eq!(sample_anim_bone(anim, "bullet_in_barrel", 0.5).scale, [1.0, 1.0, 1.0]);
         assert_eq!(sample_anim_bone(anim, "bullet_in_barrel", 2.0).scale, [1.0, 1.0, 1.0]);
         assert_eq!(sample_anim_bone(anim, "bullet_in_barrel", 2.4).scale, [1.0, 1.0, 1.0]);
 
@@ -724,5 +836,66 @@ mod tests {
         // `magazine` IS in `loop_clip` -> still cross-fades cleanly.
         let mag_y = runner.sample_bone("magazine").position[1];
         assert!(mag_y < 0.0 && mag_y > -2.0, "expected cross-fade, got {mag_y}");
+    }
+
+    #[test]
+    fn batch_c_interpolation_length_sound_pause_and_squad() {
+        let src = r#"{
+            "format_version": "1.8.0",
+            "animations": {
+                "pre_post_test": {
+                    "bones": {
+                        "bolt": {
+                            "position": {
+                                "0.2": { "pre": [1, 0, 0], "post": [5, 0, 0] },
+                                "0.6": { "pre": [9, 0, 0], "post": [9, 0, 0] }
+                            }
+                        }
+                    },
+                    "sound_effects": {
+                        "0.85": { "effect": "tacz:test_tail" }
+                    }
+                },
+                "rot_slerp_squad": {
+                    "animation_length": 1.0,
+                    "bones": {
+                        "a": {
+                            "rotation": {
+                                "0.0": { "post": [0, 0, 0], "lerp_mode": "spherical_linear" },
+                                "1.0": { "post": [0, 90, 0], "lerp_mode": "spherical_linear" }
+                            }
+                        },
+                        "b": {
+                            "rotation": {
+                                "0.0": { "post": [0, 0, 0], "lerp_mode": "spherical_squad" },
+                                "0.5": { "post": [0, 45, 0], "lerp_mode": "spherical_squad" },
+                                "1.0": { "post": [0, 90, 0], "lerp_mode": "spherical_squad" }
+                            }
+                        }
+                    }
+                },
+                "empty_zero": {
+                    "bones": {}
+                }
+            }
+        }"#;
+        let file = parse_bedrock_animations(src).unwrap();
+        let a1 = &file.animations["pre_post_test"];
+        // sound_effects at 0.85 extends animation_length past 0.6.
+        assert!((a1.animation_length - 0.85).abs() < 1e-5, "got {}", a1.animation_length);
+        // empty clip is no longer forced to 0.01.
+        assert_eq!(file.animations["empty_zero"].animation_length, 0.0);
+        // t < kfs[0].time_s returns post (5.0), matching ObjectAnimationChannel + Linear.
+        assert!((sample_anim_bone(a1, "bolt", 0.0).position[0] - 5.0).abs() < 1e-5);
+        // spherical_linear and spherical_squad produce smooth midpoints.
+        let r = &file.animations["rot_slerp_squad"];
+        assert!((sample_anim_bone(r, "a", 0.5).rotation[1] - 45.0).abs() < 1e-3);
+        let sq = sample_anim_bone(r, "b", 0.25).rotation[1];
+        assert!(sq > 10.0 && sq < 35.0, "expected smooth squad midpoint, got {sq}");
+        // Fallback runner pauses sound_effects while transitioning.
+        let mut runner = ObjectAnimationRunner::default();
+        runner.play("rot_slerp_squad", r.clone(), 0.0);
+        runner.play("pre_post_test", a1.clone(), 1.0);
+        assert!(runner.advance(0.9).is_empty(), "sound must stay paused during blend");
     }
 }

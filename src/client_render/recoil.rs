@@ -3,6 +3,81 @@
 
 use crate::gunpack::gun_data::{GunData, RecoilKeyFrame};
 
+use super::camera::ease_in_expo;
+
+/// TaCZ `PerlinNoise.java` 1D smoothstep-interpolated noise generator for shoot sway & Y-rotation.
+#[derive(Clone, Copy, Debug)]
+pub struct PerlinNoise {
+    range_down: f32,
+    range_up: f32,
+    period_ms: i64,
+    prev_num: f32,
+    num: f32,
+    prev_time_ms: i64,
+    rng_state: u64,
+}
+
+impl PerlinNoise {
+    pub fn new(range_down: f32, range_up: f32, period_ms: i64, seed: u64) -> Self {
+        let mut s = Self {
+            range_down,
+            range_up,
+            period_ms: period_ms.max(1),
+            prev_num: 0.0,
+            num: 0.0,
+            prev_time_ms: 0,
+            rng_state: seed.max(1),
+        };
+        s.prev_num = s.next_sample();
+        s.num = s.next_sample();
+        s
+    }
+
+    fn next_sample(&mut self) -> f32 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        let u = ((x >> 40) as f32) / ((1u64 << 24) as f32);
+        u * (self.range_up - self.range_down) + self.range_down
+    }
+
+    pub fn value_at(&mut self, now_ms: i64) -> f32 {
+        if now_ms < self.prev_time_ms {
+            self.prev_time_ms = now_ms;
+            self.prev_num = self.num;
+            self.num = self.next_sample();
+        }
+        let elapsed = now_ms - self.prev_time_ms;
+        let periods = elapsed / self.period_ms;
+        let rem = elapsed % self.period_ms;
+        self.prev_time_ms += periods * self.period_ms;
+        let x = rem as f64 / self.period_ms as f64;
+        let d0 = 3.0 * x * x - 2.0 * x * x * x;
+        if periods == 1 {
+            self.prev_num = self.num;
+            self.num = self.next_sample();
+        } else if periods > 1 {
+            self.prev_num = self.next_sample();
+            self.num = self.next_sample();
+        }
+        (self.prev_num as f64 * (1.0 - d0) + self.num as f64 * d0) as f32
+    }
+}
+
+/// `FirstPersonRenderGunEvent.SHOOT_ANIMATION_TIME = 0.3f` (300 ms).
+pub const SHOOT_SWAY_DURATION_MS: f32 = 300.0;
+/// `FirstPersonRenderGunEvent.SHOOT_Y_SWAY = -0.1f` -> `+0.1 / 16 = +0.00625` blocks.
+pub const SHOOT_Y_SWAY_BLOCKS: f32 = 0.00625;
+
+/// `FirstPersonRenderGunEvent.java:283` uses `Easing.easeOutCubic(x)` (`1 - (1 - x)^3`).
+#[inline]
+pub fn ease_out_cubic_shoot(x: f32) -> f32 {
+    let u = 1.0 - x.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
 /// TaCZ shifts all JSON recoil keyframes by +30 ms (`+0.03s`) after prepending `(0.0, 0.0)`.
 const RECOIL_LEAD_IN_S: f32 = 0.03;
 
@@ -170,6 +245,11 @@ pub struct RecoilController {
     pub current_pitch_offset: f32,
     /// Current camera yaw recoil offset in degrees.
     pub current_yaw_offset: f32,
+    /// Elapsed ms since last shot for TaCZ `FirstPersonRenderGunEvent.applyShootSwayAndRotation`.
+    shoot_sway_elapsed_ms: f32,
+    shoot_x_noise: PerlinNoise,
+    shoot_y_rot_noise: PerlinNoise,
+    shoot_noise_clock_ms: i64,
     rng_state: u64,
 }
 
@@ -183,6 +263,10 @@ impl Default for RecoilController {
             visual_pitch: 0.0,
             current_pitch_offset: 0.0,
             current_yaw_offset: 0.0,
+            shoot_sway_elapsed_ms: SHOOT_SWAY_DURATION_MS + 1.0,
+            shoot_x_noise: PerlinNoise::new(-0.2, 0.2, 400, 0xA24B_AED4_963E_E407),
+            shoot_y_rot_noise: PerlinNoise::new(-0.0136, 0.0136, 100, 0x9FB2_1C65_1E98_DF25),
+            shoot_noise_clock_ms: 0,
             rng_state: 0x9E37_79B9_7F4A_7C15,
         }
     }
@@ -224,17 +308,74 @@ impl RecoilController {
         self.visual_pitch = 0.0;
         self.current_pitch_offset = 0.0;
         self.current_yaw_offset = 0.0;
+        self.shoot_sway_elapsed_ms = SHOOT_SWAY_DURATION_MS + 1.0;
+    }
+
+    /// Computes TaCZ `FirstPersonRenderGunEvent.applyShootSwayAndRotation` offsets:
+    /// `([offset_x_blocks, offset_y_blocks], yaw_deg)` using 300 ms `easeOutCubic` + Perlin noise.
+    pub fn shoot_sway_offset(&mut self, aiming_progress: f32) -> ([f32; 2], f32) {
+        if self.shoot_sway_elapsed_ms >= SHOOT_SWAY_DURATION_MS {
+            return ([0.0, 0.0], 0.0);
+        }
+        let ads = aiming_progress.clamp(0.0, 1.0);
+        let raw_f = (1.0 - self.shoot_sway_elapsed_ms / SHOOT_SWAY_DURATION_MS).clamp(0.0, 1.0);
+        let f = ease_out_cubic_shoot(raw_f);
+        let nx = self.shoot_x_noise.value_at(self.shoot_noise_clock_ms);
+        let ny_rad = self.shoot_y_rot_noise.value_at(self.shoot_noise_clock_ms);
+        let ox = nx / 16.0 * f * (1.0 - ads);
+        let oy = SHOOT_Y_SWAY_BLOCKS * f * (1.0 - ads);
+        let rot_y_deg = (ny_rad * f).to_degrees();
+        ([ox, oy], rot_y_deg)
+    }
+
+    /// Reference helper re-exporting `ease_in_expo` for tests & callers.
+    #[allow(dead_code)]
+    pub(crate) fn ads_curve_value(ads: f32) -> f32 {
+        ease_in_expo(ads)
     }
 
     /// Triggers recoil for one shot, applying TaCZ's ADS zoom recoil dampening formula.
     pub fn on_shoot_with_ads(&mut self, gun_data: &GunData, recoil_mult: f32, ads: f32, zoom: f32) {
+        self.on_shoot_with_ads_split(gun_data, recoil_mult, recoil_mult, ads, zoom);
+    }
+
+    /// Triggers recoil with separate pitch and yaw attachment multipliers, matching
+    /// `CameraSetupEvent.java:189-195` (`pitchSplineFunction`, `yawSplineFunction`).
+    pub fn on_shoot_with_ads_split(
+        &mut self,
+        gun_data: &GunData,
+        pitch_mult: f32,
+        yaw_mult: f32,
+        ads: f32,
+        zoom: f32,
+    ) {
         let ads = ads.clamp(0.0, 1.0);
         let zoom_div = zoom.max(1.0).sqrt().min(1.5);
         let ads_mult = (1.0 - ads) + ads / zoom_div;
-        self.on_shoot(gun_data, recoil_mult * ads_mult);
+        self.shoot_sway_elapsed_ms = 0.0;
+        let Some(recoil) = &gun_data.recoil else {
+            self.visual_kick = (self.visual_kick + 0.4).min(1.6);
+            self.visual_pitch = (self.visual_pitch + 0.3 * pitch_mult * ads_mult).min(1.5);
+            return;
+        };
+        let pitch = self.sample_spline(&recoil.pitch, pitch_mult * ads_mult);
+        let yaw = self.sample_spline(&recoil.yaw, yaw_mult * ads_mult);
+        let duration_s = pitch.duration().max(yaw.duration()).max(0.2);
+
+        self.active = Some(ActiveRecoilCurve {
+            pitch,
+            yaw,
+            elapsed_s: 0.0,
+            duration_s,
+            prev_pitch: 0.0,
+            prev_yaw: 0.0,
+        });
+        self.visual_kick = (self.visual_kick + 1.0).min(1.6);
+        self.visual_pitch = (self.visual_pitch + 0.65 * pitch_mult * ads_mult).min(1.5);
     }
 
     pub fn on_shoot(&mut self, gun_data: &GunData, recoil_mult: f32) {
+        self.shoot_sway_elapsed_ms = 0.0;
         let Some(recoil) = &gun_data.recoil else {
             self.visual_kick = (self.visual_kick + 0.4).min(1.6);
             self.visual_pitch = (self.visual_pitch + 0.3 * recoil_mult).min(1.5);
@@ -262,6 +403,8 @@ impl RecoilController {
     /// frame (positive `dp` = upward pitch kick, so `rot[1] - dp` pitches the camera upward).
     pub fn tick(&mut self, dt_s: f32) -> (f32, f32) {
         let dt = dt_s.max(0.0);
+        self.shoot_sway_elapsed_ms = (self.shoot_sway_elapsed_ms + dt * 1000.0).min(SHOOT_SWAY_DURATION_MS + 1.0);
+        self.shoot_noise_clock_ms += (dt * 1000.0).round() as i64;
         let mut dp = 0.0;
         let mut dy = 0.0;
         let mut cur_pitch = 0.0;
@@ -427,5 +570,21 @@ mod tests {
         assert_eq!(rc.current_pitch_offset, 0.0);
         assert_eq!(rc.current_yaw_offset, 0.0);
         assert_eq!(rc.visual_kick, 0.0);
+    }
+
+    #[test]
+    fn shoot_sway_uses_300ms_ease_out_cubic_and_split_modifiers() {
+        let gd = deagle_test_gun();
+        let mut rc = RecoilController::default();
+        rc.on_shoot_with_ads_split(&gd, 0.5, 2.0, 0.0, 1.0);
+        let ([ox, oy], _ry) = rc.shoot_sway_offset(0.0);
+        assert!((oy - SHOOT_Y_SWAY_BLOCKS).abs() < 1e-6);
+        assert!(ox.abs() <= 0.2 / 16.0 + 1e-6);
+        // At full ADS, shoot XY sway is cancelled by (1 - ads) while Y-rotation noise remains active.
+        let ([ax, ay], _ary) = rc.shoot_sway_offset(1.0);
+        assert_eq!((ax, ay), (0.0, 0.0));
+        // After 300ms, shoot sway decays to zero.
+        rc.tick(0.35);
+        assert_eq!(rc.shoot_sway_offset(0.0), ([0.0, 0.0], 0.0));
     }
 }

@@ -520,14 +520,29 @@ pub struct ReticleData {
     pub quads: Vec<ReticleQuad>,
 }
 
-/// Computes whether this attachment's active `scope_view` looks straight through a `LENS_SHADE`
+/// Computes whether this attachment's active `scope_view[_N]` looks straight through a `LENS_SHADE`
 /// magnifying lens (distinguishing magnifying scopes from reflex sights and top red-dots on
 /// hybrid optics like `scope_mk5hd`).
 pub fn find_active_lens_shade(model: &BakedGeoModel) -> Option<([f32; 3], f32)> {
+    find_active_lens_shade_for_view(model, 1)
+}
+
+/// Variant of [`find_active_lens_shade`] selecting `scope_view` (`view_index <= 1`) or
+/// `scope_view_{view_index}` (`view_index >= 2`), falling back to `scope_view`.
+pub fn find_active_lens_shade_for_view(
+    model: &BakedGeoModel,
+    view_index: u8,
+) -> Option<([f32; 3], f32)> {
+    let wanted = if view_index <= 1 {
+        "scope_view".to_owned()
+    } else {
+        format!("scope_view_{view_index}")
+    };
     let eye = model
         .bones
         .iter()
-        .find(|b| b.name.eq_ignore_ascii_case("scope_view"))
+        .find(|b| b.name.eq_ignore_ascii_case(&wanted))
+        .or_else(|| model.bones.iter().find(|b| b.name.eq_ignore_ascii_case("scope_view")))
         .map(|b| super::bedrock_geo::to_horizon_pos(b.pivot))?;
     let mut best: Option<(f32, [f32; 3], f32)> = None;
     for f in model

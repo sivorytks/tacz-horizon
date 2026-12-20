@@ -95,7 +95,8 @@ impl WeaponSwayController {
                 self.jump_progress = (self.jump_progress - dt / 0.15).max(0.0);
             }
         } else if self.last_on_ground {
-            self.jump_progress = (vertical_vel / 0.42).clamp(-1.0, 1.0);
+            // Match `FirstPersonRenderGunEvent.java:314-317`: `f / 0.42f` capped `<= 1.0` (no `-1.0` floor).
+            self.jump_progress = (vertical_vel / 0.42).min(1.0);
             self.last_on_ground = false;
         } else {
             self.jump_progress = (self.jump_progress - dt / 0.30).max(0.0);
@@ -119,8 +120,9 @@ impl WeaponSwayController {
         let (x, y) = (soft(lag_x), soft(lag_y));
         let texel = 0.1 / 16.0 / 3.0;
         let hip = 1.0 - ads_progress.clamp(0.0, 1.0) * 0.96;
-        // TaCZ moves the gun up to two texels of 1/16 block when jumping.
-        let jump = self.jump_dip.value().clamp(-1.0, 1.0) * 0.125 * hip;
+        // TaCZ `FirstPersonRenderGunEvent.java:329-333`: `JUMPING_DYNAMICS.update(-2.0 * p)`,
+        // applied as `-f1 / 16.0` on `root.offsetY` with no ADS attenuation or `[-1, 1]` clamp.
+        let jump = self.jump_dip.value() * 0.125;
 
         WeaponSwayOutput {
             translation: [-y * texel * hip, x * texel * hip - jump, 0.0],
@@ -162,5 +164,15 @@ mod tests {
     fn wrap_angle_handles_180_degree_boundary() {
         assert!((wrap_angle_delta_deg(359.0 - 1.0) - (-2.0)).abs() < 1e-4);
         assert!((wrap_angle_delta_deg(1.0 - 359.0) - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn jump_dip_is_not_attenuated_in_ads_and_has_no_negative_floor() {
+        let mut sw = WeaponSwayController::default();
+        sw.update(0.05, Some(0.0), Some(0.0), -0.84, false);
+        assert!(sw.jump_progress < -1.0, "expected unclamped negative jump_progress, got {}", sw.jump_progress);
+        let hip = sw.frame(1.0, 0.0).translation[1];
+        let ads = sw.frame(1.0, 1.0).translation[1];
+        assert!((hip - ads).abs() < 1e-6, "jump dip must match in hip and ADS: hip={hip}, ads={ads}");
     }
 }

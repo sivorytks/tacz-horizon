@@ -296,8 +296,8 @@ fn inspect_interruptions_and_edge_cases() {
 
 #[test]
 fn fire_mode_constants_match_the_numbers_sent_to_lua() {
-    // Without these, scripts that compare `getFireMode()` with `SEMI` never pose the gun.
-    for (name, value) in [("AUTO", 1), ("SEMI", 2), ("BURST", 3)] {
+    // Match TaCZ `FireMode.java` ordinals (`AUTO=0, SEMI=1, BURST=2`).
+    for (name, value) in [("AUTO", 0), ("SEMI", 1), ("BURST", 2)] {
         assert!(super::prelude::PRELUDE.contains(&format!("\n{name} = {value}")), "{name}");
     }
 }
@@ -310,6 +310,68 @@ fn ammo_particle_trail_parses_from_json() {
     assert_eq!(p.name, "campfire_signal_smoke");
     assert_eq!(p.count, 10);
     assert!((p.speed - 0.005).abs() < 1e-6);
+}
+
+#[test]
+fn prelude_supports_negative_progress_frozen_prev_time_get_track_nil_and_new_ctx_methods() {
+    let mut scripts = BTreeMap::new();
+    let script_id = ResourceId::parse("tacz:test_sm").unwrap();
+    scripts.insert(
+        script_id.clone(),
+        r#"
+        local M = {}
+        local t0
+        function M:initialize(ctx)
+            assert(ctx:getTrack(9, 9) == nil, "getTrack must not auto-allocate")
+            local line = ctx:addTrackLine()
+            assert(line == 0)
+            ctx:ensureTracksAmount(line, 1)
+            t0 = ctx:getTrack(line, 0)
+            ctx:runAnimation("clip_a", t0, false, LOOP, 0)
+            ctx:setAnimationProgress(t0, -0.25, false)
+            assert(t0.time == -0.25, "negative progress must not be clamped")
+            ctx:runAnimation("clip_b", t0, false, PLAY_ONCE_STOP, 0.5)
+            ctx:adjustClientShootInterval(15)
+            assert(ctx:getRealSystemTimestamp() == 1234)
+            assert(ctx:isInputJumping() == true)
+            assert(ctx:isCrouching() == true)
+            assert(ctx:getHeatProgress() == 0.5)
+            assert(ctx:getNbtAccessor() ~= nil)
+            assert(ctx:getChargeProgress() == 0.25)
+            assert(ctx:getMaxCharge() == 1.0)
+            assert(ctx:getChargeThreshold() == 0.6)
+        end
+        function M:states()
+            return {{}}
+        end
+        return M
+        "#
+        .to_owned(),
+    );
+    let mut lengths = HashMap::new();
+    lengths.insert("clip_a".to_owned(), 1.0);
+    lengths.insert("clip_b".to_owned(), 0.2);
+    let env = SmEnv {
+        real_now_ms: 1234.0,
+        input_jumping: true,
+        crouching: true,
+        heat_progress: 0.5,
+        charge_progress: 0.25,
+        max_charge: 1.0,
+        charge_threshold: 0.6,
+        ..Default::default()
+    };
+    let mut sm = AnimSm::new(&scripts, &script_id, lengths, &serde_json::json!({}), &env).unwrap();
+    let out = sm.update(0.1).unwrap();
+    assert!((out.shoot_interval_adjust_ms - 15.0).abs() < 1e-6);
+    assert_eq!(out.tracks.len(), 1);
+    let tr = &out.tracks[0];
+    // Outgoing clip `prev_time` stays frozen at -0.25 (`ObjectAnimationRunner.running = false`).
+    assert!((tr.prev_time - (-0.25)).abs() < 1e-5, "prev_time drifted to {}", tr.prev_time);
+    // Target clip finishing at t=0.25 inside a 0.5s crossfade keeps the transition alive.
+    let out2 = sm.update(0.2).unwrap();
+    assert_eq!(out2.tracks.len(), 1, "in-flight transition must survive target clip end");
+    assert!(out2.tracks[0].trans_dur > 0.0);
 }
 
 

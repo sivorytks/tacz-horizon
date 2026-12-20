@@ -2097,17 +2097,43 @@ impl NetworkPacketDispatcher for TaczRuntime {
             && let Some(gd) = store.get_gun_data(&gun_id)
         {
             let ads = cr.aim_progress;
-            let zoom = cr
-                .assets
-                .resolve_gun_display(&store, &gun_id)
-                .map(|d| d.iron_zoom)
-                .unwrap_or(1.2);
-            let recoil_mul = if cr.anim_fsm.env.crawl {
+            let held_item = host
+                .local_player()
+                .and_then(|p| host.living(p.entity())?.hand_item(host, Hand::Main))
+                .and_then(|s| crate::gun_fsm::item_state::GunItemState::read_from_stack(&s))
+                .filter(|it| it.gun_id == gun_id);
+            let zoom = held_item
+                .as_ref()
+                .map(|it| crate::held_zoom(&cr, &store, it))
+                .unwrap_or_else(|| {
+                    cr.assets
+                        .resolve_gun_display(&store, &gun_id)
+                        .map(|d| d.iron_zoom)
+                        .unwrap_or(1.2)
+                });
+            let (att_pitch_mul, att_yaw_mul): (f32, f32) = held_item
+                .as_ref()
+                .and_then(|it| {
+                    crate::gun_fsm::attachment_cache::AttachmentCacheProperty::recompute(
+                        gd, it, &store, None,
+                    )
+                    .ok()
+                })
+                .map_or((1.0, 1.0), |c| {
+                    (c.recoil_pitch_multiplier, c.recoil_yaw_multiplier)
+                });
+            let crawl_mul = if cr.anim_fsm.env.crawl {
                 gd.crawl_recoil_multiplier.max(0.0)
             } else {
                 1.0
             };
-            cr.recoil.on_shoot_with_ads(gd, recoil_mul, ads, zoom);
+            cr.recoil.on_shoot_with_ads_split(
+                gd,
+                crawl_mul * att_pitch_mul.max(0.0),
+                crawl_mul * att_yaw_mul.max(0.0),
+                ads,
+                zoom,
+            );
         }
         if let Some(player) = host.local_player() {
             let e = player.entity();
