@@ -1647,11 +1647,14 @@ impl TaczMod {
                 .lock()
                 .map(|h| h.hit_marker)
                 .unwrap_or_default();
+            let hide_crosshair = cr.aim_progress > 0.9
+                || cr.anim_fsm.is_reloading()
+                || cr.anim_fsm.hide_crosshair;
             draw_crosshair_and_markers(
                 event.draw,
                 now_millis(),
-                cr.is_aiming || cr.anim_fsm.hide_crosshair,
-                show_crosshair,
+                hide_crosshair,
+                show_crosshair && !cr.anim_fsm.hide_crosshair && !cr.anim_fsm.is_reloading(),
                 4.0 + cr.recoil.visual_kick * 6.0,
                 ch_name == "empty",
                 crosshair_sprite,

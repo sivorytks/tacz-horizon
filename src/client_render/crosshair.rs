@@ -54,23 +54,48 @@ pub fn crosshair_png_bytes(name: &str) -> Option<&'static [u8]> {
 /// Duration (ms) a hitmarker stays visible after a hit.
 pub const HIT_MARKER_DURATION_MS: i64 = 300;
 
-/// Tracks the most recent hit/headshot/kill marker timestamp.
+/// Tracks 3 independent hit / headshot / kill marker timestamps (`RenderCrosshairEvent.java`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HitMarkerState {
     pub last_hit_ms: i64,
-    pub is_headshot: bool,
-    pub is_kill: bool,
+    pub last_head_ms: i64,
+    pub last_kill_ms: i64,
 }
 
 impl HitMarkerState {
     pub fn record_hit(&mut self, now_ms: i64, is_headshot: bool, is_kill: bool) {
-        self.last_hit_ms = now_ms;
-        self.is_headshot = is_headshot;
-        self.is_kill = is_kill;
+        if is_kill {
+            self.last_kill_ms = now_ms;
+        }
+        if is_headshot {
+            self.last_head_ms = now_ms;
+        } else {
+            self.last_hit_ms = now_ms;
+        }
     }
 
     pub fn is_active(&self, now_ms: i64) -> bool {
-        self.last_hit_ms > 0 && now_ms.saturating_sub(self.last_hit_ms) <= HIT_MARKER_DURATION_MS
+        let ok = |ts: i64| ts > 0 && now_ms.saturating_sub(ts) <= HIT_MARKER_DURATION_MS;
+        ok(self.last_hit_ms) || ok(self.last_head_ms) || ok(self.last_kill_ms)
+    }
+
+    fn active_timestamp(&self, now_ms: i64) -> Option<(i64, bool, bool)> {
+        let ok = |ts: i64| ts > 0 && now_ms.saturating_sub(ts) <= HIT_MARKER_DURATION_MS;
+        let hit_ok = ok(self.last_hit_ms);
+        let head_ok = ok(self.last_head_ms);
+        let kill_ok = ok(self.last_kill_ms);
+        if !hit_ok && !head_ok && !kill_ok {
+            return None;
+        }
+        let ts = [
+            if hit_ok { self.last_hit_ms } else { 0 },
+            if head_ok { self.last_head_ms } else { 0 },
+            if kill_ok { self.last_kill_ms } else { 0 },
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        Some((ts, head_ok, kill_ok))
     }
 }
 
@@ -113,35 +138,47 @@ pub fn draw_crosshair_and_markers(
         }
     }
 
-    if hit_marker.is_active(now_ms) {
-        let elapsed = (now_ms.saturating_sub(hit_marker.last_hit_ms) as f32)
+    if let Some((active_ts, is_headshot, is_kill)) = hit_marker.active_timestamp(now_ms) {
+        let elapsed = (now_ms.saturating_sub(active_ts) as f32)
             .clamp(0.0, HIT_MARKER_DURATION_MS as f32);
         // Match `RenderCrosshairEvent.java:147-151`: fade fully to 0 over 300 ms, headshot red.
         let fade = (1.0 - elapsed / HIT_MARKER_DURATION_MS as f32).clamp(0.0, 1.0);
         let alpha = (fade * 255.0).round() as u32;
-        let rgb = if hit_marker.is_headshot {
-            0x00FF0000
-        } else {
-            0x00FFFFFF
-        };
+        let rgb = if is_headshot { 0x00FF0000 } else { 0x00FFFFFF };
         let color = (alpha << 24) | rgb;
         // Match `RenderCrosshairEvent.java:137`: kills expand outward by +4 px over 300 ms.
-        let kill_expand = if hit_marker.is_kill {
-            elapsed * 4.0 / HIT_MARKER_DURATION_MS as f32
+        let kill_expand = if is_kill {
+            (now_ms.saturating_sub(hit_marker.last_kill_ms) as f32)
+                .clamp(0.0, HIT_MARKER_DURATION_MS as f32)
+                * 4.0
+                / HIT_MARKER_DURATION_MS as f32
         } else {
             0.0
         };
         let d0 = crate::config::HIT_MARKER_START.get() - 1.0 + kill_expand;
         let d1 = d0 + 4.0;
-        if let Some((sprite_id, tex_w, tex_h)) = hit_marker_sprite {
-            let size = (d1 * 2.0 + 1.0).max(12.0);
-            let half = size * 0.5;
-            if draw.sprite(
-                sprite_id,
-                [0.0, 0.0, tex_w as f32, tex_h as f32],
-                [cx - half, cy - half, size, size],
-                Some(color),
-            ) {
+        // Match `RenderCrosshairEvent.java`: 4 separate 8x8 quadrants expanding outward.
+        if let Some((sprite_id, tex_w, tex_h)) = hit_marker_sprite
+            && tex_w >= 16
+            && tex_h >= 16
+        {
+            let hw = tex_w as f32 * 0.5;
+            let hh = tex_h as f32 * 0.5;
+            let q = 8.0;
+            let offset = d0 + 1.0;
+            let quads = [
+                ([0.0, 0.0, hw, hh], [cx - offset - q, cy - offset - q, q, q]),
+                ([hw, 0.0, hw, hh], [cx + offset, cy - offset - q, q, q]),
+                ([0.0, hh, hw, hh], [cx - offset - q, cy + offset, q, q]),
+                ([hw, hh, hw, hh], [cx + offset, cy + offset, q, q]),
+            ];
+            let mut ok_all = true;
+            for (src, dst) in quads {
+                if !draw.sprite(sprite_id, src, dst, Some(color)) {
+                    ok_all = false;
+                }
+            }
+            if ok_all {
                 return;
             }
         }
@@ -176,5 +213,20 @@ mod tests {
         hm.record_hit(1_000, true, false);
         assert!(hm.is_active(1_250));
         assert!(!hm.is_active(1_301));
+    }
+
+    #[test]
+    fn independent_hit_head_and_kill_timestamps_expire_separately() {
+        let mut hm = HitMarkerState::default();
+        hm.record_hit(1_000, false, false);
+        hm.record_hit(1_200, true, false);
+        hm.record_hit(1_250, false, true);
+        let (ts, head, kill) = hm.active_timestamp(1_450).expect("still active");
+        assert_eq!(ts, 1_250);
+        assert!(head && kill);
+        let (ts2, head2, kill2) = hm.active_timestamp(1_520).expect("kill active");
+        assert_eq!(ts2, 1_250);
+        assert!(!head2 && kill2);
+        assert!(!hm.is_active(1_600));
     }
 }

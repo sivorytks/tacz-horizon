@@ -261,7 +261,7 @@ pub fn draw_gun_hud(draw: &mut dyn DrawContext, input: &GunHudDrawInput<'_>) {
         let label = if input.overheated {
             "OVERHEAT!".to_owned()
         } else {
-            format!("{:.1}%", ratio * 100.0)
+            format!("{:03}%", (ratio * 100.0).round() as u32)
         };
         let label_w = label.len() as f32 * 5.2;
         draw.text(&label, [width * 0.5 - label_w * 0.5, gy + 6.5], fill_color, true);

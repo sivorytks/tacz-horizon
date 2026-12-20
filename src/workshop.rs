@@ -191,9 +191,30 @@ impl TaczRuntime {
         virtual_id: Option<ResourceId>,
     ) {
         let Some((stack, mut item)) = self.held_state(host, player) else { return };
+        if item.attachment_lock {
+            return;
+        }
         let store = self.store.load_full();
         let (id, source) = if let Some(id) = virtual_id {
-            if player.has_infinite_materials(host) != Some(true) {
+            // Match `ClientMessageInstallVirtualAttachment.java:52-85`: allow survival players to
+            // install OEM/builtin virtual attachments defined on `gun_data.builtin_attachments`.
+            let is_builtin = store
+                .get_gun_data(&item.gun_id)
+                .and_then(|gd| gd.builtin_attachments.get(&kind))
+                .is_some_and(|entry| match entry {
+                    crate::gunpack::gun_data::BuiltinAttachmentEntry::Single(b) => b == &id,
+                    crate::gunpack::gun_data::BuiltinAttachmentEntry::Group {
+                        attachments,
+                        default_attached,
+                        display_attachment,
+                        ..
+                    } => {
+                        attachments.iter().any(|b| b == &id)
+                            || default_attached.as_ref() == Some(&id)
+                            || display_attachment.as_ref() == Some(&id)
+                    }
+                });
+            if !is_builtin && player.has_infinite_materials(host) != Some(true) {
                 return;
             }
             (id, None)
@@ -230,6 +251,9 @@ impl TaczRuntime {
 
     pub fn remove_attachment(&self, host: &mut dyn ServerHost, player: PlayerRef, kind: AttachmentType) {
         let Some((stack, mut item)) = self.held_state(host, player) else { return };
+        if item.attachment_lock {
+            return;
+        }
         let Some(old) = item.attachments.remove(&kind) else { return };
         let store = self.store.load_full();
         let builtin_default = store

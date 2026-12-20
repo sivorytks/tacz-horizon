@@ -332,14 +332,13 @@ impl AttachmentCacheProperty {
             }
         }
 
-        // 16. Weight (gun base weight + attachment weight addends / weight_modifier)
+        // 16. Weight (`WeightModifier`: do not double-count legacy `weight` when `weight_modifier` is present).
         let mut weight_addends: Vec<ModifierValue> = Vec::new();
         let mut weight_mods: Vec<&ModifierValue> = Vec::new();
         for a in &equipped {
             if let Some(w_mod) = &a.weight_modifier {
                 weight_mods.push(w_mod);
-            }
-            if a.weight != 0.0 {
+            } else if a.weight != 0.0 {
                 weight_addends.push(ModifierValue {
                     addend: a.weight,
                     percent: 0.0,
@@ -362,28 +361,28 @@ impl AttachmentCacheProperty {
             }
         }
 
-        // 17. ExtraMovement (1:1 MoveSpeed.of: gun movement_speed + sum of attachment movement_speed, clamped >= -1.0; weight is applied separately as ADD_MULTIPLIED_BASE).
+        // 17. ExtraMovement (`MoveSpeed.java:47-49`: sum base + attachments, clamp `>= 0.0`).
         let movement_speed_base = (gun_data.movement_speed.base
             + equipped
                 .iter()
                 .filter_map(|a| a.movement_speed.as_ref())
                 .map(|m| m.base)
                 .sum::<f32>())
-        .max(-1.0);
+        .max(0.0);
         let movement_speed_aim = (gun_data.movement_speed.aim
             + equipped
                 .iter()
                 .filter_map(|a| a.movement_speed.as_ref())
                 .map(|m| m.aim)
                 .sum::<f32>())
-        .max(-1.0);
+        .max(0.0);
         let movement_speed_reload = (gun_data.movement_speed.reload
             + equipped
                 .iter()
                 .filter_map(|a| a.movement_speed.as_ref())
                 .map(|m| m.reload)
                 .sum::<f32>())
-        .max(-1.0);
+        .max(0.0);
 
         Ok(Self {
             damage_adjust,
@@ -606,8 +605,9 @@ mod tests {
         assert!(cache.use_silence_sound);
         assert!((cache.weight - 4.5).abs() < 1e-5);
         assert!((cache.movement_speed_base - 0.0).abs() < 1e-5);
-        assert!((cache.movement_speed_aim - (-0.15)).abs() < 1e-5);
-        assert!((cache.movement_speed_reload - (-0.10)).abs() < 1e-5);
+        // Match `MoveSpeed.java:47-49`: clamped >= 0.0.
+        assert!((cache.movement_speed_aim - 0.0).abs() < 1e-5);
+        assert!((cache.movement_speed_reload - 0.0).abs() < 1e-5);
     }
 
     #[test]
@@ -661,11 +661,11 @@ mod tests {
         state.install_attachment(AttachmentType::Stock, AttachmentStack::new(stock_id));
 
         let cache = AttachmentCacheProperty::recompute(&gun_data, &state, &store, None).unwrap();
-        // (4.0 + 0.2) * (1 - 0.25) = 3.15
-        assert!((cache.weight - 3.15).abs() < 1e-5, "weight={}", cache.weight);
+        // `weight_modifier` supersedes legacy `weight: 0.2`: 4.0 * (1 - 0.25) = 3.0.
+        assert!((cache.weight - 3.0).abs() < 1e-5, "weight={}", cache.weight);
         assert!((cache.movement_speed_base - 0.05).abs() < 1e-5);
-        assert!((cache.movement_speed_aim - (-0.10)).abs() < 1e-5);
-        assert!((cache.movement_speed_reload - (-0.15)).abs() < 1e-5);
+        assert!((cache.movement_speed_aim - 0.0).abs() < 1e-5);
+        assert!((cache.movement_speed_reload - 0.0).abs() < 1e-5);
     }
 
     #[test]

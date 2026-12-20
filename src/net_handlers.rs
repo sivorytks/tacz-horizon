@@ -16,9 +16,9 @@ use crate::props::BLOCK_GUN_PEGBOARD;
 use crate::runtime::TaczRuntime;
 
 pub(crate) fn register_commands(event: &mut RegisterCommandsEvent<'_>) {
-    event.commands.push(Command::new("tacz download_default"));
-    event.commands.push(Command::new("tacz reload"));
-    event.commands.push(Command::new("tacz list_pack"));
+    event.commands.push(Command::op("tacz download_default", 2));
+    event.commands.push(Command::op("tacz reload", 2));
+    event.commands.push(Command::op("tacz list_pack", 2));
     event.commands.push(Command::op("tacz attachment_lock <enabled:boolean>", 2));
     event.commands.push(Command::op("tacz dummy_ammo <amount:integer>", 2));
     event.commands.push(Command::op("tacz hide_tooltip_part <mask:integer>", 2));
@@ -39,6 +39,16 @@ fn source_player(source: &CommandSource) -> Option<PlayerRef> {
     }
 }
 
+fn has_op_level_2(source: &CommandSource) -> bool {
+    match source {
+        CommandSource::Player { permission, .. } | CommandSource::Console { permission } => {
+            permission.level() >= 2
+        }
+        _ => false,
+    }
+}
+
+#[allow(dead_code)]
 fn has_op_or_creative(host: &dyn ServerHost, source: &CommandSource) -> bool {
     match source {
         CommandSource::Player { player, permission } => {
@@ -319,8 +329,8 @@ pub(crate) fn handle_mod_command(
             }
         }
         "overwrite" => {
-            if !has_op_or_creative(host, event.source) {
-                "[TaCZ] Недостаточно прав (требуется OP 2+ или творческий режим).".to_owned()
+            if !has_op_level_2(event.source) {
+                "[TaCZ] Недостаточно прав (требуется OP 2+).".to_owned()
             } else {
                 let enable = arg_bool(event, "enable").unwrap_or(false);
                 config::set_flag_by_key("overwrite_pack", enable);
@@ -331,8 +341,8 @@ pub(crate) fn handle_mod_command(
             }
         }
         "pegboard_stress" => {
-            if !has_op_or_creative(host, event.source) {
-                "[TaCZ] Недостаточно прав (требуется OP 2+ или творческий режим).".to_owned()
+            if !has_op_level_2(event.source) {
+                "[TaCZ] Недостаточно прав (требуется OP 2+).".to_owned()
             } else {
                 let count = arg_int(event, "count").unwrap_or(1).clamp(1, 64) as usize;
                 let mode = arg_word(event, "mode").unwrap_or("different");
