@@ -400,7 +400,7 @@ pub fn tick_charging(
             if trigger_held && can_charge {
                 state.charge_progress = (state.charge_progress + inc).min(max_c);
                 false
-            } else if state.charge_progress + 1e-6 >= cfg.fire_threshold.max(0.0) {
+            } else if !on_cooldown && state.charge_progress + 1e-6 >= cfg.fire_threshold.max(0.0) {
                 state.charge_progress = (state.charge_progress - cfg.decrease_on_fire).max(0.0);
                 true
             } else {
@@ -415,8 +415,8 @@ pub fn tick_charging(
                     state.charge_progress = 0.0;
                     return true;
                 }
-            } else if !trigger_held && state.charge_progress <= 0.0 {
-                state.charge_progress = 0.0;
+            } else {
+                state.charge_progress = (state.charge_progress - dec).max(0.0);
             }
             false
         }
@@ -905,5 +905,57 @@ mod tests {
             try_shoot(1_195, 1_195, 50, &gun, &cache, &mut item, &mut st),
             ShootResult::Success
         );
+    }
+
+    #[test]
+    fn charging_hold_blocks_on_cooldown_and_delay_decays() {
+        let (gun_hold, _item, _cache) = make_gun(
+            r#"{
+                "ammo": "tacz:357mag",
+                "ammo_amount": 6,
+                "rpm": 120,
+                "bullet": { "damage": 12.0, "speed": 200 },
+                "fire_mode": ["semi"],
+                "charging": {
+                    "semi": {
+                        "type": "hold",
+                        "increase_per_tick": 0.4,
+                        "decrease_per_tick": 0.2,
+                        "max_charge": 1.0,
+                        "fire_threshold": 0.6,
+                        "charge_during_cooldown": false
+                    }
+                }
+            }"#,
+        );
+        let mut st = ShooterState::default();
+        assert!(!tick_charging(true, false, &gun_hold, FireMode::Semi, &mut st));
+        assert!(!tick_charging(true, false, &gun_hold, FireMode::Semi, &mut st));
+        // Releasing while on cooldown must NOT fire!
+        assert!(!tick_charging(false, true, &gun_hold, FireMode::Semi, &mut st));
+        // Delay mode decays while on cooldown when `!charge_during_cooldown`.
+        let (gun_delay, _, _) = make_gun(
+            r#"{
+                "ammo": "tacz:357mag",
+                "ammo_amount": 6,
+                "rpm": 120,
+                "bullet": { "damage": 12.0, "speed": 200 },
+                "fire_mode": ["semi"],
+                "charging": {
+                    "semi": {
+                        "type": "delay",
+                        "increase_per_tick": 0.4,
+                        "decrease_per_tick": 0.2,
+                        "max_charge": 1.0,
+                        "fire_threshold": 0.6,
+                        "charge_during_cooldown": false
+                    }
+                }
+            }"#,
+        );
+        let mut st2 = ShooterState::default();
+        st2.charge_progress = 0.6;
+        assert!(!tick_charging(true, true, &gun_delay, FireMode::Semi, &mut st2));
+        assert!((st2.charge_progress - 0.4).abs() < 1e-5);
     }
 }

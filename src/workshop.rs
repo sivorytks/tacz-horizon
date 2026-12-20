@@ -246,6 +246,15 @@ impl TaczRuntime {
         {
             self.give_attachment(host, player, &old.attachment_id);
         }
+        // Match `ClientMessageRefitGun.java:75-77`: swapping extended mag calls `dropAllAmmo`.
+        if kind == AttachmentType::ExtendedMag
+            && let Some(data) = store.get_gun_data(&item.gun_id)
+        {
+            let dropped = std::mem::take(&mut item.ammo_count);
+            if dropped > 0 && !data.reload.infinite && !self.ammo_is_free(host, player) {
+                self.give_ammo(host, player, &data.ammo, dropped);
+            }
+        }
         self.store_gun(host, player, stack, item);
     }
 

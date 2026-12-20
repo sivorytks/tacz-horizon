@@ -200,15 +200,62 @@ impl AttachmentCacheProperty {
         let effective_range =
             aggregate_numeric(base_range, &range_mods, sandbox.as_deref_mut())?.max(0.0);
 
-        // 6. Explosion (first attachment enabling explosion overrides base gun explosion).
-        let mut explosion = gun_data.bullet.explosion;
+        // 6. Explosion (`ExplosionModifier.java:35-74`): aggregate flags & numeric values across
+        // all attachments instead of replacing only on `explode: true`.
+        let base_expl = gun_data.bullet.explosion.unwrap_or(ExplosionData {
+            explode: false,
+            radius: 0.5,
+            damage: 2.0,
+            knockback: false,
+            destroy_block: false,
+            delay: 30.0,
+        });
+        let mut explode = base_expl.explode;
+        let mut knockback_flag = base_expl.knockback;
+        let mut destroy_block = base_expl.destroy_block;
+        let mut rad_sum = base_expl.radius;
+        let mut dmg_sum = base_expl.damage;
+        let mut delay_override = base_expl.delay;
+        let mut saw_rad = false;
+        let mut saw_dmg = false;
         for a in &equipped {
-            if let Some(exp) = a.explosion
-                && exp.explode
-            {
-                explosion = Some(exp);
+            if let Some(exp) = a.explosion {
+                explode |= exp.explode;
+                knockback_flag |= exp.knockback;
+                destroy_block |= exp.destroy_block;
+                if exp.radius != 0.0 {
+                    rad_sum += exp.radius;
+                    saw_rad = true;
+                }
+                if exp.damage != 0.0 {
+                    dmg_sum += exp.damage;
+                    saw_dmg = true;
+                }
+                if exp.delay != 0.0 {
+                    delay_override = exp.delay;
+                }
             }
         }
+        let explosion = if explode {
+            Some(ExplosionData {
+                explode: true,
+                radius: if saw_rad && !base_expl.explode && base_expl.radius == 0.5 {
+                    rad_sum - 0.5
+                } else {
+                    rad_sum
+                },
+                damage: if saw_dmg && !base_expl.explode && base_expl.damage == 2.0 {
+                    dmg_sum - 2.0
+                } else {
+                    dmg_sum
+                },
+                knockback: knockback_flag,
+                destroy_block,
+                delay: delay_override,
+            })
+        } else {
+            gun_data.bullet.explosion
+        };
 
         // 7. HeadShot
         let base_hs = gun_data
@@ -293,7 +340,7 @@ impl AttachmentCacheProperty {
         .round()
         .max(1.0) as u32;
 
-        // 13. Recoil (pitch & yaw multipliers)
+        // 13. Recoil (`RecoilModifier.java:63-65,119-128`): evaluate against max first-keyframe amplitude.
         let mut pitch_mods: Vec<&ModifierValue> = Vec::new();
         let mut yaw_mods: Vec<&ModifierValue> = Vec::new();
         for a in &equipped {
@@ -306,10 +353,24 @@ impl AttachmentCacheProperty {
                 }
             }
         }
-        let recoil_pitch_multiplier =
-            aggregate_numeric(1.0, &pitch_mods, sandbox.as_deref_mut())?.max(0.0);
-        let recoil_yaw_multiplier =
-            aggregate_numeric(1.0, &yaw_mods, sandbox.as_deref_mut())?.max(0.0);
+        let max_frame_amp = |frames: &[crate::gunpack::gun_data::RecoilKeyFrame]| -> f32 {
+            frames
+                .first()
+                .map_or(0.0, |f| f.value[0].abs().max(f.value[1].abs()))
+        };
+        let (pitch_amp, yaw_amp) = gun_data.recoil.as_ref().map_or((0.0, 0.0), |r| {
+            (max_frame_amp(&r.pitch), max_frame_amp(&r.yaw))
+        });
+        let eval_recoil_mult = |mods: &[&ModifierValue], amp: f32, sb: &mut Option<&mut LuaSandbox>| -> Result<f32, GunPackError> {
+            let has_addend = mods.iter().any(|m| m.addend.abs() > 1e-6);
+            if has_addend && amp > 1e-6 {
+                Ok((aggregate_numeric(amp, mods, sb.as_deref_mut())? / amp).max(0.0))
+            } else {
+                Ok(aggregate_numeric(1.0, mods, sb.as_deref_mut())?.max(0.0))
+            }
+        };
+        let recoil_pitch_multiplier = eval_recoil_mult(&pitch_mods, pitch_amp, &mut sandbox)?;
+        let recoil_yaw_multiplier = eval_recoil_mult(&yaw_mods, yaw_amp, &mut sandbox)?;
 
         // 14. Rpm (`GunData.java:142`: non-positive base falls back to 300).
         let raw_base_rpm = gun_data.rpm as i32 + mode_adj.map_or(0, |a| a.rpm);
@@ -320,17 +381,32 @@ impl AttachmentCacheProperty {
             .round()
             .clamp(1.0, 1200.0) as u32;
 
-        // 15. Silence
-        let mut silence_distance_addend = 0_i32;
+        // 15. Silence (`SilenceModifier.java:36-62`: prefer `distance` Modifier over legacy `distance_addend`).
+        let mut silence_owned: Vec<ModifierValue> = Vec::new();
         let mut use_silence_sound = false;
         let mut has_silencer = false;
         for a in &equipped {
-            if let Some(s) = a.silence {
+            if let Some(s) = &a.silence {
                 has_silencer = true;
-                silence_distance_addend += s.distance_addend;
+                if let Some(m) = &s.distance {
+                    silence_owned.push(m.clone());
+                } else if s.distance_addend != 0 {
+                    silence_owned.push(ModifierValue {
+                        addend: s.distance_addend as f32,
+                        ..ModifierValue::default()
+                    });
+                }
                 use_silence_sound |= s.use_silence_sound;
             }
         }
+        let silence_refs: Vec<&ModifierValue> = silence_owned.iter().collect();
+        let silence_distance_addend = (aggregate_numeric(
+            64.0,
+            &silence_refs,
+            sandbox.as_deref_mut(),
+        )?
+        .round() as i32)
+            - 64;
 
         // 16. Weight (`WeightModifier`: do not double-count legacy `weight` when `weight_modifier` is present).
         let mut weight_addends: Vec<ModifierValue> = Vec::new();
@@ -559,6 +635,7 @@ mod tests {
                 }),
                 silence: Some(SilenceData {
                     distance_addend: -16,
+                    distance: None,
                     use_silence_sound: true,
                 }),
                 ignite: Some(IgniteData {
@@ -818,5 +895,107 @@ mod tests {
         state.install_attachment(AttachmentType::ExtendedMag, AttachmentStack::new(ammo_mod_id));
         let cache = AttachmentCacheProperty::recompute(&gun_data, &state, &store, None).unwrap();
         assert_eq!(cache.recoil_push, Some(expected));
+    }
+
+    #[test]
+    fn recoil_amplitude_explosion_aggregation_and_silence_modifier() {
+        let mut gun_data: GunData = from_jsonc_str(
+            r#"{
+                "ammo": "tacz:556x45",
+                "rpm": 600,
+                "bullet": { "damage": 8.0, "speed": 250.0 },
+                "recoil": {
+                    "pitch": [{ "time": 0.0, "value": [2.0, 4.0] }],
+                    "yaw": [{ "time": 0.0, "value": [-1.0, 1.0] }]
+                }
+            }"#,
+        )
+        .unwrap();
+        gun_data.allow_attachment_types = vec![AttachmentType::Muzzle, AttachmentType::Grip];
+
+        let mut store = GunPackStore::default();
+        let m_id = ResourceId::parse("tacz:sil_expl").unwrap();
+        let m_data = ResourceId::parse("tacz:sil_expl_data").unwrap();
+        store.attachments_index.insert(
+            m_id.clone(),
+            AttachmentIndex {
+                name: "M".into(),
+                display: m_id.clone(),
+                data: m_data.clone(),
+                attachment_type: AttachmentType::Muzzle,
+                tooltip: None,
+                sort: 0,
+                hidden: false,
+            },
+        );
+        store.attachments_data.insert(
+            m_data,
+            AttachmentData {
+                recoil: Some(crate::gunpack::item_data::RecoilModifier {
+                    pitch: Some(ModifierValue { addend: -1.0, ..ModifierValue::default() }),
+                    yaw: None,
+                }),
+                silence: Some(crate::gunpack::item_data::SilenceData {
+                    distance_addend: 0,
+                    distance: Some(ModifierValue { percent: -0.5, ..ModifierValue::default() }),
+                    use_silence_sound: true,
+                }),
+                explosion: Some(ExplosionData {
+                    explode: true,
+                    radius: 1.5,
+                    damage: 10.0,
+                    knockback: false,
+                    destroy_block: false,
+                    delay: 5.0,
+                }),
+                ..AttachmentData::default()
+            },
+        );
+
+        let g_id = ResourceId::parse("tacz:expl_boost").unwrap();
+        let g_data = ResourceId::parse("tacz:expl_boost_data").unwrap();
+        store.attachments_index.insert(
+            g_id.clone(),
+            AttachmentIndex {
+                name: "G".into(),
+                display: g_id.clone(),
+                data: g_data.clone(),
+                attachment_type: AttachmentType::Grip,
+                tooltip: None,
+                sort: 0,
+                hidden: false,
+            },
+        );
+        store.attachments_data.insert(
+            g_data,
+            AttachmentData {
+                explosion: Some(ExplosionData {
+                    explode: false,
+                    radius: 0.5,
+                    damage: 5.0,
+                    knockback: true,
+                    destroy_block: true,
+                    delay: 0.0,
+                }),
+                ..AttachmentData::default()
+            },
+        );
+
+        let mut state = GunItemState::new_for_gun(ResourceId::parse("tacz:m4a1").unwrap(), &gun_data);
+        state.install_attachment(AttachmentType::Muzzle, AttachmentStack::new(m_id));
+        state.install_attachment(AttachmentType::Grip, AttachmentStack::new(g_id));
+
+        let cache = AttachmentCacheProperty::recompute(&gun_data, &state, &store, None).unwrap();
+        // Pitch first frame max amplitude = 4.0; addend -1.0 -> 3.0 / 4.0 = 0.75.
+        assert!((cache.recoil_pitch_multiplier - 0.75).abs() < 1e-5, "{}", cache.recoil_pitch_multiplier);
+        // Silence percent -0.5 against 64 -> 32 -> addend -32.
+        assert_eq!(cache.silence_distance_addend, -32);
+        assert!(cache.use_silence_sound);
+        // Explosion aggregated from both muzzle (explode=true) and grip (explode=false boost).
+        let ex = cache.explosion.expect("explosion enabled");
+        assert!(ex.explode && ex.knockback && ex.destroy_block);
+        assert!((ex.radius - 2.0).abs() < 1e-5);
+        assert!((ex.damage - 15.0).abs() < 1e-5);
+        assert!((ex.delay - 5.0).abs() < 1e-5);
     }
 }

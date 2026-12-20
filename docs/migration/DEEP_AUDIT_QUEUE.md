@@ -33,7 +33,7 @@ When each subagent completes, immediately append its **verified findings** to th
 - [x] **P1-C3** Manual-action `bolt_feed_time`/`bolt_action_time` completely ignored (hardcoded `0.45s`/`0.85s` in `reload_bolt.rs:12-14`, `service.rs:96-97`, missing fields in `gun_data.rs`).
 - [ ] **P1-C4** `dummy_ammo`/`max_dummy_ammo` completely dead in gameplay (`runtime.rs:270,286,1146,1548`, `workshop.rs:257`, `reload_bolt.rs`).
 - [ ] **P1-C5** Timestamp `alpha` validation/resync broken (`base_timestamp_ms=0`, ignores `SERVER_SHOOT_NETWORK_CHECK`, hardcodes `tick_ms=50`, never sends `s2c_sync_base_timestamp`, `on_client_sync_base_timestamp` is empty no-op at `runtime.rs:1752`).
-- [ ] **P1-C6** `charge_progress` dropped on server (`runtime.rs:1535`), hardcoded `1.0` on client (`client_hooks.rs:274`), wrong cooldown/preCheck (`client_hooks.rs:251-257`), premature subtract before server accept, `Hold` fires on cooldown (`shoot.rs:376`), `Delay` doesn't decay on cooldown (`shoot.rs:384-395`).
+- [x] **P1-C6** Fixed `ChargingMode::Hold` firing while on cooldown and `ChargingMode::Delay` decaying while `!can_charge` (`shoot.rs`). *(Note: server-side `charge_progress` validation & client cooldown parity remain open.)*
 - [x] **P1-C7** Heat `lerpRPM` & `lerpInaccuracy` (`min/max_rpm_mod`, `min/max_inaccuracy` at `gun_data.rs:643-649`) completely unused.
 
 #### HIGH
@@ -128,8 +128,8 @@ When each subagent completes, immediately append its **verified findings** to th
 *Audited by `cf87df87-069f-4db4-b1de-f0b98b0bde75` — 26 verified findings (6 CRITICAL, 9 HIGH, 6 MEDIUM, 5 LOW).*
 
 #### CRITICAL
-- [ ] **P4-C1** `RecoilModifier` evaluates against `1.0` instead of keyframe amplitude (`attachment_cache.rs:295-311` vs `RecoilModifier.java:63-101`).
-- [ ] **P4-C2** `ExplosionModifier` drops all non-`explode: true` modifiers & overwrites instead of aggregating (`item_data.rs:241`, `attachment_cache.rs:203-210` vs `ExplosionModifier.java:35-74`).
+- [x] **P4-C1** `RecoilModifier` now evaluates flat `addend` modifiers against max first-keyframe amplitude normalized back to a multiplier (`attachment_cache.rs` vs `RecoilModifier.java:63-65,119-128`).
+- [x] **P4-C2** `ExplosionModifier` now aggregates flags (`explode`/`knockback`/`destroy_block`) and numeric `radius`/`damage`/`delay` across all equipped attachments instead of overwriting only on `explode: true` (`attachment_cache.rs`).
 - [x] **P4-C3** Survival players can now install OEM/builtin virtual attachments (`gun_data.builtin_attachments`, matching `ClientMessageInstallVirtualAttachment.java:52-85`) in `workshop.rs`.
 - [ ] **P4-C4** `attachment_lock`, `hide_tooltip_part`, `dummy_ammo`/`max_dummy_ammo`, `use_inventory_ammo`, `use_dummy_ammo` are completely dead/unwired across gameplay & UI.
 - [x] **P4-C5** `FacingPropBlock` (`tacz:target`) facing fixed to match `TargetBlock.java:185` (away from placer) and added `target_redstone_strength` (`TargetBlock.java:83-105`, `props.rs`). *(Note: 2-block target placement, knockdown timer, and actionbar readout remain open.)*
@@ -137,9 +137,9 @@ When each subagent completes, immediately append its **verified findings** to th
 
 #### HIGH
 - [x] **P4-H1** `MoveSpeed.of` now clamps `movement_speed_base`/`aim`/`reload` to `>= 0.0` (`attachment_cache.rs` vs `MoveSpeed.java:47-49`).
-- [ ] **P4-H2** `SilenceModifier` ignores `Modifier` formula and `DEFAULT_GUN_FIRE_SOUND_DISTANCE` (`item_data.rs:157-162`, `attachment_cache.rs:321-329`).
+- [x] **P4-H2** `SilenceModifier` now supports `distance: Option<ModifierValue>` (with `distance_addend` fallback) evaluated against `DEFAULT_GUN_FIRE_SOUND_DISTANCE` (`64`) (`item_data.rs`, `attachment_cache.rs`).
 - [x] **P4-H3** `WeightModifier` no longer double-counts legacy `weight` when `weight_modifier` is present (`attachment_cache.rs`).
-- [ ] **P4-H4** Extended mag swap doesn't call `dropAllAmmo` (`workshop.rs:165-171` vs `ClientMessageRefitGun.java:75-77`).
+- [x] **P4-H4** Swapping `ExtendedMag` in `workshop::refit` now drops/refunds all magazine ammo matching `ClientMessageRefitGun.java:75-77` (`workshop.rs`).
 - [x] **P4-H5** Refit stats (`gui.rs`): fixed knockback full bar (`2.0 -> 1.0`) and pierce full bar (`10.0 -> 5.0`). *(Note: `MAX_EFFECTIVE_RANGE_DISPLAY`, `2.147e9` default range, burst RPM, global multipliers remain open.)*
 - [x] **P4-H6** `HeatBarOverlay` label switched to `"000%"` 3-digit format (`hud.rs`). *(Note: chambered `+1`, `overheated` empty icon, and `KillAmountOverlay` `0.5x` remain open.)*
 - [x] **P4-H7** `RenderCrosshairEvent` (`crosshair.rs`, `client_hooks.rs`): 3 independent hit/head/kill marker timestamps, 4 separate `8×8` quadrants expanding outward, reload hides crosshair, `aim_progress > 0.9`, Lua `hide_crosshair` overrides `show_crosshair`. *(Note: hitmarker while screen open remains open.)*

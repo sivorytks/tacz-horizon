@@ -152,11 +152,13 @@ impl<'de> Deserialize<'de> for FlashHiderValue {
     }
 }
 
-/// Suppressor sound attenuation settings.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Suppressor sound attenuation settings (`SilenceModifier.java:76-99`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SilenceData {
     #[serde(default)]
     pub distance_addend: i32,
+    #[serde(default)]
+    pub distance: Option<ModifierValue>,
     #[serde(default)]
     pub use_silence_sound: bool,
 }
@@ -328,8 +330,8 @@ mod tests {
         assert!((att_data.weight - 0.45).abs() < 1e-6);
         assert_eq!(att_data.effective_range.as_ref().unwrap().addend, 10.0);
         assert_eq!(att_data.effective_range.as_ref().unwrap().multiplier, 1.0);
-        assert_eq!(att_data.silence.unwrap().distance_addend, -12);
-        assert!(att_data.silence.unwrap().use_silence_sound);
+        assert_eq!(att_data.silence.as_ref().unwrap().distance_addend, -12);
+        assert!(att_data.silence.as_ref().unwrap().use_silence_sound);
         assert_eq!(att_data.flash_hider, Some(FlashHiderValue(1.0)));
 
         let block_idx_jsonc = r#"
