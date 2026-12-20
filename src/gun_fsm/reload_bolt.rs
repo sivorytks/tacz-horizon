@@ -130,7 +130,12 @@ pub fn try_reload(
     if is_magazine_full(gun_data, item, max_ammo) {
         return ReloadStartResult::AlreadyFull;
     }
-    if !gun_data.reload.infinite && available_reserve_ammo == 0 {
+    let reserve = if item.uses_dummy_ammo() {
+        item.dummy_ammo
+    } else {
+        available_reserve_ammo
+    };
+    if !gun_data.reload.infinite && reserve == 0 {
         return ReloadStartResult::NoReserveAmmo;
     }
 
@@ -161,9 +166,11 @@ pub fn try_reload(
     }
 }
 
-/// Cancels an in-progress reload, returning `true` if a reload was active.
+/// Cancels an in-progress reload **feeding** phase, returning `true` if a reload was cancelled.
+/// Finishing phases (`EmptyReloadFinishing` / `TacticalReloadFinishing`) have already fed ammo
+/// and must finish cleanly (`P1-H8`).
 pub fn cancel_reload(state: &mut ShooterState) -> bool {
-    if !state.reload_state.is_reloading() {
+    if !state.reload_state.is_feeding() {
         return false;
     }
     state.reload_state = ReloadState::NotReloading;
@@ -203,13 +210,18 @@ pub fn tick_reload(
         }
 
         let infinite = gun_data.reload.infinite;
+        let reserve = if item.uses_dummy_ammo() {
+            item.dummy_ammo
+        } else {
+            available_reserve_ammo
+        };
         let needed = max_ammo.saturating_sub(item.ammo_count);
         // Match `ModernKineticGunItem.java:453-469`: FUEL consumes 1 item to top off the tank.
         let (taken, consumed_ammo) = match gun_data.reload.reload_type {
             ReloadType::Fuel => {
                 if infinite {
                     (needed, 0)
-                } else if available_reserve_ammo >= 1 {
+                } else if reserve >= 1 {
                     (needed, 1)
                 } else {
                     (0, 0)
@@ -219,7 +231,7 @@ pub fn tick_reload(
                 let t = if infinite {
                     needed
                 } else {
-                    needed.min(available_reserve_ammo)
+                    needed.min(reserve)
                 };
                 (t, if infinite { 0 } else { t })
             }
@@ -290,8 +302,13 @@ pub fn try_bolt(
         return BoltStartResult::Blocked;
     }
     let uses_inv = gun_data.reload.fed_from_inventory();
+    let reserve = if item.uses_dummy_ammo() {
+        item.dummy_ammo
+    } else {
+        available_reserve_ammo
+    };
     let no_ammo = if uses_inv {
-        available_reserve_ammo == 0 && !gun_data.reload.infinite
+        reserve == 0 && !gun_data.reload.infinite
     } else {
         item.ammo_count < 1 && !gun_data.reload.infinite
     };
@@ -613,5 +630,61 @@ mod tests {
         // `reset_for_draw` initializes `heat_timestamp` to `now_ms`.
         st.reset_for_draw(2_345, 0.2);
         assert_eq!(st.heat_timestamp, 2_345);
+    }
+
+    #[test]
+    fn dummy_ammo_overrides_inventory_reserve_and_cancel_rejects_finishing() {
+        let gun = ak47_data();
+        let mut item = GunItemState::new_for_gun(ResourceId::parse("tacz:ak47").unwrap(), &gun);
+        item.ammo_count = 0;
+        item.has_bullet_in_barrel = false;
+        item.dummy_ammo = 0;
+        item.max_dummy_ammo = 60;
+
+        let mut st = ShooterState::default();
+        // Inventory reserve is 999, but dummy_ammo is active and empty -> NoReserveAmmo.
+        assert_eq!(
+            try_reload(1_000, 999, 30, gun.rpm, &gun, &item, &mut st),
+            ReloadStartResult::NoReserveAmmo
+        );
+
+        // With 5 dummy rounds, reload caps at 5 even when inventory reserve is 999.
+        item.dummy_ammo = 5;
+        assert_eq!(
+            try_reload(1_000, 999, 30, gun.rpm, &gun, &item, &mut st),
+            ReloadStartResult::StartedEmpty
+        );
+        // Cancel works during Feeding.
+        assert!(cancel_reload(&mut st));
+        assert_eq!(st.reload_state, ReloadState::NotReloading);
+
+        // Restart reload and feed at 2000ms -> enters EmptyReloadFinishing.
+        assert_eq!(
+            try_reload(1_000, 999, 30, gun.rpm, &gun, &item, &mut st),
+            ReloadStartResult::StartedEmpty
+        );
+        assert_eq!(
+            tick_reload(3_000, 999, 30, &gun, &mut item, &mut st),
+            ReloadTickEvent::Fed {
+                consumed_ammo: 5,
+                is_empty: true,
+            }
+        );
+        assert_eq!(st.reload_state, ReloadState::EmptyReloadFinishing);
+        assert_eq!(item.ammo_count, 4);
+        assert!(item.has_bullet_in_barrel);
+        // Extracting dummy ammo leaves uses_dummy_ammo() == true while max_dummy_ammo > 0.
+        assert_eq!(item.extract_dummy_ammo(5), 5);
+        assert_eq!(item.dummy_ammo, 0);
+        assert!(item.uses_dummy_ammo());
+
+        // Cancel MUST NOT abort Finishing (`P1-H8`).
+        assert!(!cancel_reload(&mut st));
+        assert_eq!(st.reload_state, ReloadState::EmptyReloadFinishing);
+        assert_eq!(
+            tick_reload(3_600, 0, 30, &gun, &mut item, &mut st),
+            ReloadTickEvent::Finished { is_empty: true }
+        );
+        assert_eq!(st.reload_state, ReloadState::NotReloading);
     }
 }

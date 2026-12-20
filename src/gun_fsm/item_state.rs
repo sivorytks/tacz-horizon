@@ -114,6 +114,36 @@ impl GunItemState {
         self.attachments.get(&slot)
     }
 
+    /// Whether this gun draws/refunds from its internal `dummy_ammo` pool instead of inventory
+    /// (`GunItemDataAccessor.java:49-51`).
+    #[inline]
+    pub fn uses_dummy_ammo(&self) -> bool {
+        self.max_dummy_ammo > 0 || self.dummy_ammo > 0
+    }
+
+    /// Adds or subtracts dummy ammo, clamped to `[0, max_dummy_ammo]` when `max_dummy_ammo > 0`
+    /// (`GunItemDataAccessor.java:63-75`).
+    pub fn add_dummy_ammo(&mut self, delta: i64) {
+        if !self.uses_dummy_ammo() {
+            return;
+        }
+        let cap = if self.max_dummy_ammo > 0 {
+            self.max_dummy_ammo as i64
+        } else {
+            i32::MAX as i64
+        };
+        let next = (self.dummy_ammo as i64 + delta).clamp(0, cap);
+        self.dummy_ammo = next as u32;
+    }
+
+    /// Extracts up to `need` rounds from the dummy ammo pool, returning the amount taken
+    /// (`AbstractGunItem.java:217-223`).
+    pub fn extract_dummy_ammo(&mut self, need: u32) -> u32 {
+        let take = self.dummy_ammo.min(need);
+        self.dummy_ammo -= take;
+        take
+    }
+
     /// Installs an attachment into `slot`, returning any previous attachment.
     pub fn install_attachment(
         &mut self,

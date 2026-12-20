@@ -31,20 +31,20 @@ When each subagent completes, immediately append its **verified findings** to th
 - [x] **P1-C1** `force_aim_exit_on_reload`/`on_bolt` defeated in `aux_actions.rs:40-43,52-54`, `reload_bolt.rs:142-145,270-273` (hard-snaps `aiming_progress=0`), `runtime.rs:1848-1854` (unconditional `cr.is_aiming=false`), AND `lib.rs:672-674` unconditionally overwrites `cr.is_aiming = input.is_aiming` (reverts Refit/reload/switch clears!).
 - [x] **P1-C2** Burst `min_interval` measured from last burst round (`shoot.rs:322`), BPM clamped to `1200` (`shoot.rs:94,100-106`), `min_interval==0` fallback wrong + `>=5ms` clamp (`shoot.rs:110-116`), `count.max(1)` (`:263`), 20 Hz tick quantization (`runtime.rs:724`).
 - [x] **P1-C3** Manual-action `bolt_feed_time`/`bolt_action_time` completely ignored (hardcoded `0.45s`/`0.85s` in `reload_bolt.rs:12-14`, `service.rs:96-97`, missing fields in `gun_data.rs`).
-- [ ] **P1-C4** `dummy_ammo`/`max_dummy_ammo` completely dead in gameplay (`runtime.rs:270,286,1146,1548`, `workshop.rs:257`, `reload_bolt.rs`).
+- [x] **P1-C4** `dummy_ammo`/`max_dummy_ammo` completely dead in gameplay (`runtime.rs:270,286,1146,1548`, `workshop.rs:257`, `reload_bolt.rs`).
 - [ ] **P1-C5** Timestamp `alpha` validation/resync broken (`base_timestamp_ms=0`, ignores `SERVER_SHOOT_NETWORK_CHECK`, hardcodes `tick_ms=50`, never sends `s2c_sync_base_timestamp`, `on_client_sync_base_timestamp` is empty no-op at `runtime.rs:1752`).
 - [x] **P1-C6** Fixed `ChargingMode::Hold` firing while on cooldown and `ChargingMode::Delay` decaying while `!can_charge` (`shoot.rs`). *(Note: server-side `charge_progress` validation & client cooldown parity remain open.)*
 - [x] **P1-C7** Heat `lerpRPM` & `lerpInaccuracy` (`min/max_rpm_mod`, `min/max_inaccuracy` at `gun_data.rs:643-649`) completely unused.
 
 #### HIGH
-- [ ] **P1-H1** `unload_ammo` (`workshop.rs:257-272`) missing all state/cooldown/alive/spectator/inventory guards, doesn't unload `has_bullet_in_barrel`, refunds `Fuel`, ignores `dummy_ammo`.
+- [x] **P1-H1** `unload_ammo` (`workshop.rs:257-272`) missing all state/cooldown/alive/spectator/inventory guards, doesn't unload `has_bullet_in_barrel`, refunds `Fuel`, ignores `dummy_ammo`.
 - [ ] **P1-H2** Crawl missing alive/spectator/passenger/jumping/swimming/onGround/sleeping/fallFlying checks, missing 10-tick cooldown (`input.rs:231-241`), missing `ENABLE_CRAWL_WITHOUT_GUN`, missing pitch clamp `45°/30°` (`client_hooks.rs:1143-1155`).
 - [ ] **P1-H3** Sprinting never suppressed during aim/reload feeding (`runtime.rs:707`, `client_hooks.rs:646`), never cancels reload, `tick_sprint` snaps `sprint_time_s=0` (`aux_actions.rs:78-87`) instead of decaying.
 - [ ] **P1-H4** Melee ignores MUZZLE/STOCK `MeleeData`, drops `gun_data.melee.distance` (`aux_actions.rs:226`), lands 1 tick early (`:216-222`), cancels ADS (`:205-206`), omits LOS/knockback/`ATTACK_DAMAGE`/effects/exhaustion (`runtime.rs:1218-1238`).
 - [x] **P1-H5** `ReloadType::Fuel` consumes `needed` items instead of `1` (`reload_bolt.rs:197-203`).
 - [x] **P1-H6** `ReloadType::Inventory` unconditionally wipes `has_bullet_in_barrel=false` (`runtime.rs:1163-1170`).
 - [x] **P1-H7** `cool_in_inventory` cools guns with `inventory_cooling_per_tick <= 0` (`aux_actions.rs:165-169`); `heat_timestamp` never reset on draw/death (`shooter_state.rs:105-116`, `runtime.rs:639-648`).
-- [ ] **P1-H8** `cancel_reload` cancels `Finishing` too (`reload_bolt.rs:157-164`); `s2c_gun_finish_reload` never sent (`runtime.rs:416-498`).
+- [x] **P1-H8** `cancel_reload` cancels `Finishing` too (`reload_bolt.rs:157-164`); `s2c_gun_finish_reload` never sent (`runtime.rs:416-498`).
 
 #### MEDIUM
 - [x] **P1-M1** `gun_data.rs` serde defaults wrong vs Java (`BoltType::OpenBolt`, `crawl_recoil=0.5`, `hurt_bob=0.05`, `ammo=30`, `rpm=300`, `draw/put_away=0.4`, `aim/sprint=0.2`, `ChargingData`, `BurstData`, `GunMeleeData`, `GunHeatData`, `attachment_cache.rs:314` RPM fallback `300`).

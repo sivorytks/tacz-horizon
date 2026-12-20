@@ -2000,11 +2000,16 @@ impl TaczMod {
         let Ok(cr) = self.runtime.client_render.lock() else {
             return;
         };
-        let reserve = match &reserve_snap {
-            _ if infinite_reserve => 9999,
-            Some((ammo, count)) if ammo == &gd.ammo => *count,
-            // First frame with this gun: the tick has not counted its ammo yet.
-            _ => self.count_reserve_ammo(host, &gd.ammo),
+        let reserve = if infinite_reserve {
+            9999
+        } else if item.uses_dummy_ammo() {
+            item.dummy_ammo
+        } else {
+            match &reserve_snap {
+                Some((ammo, count)) if ammo == &gd.ammo => *count,
+                // First frame with this gun: the tick has not counted its ammo yet.
+                _ => self.count_reserve_ammo(host, &gd.ammo),
+            }
         };
         let disp = cr.assets.resolve_gun_display(&store, &item.gun_id);
         let ammo_style = disp.map(|d| d.ammo_count_style).unwrap_or_default();

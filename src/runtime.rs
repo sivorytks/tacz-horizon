@@ -69,7 +69,7 @@ pub(crate) fn average_rgb(tex: &crate::client_render::display_data::DecodedTextu
     (((r / n) as u32) << 16) | (((g / n) as u32) << 8) | (b / n) as u32
 }
 
-fn now_millis() -> i64 {
+pub(crate) fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -112,7 +112,7 @@ pub struct TaczRuntime {
     fsm: GunFsmService,
     ballistics: Mutex<BallisticsService>,
     in_flight: Mutex<Vec<InFlight>>,
-    shooters: Mutex<HashMap<PlayerRef, ShooterState>>,
+    pub(crate) shooters: Mutex<HashMap<PlayerRef, ShooterState>>,
     /// `(selected_slot, gun_id, put_away_time_s)` for draw carry-over and same-`gun_id` swap detection.
     last_held_guns: Mutex<HashMap<PlayerRef, (Option<usize>, ResourceId, f32)>>,
     last_positions: Mutex<HashMap<PlayerRef, [f64; 3]>>,
@@ -275,6 +275,22 @@ impl TaczRuntime {
         }
     }
 
+    fn effective_reserve_ammo(
+        &self,
+        host: &dyn ServerHost,
+        player: PlayerRef,
+        item: &GunItemState,
+        ammo: &ResourceId,
+    ) -> u32 {
+        if has_infinite_reserve(self.is_creative(host, player)) {
+            return 9999;
+        }
+        if item.uses_dummy_ammo() {
+            return item.dummy_ammo;
+        }
+        self.reserve_ammo(host, player, ammo)
+    }
+
     fn reserve_ammo(&self, host: &dyn ServerHost, player: PlayerRef, ammo: &ResourceId) -> u32 {
         if has_infinite_reserve(self.is_creative(host, player)) {
             return 9999;
@@ -377,7 +393,7 @@ impl TaczRuntime {
         let state = shooters.entry(player).or_default();
         let (res, outputs) = f(self, &store, gun_data, &cache, &mut item, state);
         drop(shooters);
-        self.apply_outputs(host, player, &store, gun_data, &item, stack, outputs);
+        self.apply_outputs(host, player, &store, gun_data, &mut item, stack, outputs);
         Some(res)
     }
 
@@ -388,17 +404,34 @@ impl TaczRuntime {
         player: PlayerRef,
         store: &GunPackStore,
         gun_data: &crate::gunpack::gun_data::GunData,
-        item: &GunItemState,
+        item: &mut GunItemState,
         mut stack: ItemStack,
         outputs: Vec<FsmOutput>,
     ) {
+        // Deduct dummy/inventory ammo BEFORE `write_to_stack` so `dummy_ammo` edits persist.
+        let is_creative = self.is_creative(host, player);
+        let mut remaining = Vec::with_capacity(outputs.len());
+        for out in outputs {
+            match out {
+                FsmOutput::ConsumeAmmo { ammo_id, count } => {
+                    if !has_infinite_reserve(is_creative) {
+                        if item.uses_dummy_ammo() {
+                            item.extract_dummy_ammo(count);
+                        } else {
+                            self.consume_ammo(host, player, &ammo_id, count);
+                        }
+                    }
+                }
+                other => remaining.push(other),
+            }
+        }
         let max = effective_max_ammo(gun_data, item, Some(store));
         item.write_to_stack(Some(host), &mut stack, max);
         if let Some(l) = host.living(player.entity()) {
             let _ = l.set_hand_item(host, Hand::Main, Some(stack));
         }
         let shooter_id = player.entity().id() as i32;
-        for out in outputs {
+        for out in remaining {
             match out {
                 FsmOutput::SpawnBullet(spec) => {
                     self.spawn(host, player, &spec, gun_data);
@@ -418,9 +451,7 @@ impl TaczRuntime {
                         );
                     }
                 }
-                FsmOutput::ConsumeAmmo { ammo_id, count } => {
-                    self.consume_ammo(host, player, &ammo_id, count)
-                }
+                FsmOutput::ConsumeAmmo { .. } => {}
                 FsmOutput::ReloadStarted { is_empty } => {
                     if let Some(net) = self.payloads.get() {
                         let _ = net.s2c_gun_reload.send(
@@ -430,6 +461,18 @@ impl TaczRuntime {
                                 shooter_id,
                                 gun_id: item.gun_id.to_string(),
                                 is_empty,
+                            },
+                        );
+                    }
+                }
+                FsmOutput::ReloadFinished { .. } => {
+                    if let Some(net) = self.payloads.get() {
+                        let _ = net.s2c_gun_finish_reload.send(
+                            host,
+                            player,
+                            &ServerMessageGunFinishReload {
+                                shooter_id,
+                                gun_id: item.gun_id.to_string(),
                             },
                         );
                     }
@@ -826,7 +869,7 @@ impl TaczRuntime {
                     }
                 }
                 match store.get_gun_data(&item.gun_id) {
-                    Some(g) => self.reserve_ammo(host, player, &g.ammo),
+                    Some(g) => self.effective_reserve_ammo(host, player, &item, &g.ammo),
                     None => {
                         self.sync_player_speed_modifiers(host, player, SpeedModifierPlan::cleared());
                         continue;
@@ -1395,7 +1438,7 @@ impl TaczRuntime {
                 let store = self.store.load_full();
                 let gd = store.get_gun_data(&item.gun_id)?;
                 let fed = gd.reload.fed_from_inventory();
-                fed.then(|| self.reserve_ammo(host, player, &gd.ammo))
+                fed.then(|| self.effective_reserve_ammo(host, player, &item, &gd.ammo))
             });
         let free = self.ammo_is_free(host, player);
         let res = self.with_gun(host, player, |s, st, gd, cache, item, state| {
@@ -1888,7 +1931,7 @@ impl NetworkPacketDispatcher for TaczRuntime {
         if gd.reload.fed_from_inventory() {
             return;
         }
-        let reserve = self.reserve_ammo(host, player, &gd.ammo);
+        let reserve = self.effective_reserve_ammo(host, player, &item, &gd.ammo);
         self.with_gun(host, player, |s, st, gd, cache, item, state| {
             let (r, out) = s
                 .fsm
@@ -1917,7 +1960,7 @@ impl NetworkPacketDispatcher for TaczRuntime {
             .and_then(|item| {
                 let store = self.store.load_full();
                 let gd = store.get_gun_data(&item.gun_id)?;
-                Some(self.reserve_ammo(host, player, &gd.ammo))
+                Some(self.effective_reserve_ammo(host, player, &item, &gd.ammo))
             })
             .unwrap_or(0);
         self.with_gun(host, player, |s, _st, gd, cache, item, state| {

@@ -205,6 +205,20 @@ pub fn cool_in_inventory(dt_s: f32, gun_data: &GunData, item: &mut GunItemState)
     }
 }
 
+/// Remaining melee cooldown in ms matching `LivingEntityMelee.java:130-133` (-5 ms grace).
+#[inline]
+pub fn get_melee_cooldown_ms(now_ms: i64, gun_data: &GunData, state: &ShooterState) -> i64 {
+    let Some(melee) = gun_data.melee.as_ref() else {
+        return 0;
+    };
+    if state.melee_timestamp < 0 {
+        return 0;
+    }
+    let extra_cooldown_s = melee.default.as_ref().map_or(0.0, |d| d.cooldown.max(0.0));
+    let total_ms = ((melee.cooldown.max(0.0) + extra_cooldown_s) * 1000.0).round() as i64 - 5;
+    (total_ms.max(0) - (now_ms - state.melee_timestamp).max(0)).max(0)
+}
+
 /// Attempts to start a firearm melee strike (stock bash / bayonet).
 pub fn try_melee(
     now_ms: i64,
@@ -222,10 +236,7 @@ pub fn try_melee(
         return MeleeStartResult::Blocked;
     }
 
-    // Match `LivingEntityMelee.java:130-133`: total cooldown = base + default/attachment extra, -5 ms grace.
-    let extra_cooldown_s = melee.default.as_ref().map_or(0.0, |d| d.cooldown.max(0.0));
-    let cooldown_ms = ((melee.cooldown.max(0.0) + extra_cooldown_s) * 1000.0).round() as i64 - 5;
-    if state.melee_timestamp >= 0 && now_ms - state.melee_timestamp < cooldown_ms.max(0) {
+    if get_melee_cooldown_ms(now_ms, gun_data, state) > 0 {
         return MeleeStartResult::Cooldown;
     }
 
