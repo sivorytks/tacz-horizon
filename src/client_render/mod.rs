@@ -514,8 +514,15 @@ impl ClientRenderState {
     }
 
     /// Updates walking inputs from the local player's movement since the last tick.
-    pub fn set_movement_env(&mut self, pos: [f64; 3], keys: [bool; 5], is_sprinting_entity: bool, on_ground: bool) {
-        let [w, a, s, d, sprint_key] = keys;
+    pub fn set_movement_env(
+        &mut self,
+        pos: [f64; 3],
+        keys: [bool; 5],
+        is_sprinting_entity: bool,
+        on_ground: bool,
+        is_crouching: bool,
+    ) {
+        let [w, a, s, d, _sprint_key] = keys;
         let (dx, dz) = match self.last_player_pos {
             Some(p) => (pos[0] - p[0], pos[2] - p[2]),
             None => (0.0, 0.0),
@@ -542,14 +549,19 @@ impl ClientRenderState {
         env.input_left = a;
         env.input_right = d;
         env.on_ground = self.last_on_ground;
-        let sprinting = !self.is_aiming
-            && (is_sprinting_entity || (sprint_key && w && speed > 0.15) || (w && speed > 0.24));
-        let kind = if speed < 0.01 || !on_ground {
-            "idle"
-        } else if sprinting {
+        // Exact match to TaCZ `TickAnimationEvent.java:31-37`: driven by `input.getMoveVector()`,
+        // NOT horizontal velocity (so abrupt W->S reversals crossfade smoothly without snapping to
+        // idle, and airborne motion stays in run/walk so Lua blends into run_hold/idle).
+        let move_x = (d as i32 - a as i32) as f32;
+        let move_z = (w as i32 - s as i32) as f32;
+        let has_move_input = (move_x * move_x + move_z * move_z) > 0.0001;
+        let is_moving_slowly = is_crouching || env.crawl;
+        let kind = if !is_moving_slowly && is_sprinting_entity {
             "run"
-        } else {
+        } else if !is_moving_slowly && has_move_input {
             "walk"
+        } else {
+            "idle"
         };
         self.anim_fsm.set_movement(kind);
     }
@@ -1079,6 +1091,13 @@ impl ClientRenderState {
             ads_now.clamp(0.0, 1.0) as f64
         };
         self.anim_fsm.env.now_ms = now_millis() as f64;
+        self.anim_fsm.env.shoot_cooldown_ms = if self.anim_fsm.env.last_shoot_ms > 0.0 {
+            (self.anim_fsm.env.last_shoot_ms + self.anim_fsm.env.shoot_interval_ms
+                - self.anim_fsm.env.now_ms)
+                .max(0.0)
+        } else {
+            0.0
+        };
         // Walk and run animations are driven by distance walked, which only moves at 20 Hz.
         if let Some(at) = self.walk_at {
             let part = f64::from(now.duration_since(at).as_secs_f32() / 0.05).clamp(0.0, 1.0);

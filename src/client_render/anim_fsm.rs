@@ -65,6 +65,9 @@ pub struct GunAnimationStateContext {
     pub shell_events: Vec<i64>,
     pub hide_crosshair: bool,
     last_move: String,
+    /// Per-track captured pose when a transition interrupts another in-flight transition
+    /// (`ObjectAnimationRunner.java:132-188`): `(line, idx) -> (target_serial, bone_name -> samples)`.
+    track_from_poses: HashMap<(i64, i64), (i64, HashMap<String, BoneChannelSamples>)>,
     /// Precompiled bone-indexed animation tables for the currently bound `BakedGeoModel`.
     bound_model_id: String,
     bound_root_idx: Option<usize>,
@@ -109,6 +112,7 @@ impl GunAnimationStateContext {
                 self.sound_marks.clear();
                 self.shell_events.clear();
                 self.last_move.clear();
+                self.track_from_poses.clear();
                 true
             }
             Err(e) => {
@@ -163,6 +167,110 @@ impl GunAnimationStateContext {
         self.refresh_active_compiled();
     }
 
+    /// Captures the live interpolated bone pose of any track whose in-flight transition was
+    /// interrupted by a new clip (`ObjectAnimationRunner.java:132-188`), so rapid direction changes
+    /// (`W -> S -> W`, `run -> stop -> walk`) never snap back to the start of the previous clip.
+    fn capture_interrupted_transitions(&mut self, next_tracks: &[TrackOut]) {
+        // Drop snapshots for tracks that are no longer transitioning.
+        let mut active_keys: Vec<(i64, i64, i64)> = Vec::with_capacity(next_tracks.len());
+        for nt in next_tracks {
+            if nt.trans_dur > 0.0 && !nt.prev_name.is_empty() {
+                active_keys.push((nt.line, nt.idx, nt.serial));
+            }
+        }
+        self.track_from_poses.retain(|&(l, i), (ser, _)| {
+            active_keys.iter().any(|&(al, ai, aser)| al == l && ai == i && aser == *ser)
+        });
+
+        for nt in next_tracks {
+            if nt.trans_dur <= 0.0 || nt.prev_name.is_empty() {
+                continue;
+            }
+            let key = (nt.line, nt.idx);
+            let Some(old) = self.tracks.iter().find(|t| t.line == nt.line && t.idx == nt.idx) else {
+                continue;
+            };
+            if old.serial == nt.serial || old.trans_dur <= 0.0 || old.prev_name.is_empty() {
+                continue;
+            }
+            // Collect all bones affected by either side of the interrupted blend.
+            let mut bone_names: Vec<String> = Vec::new();
+            let mut push_unique = |name: &str| {
+                if !bone_names.iter().any(|b| b == name) {
+                    bone_names.push(name.to_owned());
+                }
+            };
+            if let Some(c) = self.clip(&old.name) {
+                for bn in c.bones.keys() {
+                    push_unique(bn);
+                }
+            }
+            if let Some(p) = self.clip(&old.prev_name) {
+                for bn in p.bones.keys() {
+                    push_unique(bn);
+                }
+            }
+            let old_snap = self
+                .track_from_poses
+                .get(&key)
+                .filter(|(ser, _)| *ser == old.serial)
+                .map(|(_, m)| m.clone());
+            if let Some(ref m) = old_snap {
+                for bn in m.keys() {
+                    push_unique(bn);
+                }
+            }
+            let a = ease_out_quartic((old.trans_t / old.trans_dur).clamp(0.0, 1.0));
+            let base_pos = [0.0; 3];
+            let base_rot = [0.0; 3];
+            let base_scale = [1.0, 1.0, 1.0];
+            let skip_recover = old.prev_skip_recover;
+            let mut captured = HashMap::with_capacity(bone_names.len());
+            for bn in bone_names {
+                let cur_ch = self
+                    .clip(&old.name)
+                    .map(|c| sample_anim_bone_channels(c, &bn, old.time))
+                    .unwrap_or_default();
+                let prev_ch = if let Some(ref m) = old_snap {
+                    m.get(&bn).cloned().unwrap_or_default()
+                } else {
+                    self.clip(&old.prev_name)
+                        .map(|p| sample_anim_bone_channels(p, &bn, old.prev_time))
+                        .unwrap_or_default()
+                };
+                let blend_vec = |prev: Option<[f32; 3]>, cur: Option<[f32; 3]>, base: [f32; 3]| {
+                    match (prev, cur) {
+                        (None, None) => None,
+                        (Some(p), Some(c)) => Some(lerp3(p, c, a)),
+                        (Some(_), None) if skip_recover => None,
+                        (Some(p), None) => Some(lerp3(p, base, a)),
+                        (None, Some(c)) => Some(lerp3(base, c, a)),
+                    }
+                };
+                let blend_rot = |prev: Option<[f32; 3]>, cur: Option<[f32; 3]>, base: [f32; 3]| {
+                    match (prev, cur) {
+                        (None, None) => None,
+                        (Some(p), Some(c)) => Some(slerp_euler_zyx_deg(p, c, a)),
+                        (Some(_), None) if skip_recover => None,
+                        (Some(p), None) => Some(slerp_euler_zyx_deg(p, base, a)),
+                        (None, Some(c)) => Some(slerp_euler_zyx_deg(base, c, a)),
+                    }
+                };
+                let sample = BoneChannelSamples {
+                    position: blend_vec(prev_ch.position, cur_ch.position, base_pos),
+                    rotation: blend_rot(prev_ch.rotation, cur_ch.rotation, base_rot),
+                    scale: blend_vec(prev_ch.scale, cur_ch.scale, base_scale),
+                };
+                if sample.position.is_some() || sample.rotation.is_some() || sample.scale.is_some() {
+                    captured.insert(bn, sample);
+                }
+            }
+            if !captured.is_empty() {
+                self.track_from_poses.insert(key, (nt.serial, captured));
+            }
+        }
+    }
+
     fn refresh_active_compiled(&mut self) {
         self.active_compiled.clear();
         self.active_compiled.reserve(self.tracks.len());
@@ -189,12 +297,12 @@ impl GunAnimationStateContext {
         true
     }
 
-    /// Reports the movement kind (`idle`/`walk`/`run`) to the machine when it changes.
+    /// Reports the movement kind (`idle`/`walk`/`run`) every client tick, matching TaCZ
+    /// `TickAnimationEvent.java:21-42` so states recover immediately after reloads/interrupts.
     pub fn set_movement(&mut self, kind: &str) {
-        if self.last_move != kind {
-            self.last_move = kind.to_owned();
-            self.sm_trigger(kind);
-        }
+        self.last_move.clear();
+        self.last_move.push_str(kind);
+        let _ = self.sm_trigger(kind);
     }
 
     fn clip(&self, name: &str) -> Option<&BedrockAnimation> {
@@ -243,7 +351,12 @@ impl GunAnimationStateContext {
             };
 
             let eff = if t.trans_dur > 0.0 && !t.prev_name.is_empty() {
-                let prev_ch = if use_indexed {
+                let prev_ch = if let Some((snap_serial, snap_bones)) =
+                    self.track_from_poses.get(&(t.line, t.idx))
+                    && *snap_serial == t.serial
+                {
+                    snap_bones.get(bone_name).cloned().unwrap_or_default()
+                } else if use_indexed {
                     let bi = bone_idx.unwrap_or(0);
                     self.active_compiled[ti]
                         .1
@@ -255,11 +368,13 @@ impl GunAnimationStateContext {
                         .map(|p| sample_anim_bone_channels(p, bone_name, t.prev_time))
                         .unwrap_or_default()
                 };
-                let a = ease_out_quartic(t.trans_t / t.trans_dur);
+                let a = ease_out_quartic((t.trans_t / t.trans_dur).clamp(0.0, 1.0));
+                let skip_recover = t.prev_skip_recover;
                 let blend_vec = |prev: Option<[f32; 3]>, cur: Option<[f32; 3]>, base: [f32; 3]| {
                     match (prev, cur) {
                         (None, None) => None,
                         (Some(p), Some(c)) => Some(lerp3(p, c, a)),
+                        (Some(_), None) if skip_recover => None,
                         (Some(p), None) => Some(lerp3(p, base, a)),
                         (None, Some(c)) => Some(lerp3(base, c, a)),
                     }
@@ -268,6 +383,7 @@ impl GunAnimationStateContext {
                     match (prev, cur) {
                         (None, None) => None,
                         (Some(p), Some(c)) => Some(slerp_euler_zyx_deg(p, c, a)),
+                        (Some(_), None) if skip_recover => None,
                         (Some(p), None) => Some(slerp_euler_zyx_deg(p, base, a)),
                         (None, Some(c)) => Some(slerp_euler_zyx_deg(base, c, a)),
                     }
@@ -340,12 +456,17 @@ impl GunAnimationStateContext {
     }
 
     /// Sound keyframes crossed by the tracks since the previous update.
+    /// Matches `ObjectAnimationRunner.java:254-267`: sound effects pause during transitions.
     fn sm_collect_sounds(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         let mut seen = Vec::new();
         for t in &self.tracks {
             let key = (t.line, t.idx);
             seen.push(key);
+            if t.trans_dur > 0.0 {
+                self.sound_marks.insert(key, (t.serial, t.time));
+                continue;
+            }
             let from = match self.sound_marks.get(&key) {
                 Some(&(serial, last)) if serial == t.serial => last,
                 _ => -1e-4,
@@ -515,6 +636,7 @@ impl GunAnimationStateContext {
         self.shell_events.clear();
         self.hide_crosshair = false;
         self.last_move.clear();
+        self.track_from_poses.clear();
         self.env.reload_state = 0;
     }
 
@@ -678,6 +800,7 @@ impl GunAnimationStateContext {
             sm.set_env(&self.env);
             match sm.update(dt_s) {
                 Ok(out) => {
+                    self.capture_interrupted_transitions(&out.tracks);
                     self.tracks = out.tracks;
                     self.refresh_active_compiled();
                     self.shell_events.extend(out.shells);
@@ -922,6 +1045,82 @@ mod tests {
         assert_eq!(reload_anim_speed_scale(10.0, 1.0), 2.5);
         assert_eq!(reload_anim_speed_scale(0.5, 5.0), 0.5);
         assert_eq!(reload_anim_speed_scale(0.0, 2.0), 1.0);
+    }
+
+    #[test]
+    fn mid_transition_interrupt_preserves_live_pose_without_snap() {
+        let clips = parse_bedrock_animations(
+            r#"{
+                "format_version": "1.8.0",
+                "animations": {
+                    "walk_fwd": { "loop": true, "animation_length": 1.0, "bones": { "root": { "position": [0, 0, 10] } } },
+                    "walk_bwd": { "loop": true, "animation_length": 1.0, "bones": { "root": { "position": [0, 0, -10] } } },
+                    "idle":     { "loop": true, "animation_length": 1.0, "bones": { "root": { "position": [0, 0, 0] } } }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut fsm = GunAnimationStateContext::default();
+        fsm.set_clips(clips, None);
+        // Simulate an in-flight blend from walk_fwd (z=+10) -> walk_bwd (z=-10) at t=0.05 / 0.4.
+        fsm.tracks = vec![TrackOut {
+            line: 2,
+            idx: 0,
+            serial: 1,
+            name: "walk_bwd".to_owned(),
+            time: 0.05,
+            length: 1.0,
+            blending: true,
+            looping: true,
+            trans_t: 0.05,
+            trans_dur: 0.4,
+            prev_name: "walk_fwd".to_owned(),
+            prev_time: 0.35,
+            prev_skip_recover: false,
+        }];
+        let before = fsm.sm_sample_bone("root").position[2];
+        assert!(before > -10.0 && before < 10.0, "expected mid-blend z, got {before}");
+
+        // Interrupt immediately into `idle` (z=0): live pose must be captured, NOT reset to -10.
+        let next = vec![TrackOut {
+            line: 2,
+            idx: 0,
+            serial: 2,
+            name: "idle".to_owned(),
+            time: 0.0,
+            length: 1.0,
+            blending: true,
+            looping: true,
+            trans_t: 0.0,
+            trans_dur: 0.4,
+            prev_name: "walk_bwd".to_owned(),
+            prev_time: 0.05,
+            prev_skip_recover: false,
+        }];
+        fsm.capture_interrupted_transitions(&next);
+        fsm.tracks = next;
+        let after = fsm.sm_sample_bone("root").position[2];
+        assert!(
+            (after - before).abs() < 1e-4,
+            "mid-transition interrupt snapped from {before} to {after}"
+        );
+    }
+
+    #[test]
+    fn movement_env_triggers_walk_on_w_to_s_reversal_and_idle_when_crouching() {
+        let mut cr = crate::client_render::ClientRenderState::default();
+        // Zero velocity during an abrupt W -> S reversal must still stay in "walk" (not "idle").
+        cr.set_movement_env([0.0, 0.0, 0.0], [false, false, true, false, false], false, true, false);
+        assert_eq!(cr.anim_fsm.last_move, "walk");
+        // Airborne with move key held stays in "walk" so Lua blends smoothly to idle/run_hold.
+        cr.set_movement_env([0.0, 1.0, 0.0], [true, false, false, false, false], false, false, false);
+        assert_eq!(cr.anim_fsm.last_move, "walk");
+        // Crouching triggers "idle" (matching TaCZ `isMovingSlowly()`).
+        cr.set_movement_env([0.0, 1.0, 0.0], [true, false, false, false, false], false, true, true);
+        assert_eq!(cr.anim_fsm.last_move, "idle");
+        // Sprinting (not crouching) triggers "run".
+        cr.set_movement_env([0.0, 1.0, 0.0], [true, false, false, false, true], true, true, false);
+        assert_eq!(cr.anim_fsm.last_move, "run");
     }
 }
 

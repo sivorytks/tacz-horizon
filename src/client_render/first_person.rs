@@ -82,20 +82,8 @@ impl Mat {
 #[derive(Default)]
 pub struct FpScratch {
     stack: Vec<Mat>,
-    /// Optional interpolated `(walk_dist, bob)` mirroring Horizon's `bob_view` matrix so
-    /// GPU PiP lens/reticle projection stays glued to the 3D scope housing while walking.
+    /// Unused placeholder retained for API compatibility (`pip_hand_drawn` uses `HandDrawn::view_proj`).
     pub view_bob: Option<(f32, f32)>,
-}
-
-/// Computes Horizon's exact `GameRenderer.bobView` matrix (`horizon-client-render/src/camera.rs:1032`).
-fn bob_view_mat(walk: f32, bob: f32) -> Mat {
-    if bob.abs() <= 1e-6 {
-        return Mat::IDENTITY;
-    }
-    let w = walk * std::f32::consts::PI;
-    Mat::translation([w.sin() * bob * 0.5, -(w.cos() * bob).abs(), 0.0])
-        .mul(Mat::rotation([0.0, 0.0, 1.0], w.sin() * bob * 3.0))
-        .mul(Mat::rotation([1.0, 0.0, 0.0], ((w - 0.2).cos() * bob).abs() * 5.0))
 }
 
 /// The first-person draw context plus a mirrored pose matrix and borrowed scratch buffer.
@@ -398,6 +386,8 @@ fn draw_bone_recursive(
                         muzzle_out.pip_lens = Some(super::pip_scope::PipLensCapture {
                             center_ratio: c,
                             radius_ratio,
+                            lens_center_view: p_mid,
+                            lens_edge_view: p_edge,
                             scope_mat: draw.m.0,
                         });
                     }
@@ -846,13 +836,11 @@ pub fn render_first_person_gun(
         0xFFFFFF
     };
 
-    // Build root pose matrix directly (and mirror to `raw_draw`).
-    // Horizon applies `bob_view` outside `render_hand`, so pre-multiply it onto `root_m` only
-    // (NOT `raw_draw`) to keep the GPU PiP lens/reticle locked to the 3D scope tube while walking.
-    let mut root_m = match scratch.view_bob {
-        Some((walk, bob)) => bob_view_mat(walk, bob),
-        None => Mat::IDENTITY,
-    };
+    // `pip_hand_drawn` projects `lens_center_view` / `lens_edge_view` / reticle quads through
+    // Horizon's exact `HandDrawn::view_proj` (`hand_projection * frame.bob * view`), so `root_m`
+    // stays strictly in hand view space with zero manually guessed `bob_view` matrix.
+    let mut root_m = Mat::IDENTITY;
+    let _ = scratch.view_bob;
     raw_draw.push();
 
     // The game has already turned the hands by its own lag (`Rx(x) * Ry(y)` in Horizon's
@@ -1041,17 +1029,6 @@ mod tests {
             let expected = if i % 5 == 0 { 1.0 } else { 0.0 };
             assert!((v - expected).abs() < 1e-4, "matrix[{i}] = {v}, expected {expected}");
         }
-    }
-
-    #[test]
-    fn bob_view_matrix_is_identity_when_still_and_shifts_when_walking() {
-        let still = bob_view_mat(1.23, 0.0);
-        for (i, v) in still.0.iter().enumerate() {
-            let expected = if i % 5 == 0 { 1.0 } else { 0.0 };
-            assert!((v - expected).abs() < 1e-6);
-        }
-        let moving = bob_view_mat(0.5, 0.08);
-        assert!(moving.0[12] > 0.01, "expected positive X bob at walk=0.5, got {}", moving.0[12]);
     }
 
     #[test]

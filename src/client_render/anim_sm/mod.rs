@@ -35,6 +35,8 @@ pub struct TrackOut {
     pub trans_dur: f32,
     pub prev_name: String,
     pub prev_time: f32,
+    /// `true` when the outgoing clip had `PLAY_ONCE_STOP` (`ObjectAnimationRunner.java:359`).
+    pub prev_skip_recover: bool,
 }
 
 #[derive(Default)]
@@ -305,6 +307,7 @@ impl AnimSm {
                             trans_dur: num(9) as f32,
                             prev_name: text(10),
                             prev_time: num(11) as f32,
+                            prev_skip_recover: boolean(12),
                         };
                         sh_track.borrow_mut().tracks.push(t);
                         stack.clear();

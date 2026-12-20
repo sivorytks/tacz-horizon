@@ -43,7 +43,8 @@ local ctx = setmetatable({}, Ctx)
 
 local function new_track()
     return { state = "empty", name = "", mode = LOOP, blending = false, time = 0, length = 0,
-             trans_dur = 0, trans_t = 0, prev_name = "", prev_time = 0, serial = 0, started_cb = -1 }
+             trans_dur = 0, trans_t = 0, prev_name = "", prev_time = 0, prev_length = 0,
+             prev_mode = LOOP, serial = 0, started_cb = -1 }
 end
 
 function Ctx:ensureTrackLineSize(n)
@@ -98,9 +99,13 @@ function Ctx:runAnimation(name, track, blending, play_type, transition)
     if track.state ~= "empty" and transition > 0 and track.name ~= "" then
         track.prev_name = track.name
         track.prev_time = track.time
+        track.prev_length = track.length
+        track.prev_mode = track.mode
         track.trans_dur = transition
     else
         track.prev_name = ""
+        track.prev_length = 0
+        track.prev_mode = LOOP
         track.trans_dur = 0
     end
     track.trans_t = 0
@@ -276,8 +281,22 @@ function __sm_update(dt)
                 end
             end
             if t.trans_dur > 0 then
+                -- Match `AnimationController.java:158-174`: outgoing clip keeps advancing during transition.
+                t.prev_time = t.prev_time + dt
+                if t.prev_mode == LOOP then
+                    if t.prev_length > 0 and t.prev_time >= t.prev_length then
+                        t.prev_time = t.prev_time % t.prev_length
+                    end
+                elseif t.prev_length > 0 and t.prev_time >= t.prev_length then
+                    t.prev_time = t.prev_length
+                end
                 t.trans_t = t.trans_t + dt
-                if t.trans_t >= t.trans_dur then t.trans_dur = 0; t.prev_name = "" end
+                if t.trans_t >= t.trans_dur then
+                    t.trans_dur = 0
+                    t.prev_name = ""
+                    t.prev_length = 0
+                    t.prev_mode = LOOP
+                end
             end
         end
     end
@@ -297,7 +316,8 @@ function __sm_snapshot()
             local t = l[ti]
             if t.state ~= "empty" and t.name ~= "" then
                 __emit_track(li - 1, ti - 1, t.serial, t.name, t.time, t.length, t.blending,
-                    t.mode == LOOP, t.trans_t, t.trans_dur, t.prev_name, t.prev_time)
+                    t.mode == LOOP, t.trans_t, t.trans_dur, t.prev_name, t.prev_time,
+                    t.prev_mode == PLAY_ONCE_STOP)
             end
         end
     end

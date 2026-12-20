@@ -644,10 +644,18 @@ impl TaczMod {
                         host.is_key_down("key.keyboard.left.control"),
                     ];
                     let is_sprinting = player.entity().is_sprinting(host).unwrap_or(false);
+                    let crouch_key = host.is_key_down("key.keyboard.left.shift");
+                    let is_crouching = crouch_key
+                        || player.entity().is_crouching(host).unwrap_or(false);
                     let flying = player.abilities(host).is_some_and(|a| a.flying);
                     let on_ground = !flying && player.entity().on_ground(host).unwrap_or(true);
-                    cr.set_movement_env([pos[0], pos[1], pos[2]], keys, is_sprinting, on_ground);
-                    let crouch_key = host.is_key_down("key.keyboard.left.shift");
+                    cr.set_movement_env(
+                        [pos[0], pos[1], pos[2]],
+                        keys,
+                        is_sprinting,
+                        on_ground,
+                        is_crouching,
+                    );
                     let sprint_move = is_sprinting || (keys[4] && keys[0]);
                     let can_slide = store
                         .get_gun_data(&item.gun_id)
@@ -920,22 +928,9 @@ impl TaczMod {
         );
         if let Some(baked) = cr.get_or_bake_gun_model(&store, &item.gun_id).cloned() {
             cr.anim_fsm.bind_model(&baked);
-            let part = cr
-                .walk_at
-                .map(|at| at.elapsed().as_secs_f32() / 0.05)
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0);
-            let wda = cr.walk_dist - cr.walk_prev;
-            // Match Horizon `ClientAvatarState::backwards_interpolated_walk_distance` (`camera.rs:980`).
-            let bob_walk = -(cr.walk_dist + wda * f64::from(part)) as f32;
-            let bob_amp = cr.bob_prev + (cr.bob_val - cr.bob_prev) * part;
             let cr_ref = &mut *cr;
-            cr_ref.fp_scratch.view_bob =
-                if bob_amp > 1e-4 && ads >= 0.88 && refit.is_none() {
-                    Some((bob_walk, bob_amp))
-                } else {
-                    None
-                };
+            // PiP lens/reticle projection reads Horizon's exact `HandDrawn::view_proj` directly.
+            cr_ref.fp_scratch.view_bob = None;
             let arm_skin = if hide_arms {
                 None
             } else {
@@ -980,11 +975,24 @@ impl TaczMod {
             {
                 // Fully opaque once `first_person` snaps past `ads >= 0.88` (no semi-transparent
                 // lens ghosting over the rifle receiver).
+                let (cam_yaw, cam_pitch) = host
+                    .camera()
+                    .map(|c| (c.yaw, c.pitch))
+                    .or_else(|| {
+                        host.local_player()
+                            .and_then(|p| p.entity().rotation(host))
+                            .map(|r| (r[0], r[1]))
+                    })
+                    .unwrap_or((0.0, 0.0));
                 crate::client_render::pip_scope::set_draw_frame(
                     crate::client_render::pip_scope::PipDrawFrame {
                         active: true,
                         center_ratio: lens.center_ratio,
                         radius_ratio: lens.radius_ratio,
+                        lens_center_view: lens.lens_center_view,
+                        lens_edge_view: lens.lens_edge_view,
+                        cam_yaw,
+                        cam_pitch,
                         scope_mat: lens.scope_mat,
                         hand_fov_deg: HORIZON_HAND_FOV_DEG,
                         opening: 1.0,

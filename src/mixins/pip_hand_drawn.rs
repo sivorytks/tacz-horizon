@@ -21,6 +21,7 @@ fn pip_hand_drawn(hand: &mut HandDrawn<'_>) {
 
     ::tacz_horizon::client_render::pip_scope::with_hand_draw(
         hand.size,
+        hand.view_proj.to_cols_array(),
         |payload, captured_slot, gpu_slot, reticle_scratch, logged_formats| {
             let Some(captured) = captured_slot
                 .as_ref()

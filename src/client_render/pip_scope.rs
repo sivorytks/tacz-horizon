@@ -642,6 +642,10 @@ pub struct PipLensCapture {
     pub center_ratio: [f32; 2],
     /// Angular radius `r / -z` in hand view space.
     pub radius_ratio: f32,
+    /// Exact lens center `[x, y, z]` in hand view space (projected via Horizon's `hand.view_proj`).
+    pub lens_center_view: [f32; 3],
+    /// Exact lens edge point `[x, y, z]` in hand view space (radius anchor).
+    pub lens_edge_view: [f32; 3],
     /// Column-major 4×4 matrix of the scope attachment mount in hand view space.
     pub scope_mat: [f32; 16],
 }
@@ -652,6 +656,11 @@ pub struct PipDrawFrame {
     pub active: bool,
     pub center_ratio: [f32; 2],
     pub radius_ratio: f32,
+    pub lens_center_view: [f32; 3],
+    pub lens_edge_view: [f32; 3],
+    /// Camera rotation matching Horizon's `Camera.yaw` / `Camera.pitch` for this frame.
+    pub cam_yaw: f32,
+    pub cam_pitch: f32,
     pub scope_mat: [f32; 16],
     pub hand_fov_deg: f32,
     pub opening: f32,
@@ -666,6 +675,10 @@ impl Default for PipDrawFrame {
             active: false,
             center_ratio: [0.0, 0.0],
             radius_ratio: 0.25,
+            lens_center_view: [0.0, 0.0, -1.0],
+            lens_edge_view: [0.25, 0.0, -1.0],
+            cam_yaw: 0.0,
+            cam_pitch: 0.0,
             scope_mat: [
                 1.0, 0.0, 0.0, 0.0,
                 0.0, 1.0, 0.0, 0.0,
@@ -681,34 +694,126 @@ impl Default for PipDrawFrame {
     }
 }
 
+/// Exact column-major `view_matrix(yaw, pitch)` matching Horizon `camera.rs:480-484`.
+fn horizon_view_matrix(yaw_deg: f32, pitch_deg: f32) -> [f32; 16] {
+    let half_y = (std::f32::consts::PI - yaw_deg.to_radians()) * 0.5;
+    let half_x = (-pitch_deg.to_radians()) * 0.5;
+    let (sy, cy) = half_y.sin_cos();
+    let (sx, cx) = half_x.sin_cos();
+    // `Quat::rotation_yxz(PI - yaw, -pitch, 0.0)` conjugated: `(-qx, -qy, -qz, qw)`.
+    let x = -cy * sx;
+    let y = -sy * cx;
+    let z = sy * sx;
+    let w = cy * cx;
+    let (xx, yy, zz) = (x * x, y * y, z * z);
+    let (xy, xz, yz) = (x * y, x * z, y * z);
+    let (wx, wy, wz) = (w * x, w * y, w * z);
+    [
+        1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz),       2.0 * (xz - wy),       0.0,
+        2.0 * (xy - wz),       1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx),       0.0,
+        2.0 * (xz + wy),       2.0 * (yz - wx),       1.0 - 2.0 * (xx + yy), 0.0,
+        0.0,                   0.0,                   0.0,                   1.0,
+    ]
+}
+
+fn transpose_mat4(m: &[f32; 16]) -> [f32; 16] {
+    [
+        m[0], m[4], m[8],  m[12],
+        m[1], m[5], m[9],  m[13],
+        m[2], m[6], m[10], m[14],
+        m[3], m[7], m[11], m[15],
+    ]
+}
+
+fn mul_mat4(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c * 4 + r] = (0..4).map(|k| a[k * 4 + r] * b[c * 4 + k]).sum();
+        }
+    }
+    out
+}
+
+fn project_with_mat4(vp: &[f32; 16], p: [f32; 3]) -> Option<[f32; 2]> {
+    let x = vp[0] * p[0] + vp[4] * p[1] + vp[8] * p[2] + vp[12];
+    let y = vp[1] * p[0] + vp[5] * p[1] + vp[9] * p[2] + vp[13];
+    let w = vp[3] * p[0] + vp[7] * p[1] + vp[11] * p[2] + vp[15];
+    if w <= 1e-4 {
+        return None;
+    }
+    Some([x / w, y / w])
+}
+
+/// Extracts exact `hand_projection * frame.bob` from Horizon's `HandDrawn::view_proj`
+/// (`hand_projection * frame.bob * view`) so PiP lens & reticle share the exact same
+/// `bob_view`, `bob_hurt`, `view_bobbing` toggle, and `hand_fov_degrees` as the 3D scope housing.
+pub fn extract_hand_vp_view_space(
+    hand_view_proj: &[f32; 16],
+    cam_yaw: f32,
+    cam_pitch: f32,
+) -> [f32; 16] {
+    let view = horizon_view_matrix(cam_yaw, cam_pitch);
+    let view_inv = transpose_mat4(&view);
+    mul_mat4(hand_view_proj, &view_inv)
+}
+
 /// Snapshot passed to `pip_hand_drawn` in one lock acquisition.
 pub struct PipRenderPayload {
     pub draw: PipDrawFrame,
     pub center_ndc: [f32; 2],
     pub radii_ndc: [f32; 2],
+    /// Exact `hand_projection * frame.bob` matrix from Horizon when provided by `pip_hand_drawn`.
+    pub hand_vp_view_space: Option<[f32; 16]>,
 }
 
 impl PipRenderPayload {
     pub fn from_frame(frame: PipDrawFrame, screen_size: [u32; 2]) -> Option<Self> {
+        Self::from_frame_with_hand_vp(frame, screen_size, None)
+    }
+
+    pub fn from_frame_with_hand_vp(
+        frame: PipDrawFrame,
+        screen_size: [u32; 2],
+        hand_view_proj: Option<[f32; 16]>,
+    ) -> Option<Self> {
         if !frame.active || frame.opening <= 0.01 || frame.radius_ratio <= 1e-4 {
             return None;
         }
         let w = screen_size[0].max(1) as f32;
         let h = screen_size[1].max(1) as f32;
         let aspect = w / h;
-        let tan_half = (frame.hand_fov_deg.clamp(10.0, 160.0) * 0.5).to_radians().tan();
-        let center_ndc = [
-            frame.center_ratio[0] / (tan_half * aspect),
-            frame.center_ratio[1] / tan_half,
-        ];
-        let radii_ndc = [
-            frame.radius_ratio / (tan_half * aspect),
-            frame.radius_ratio / tan_half,
-        ];
+        let hand_vp_view_space = hand_view_proj
+            .map(|vp| extract_hand_vp_view_space(&vp, frame.cam_yaw, frame.cam_pitch));
+        let (center_ndc, radii_ndc) = if let Some(ref vp) = hand_vp_view_space
+            && let (Some(c), Some(e)) = (
+                project_with_mat4(vp, frame.lens_center_view),
+                project_with_mat4(vp, frame.lens_edge_view),
+            ) {
+            let dx = (e[0] - c[0]) * aspect;
+            let dy = e[1] - c[1];
+            let r_y = dx.hypot(dy);
+            if r_y > 1e-4 {
+                (c, [r_y / aspect, r_y])
+            } else {
+                let tan_half = (frame.hand_fov_deg.clamp(10.0, 160.0) * 0.5).to_radians().tan();
+                (
+                    [frame.center_ratio[0] / (tan_half * aspect), frame.center_ratio[1] / tan_half],
+                    [frame.radius_ratio / (tan_half * aspect), frame.radius_ratio / tan_half],
+                )
+            }
+        } else {
+            let tan_half = (frame.hand_fov_deg.clamp(10.0, 160.0) * 0.5).to_radians().tan();
+            (
+                [frame.center_ratio[0] / (tan_half * aspect), frame.center_ratio[1] / tan_half],
+                [frame.radius_ratio / (tan_half * aspect), frame.radius_ratio / tan_half],
+            )
+        };
         Some(Self {
             draw: frame,
             center_ndc,
             radii_ndc,
+            hand_vp_view_space,
         })
     }
 
@@ -729,14 +834,19 @@ impl PipRenderPayload {
             .to_radians()
             .tan();
         let m = &self.draw.scope_mat;
+        let hand_vp = self.hand_vp_view_space;
         let proj = |p: [f32; 3]| -> Option<[f32; 2]> {
-            let x = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
-            let y = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
-            let z = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
-            if z >= -1e-4 {
-                return None;
+            let vx = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
+            let vy = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+            let vz = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
+            if let Some(ref vp) = hand_vp {
+                project_with_mat4(vp, [vx, vy, vz])
+            } else {
+                if vz >= -1e-4 {
+                    return None;
+                }
+                Some([vx / (-vz * tan_half * aspect), vy / (-vz * tan_half)])
             }
-            Some([x / (-z * tan_half * aspect), y / (-z * tan_half)])
         };
         out.reserve(ret.quads.len() * 6 * 24);
         let mut verts = 0u32;
@@ -1133,7 +1243,7 @@ pub fn store_captured_view(boxed: Box<dyn Any + Send>) {
 }
 
 /// Runs `pip_hand_drawn` against the shared GPU cache, captured view texture, and current frame.
-pub fn with_hand_draw<F>(screen_size: [u32; 2], f: F)
+pub fn with_hand_draw<F>(screen_size: [u32; 2], hand_view_proj: [f32; 16], f: F)
 where
     F: FnOnce(
         &PipRenderPayload,
@@ -1149,7 +1259,11 @@ where
     if !s.draw.active || s.draw.opening <= 0.01 {
         return;
     }
-    let Some(payload) = PipRenderPayload::from_frame(s.draw.clone(), screen_size) else {
+    let Some(payload) = PipRenderPayload::from_frame_with_hand_vp(
+        s.draw.clone(),
+        screen_size,
+        Some(hand_view_proj),
+    ) else {
         return;
     };
     let PipSharedState {
@@ -1263,5 +1377,43 @@ mod tests {
         let cooled = PipDecal { age_s: 5.5, remaining_s: 9.5, ..decal };
         assert_eq!(write_world_fx_vertices(&[cooled], &[], [0.0; 3], 0.0, 0.0, true, &mut buf), 6);
         assert!(SCOPE_WORLD_FX_WGSL.contains("fs_main"));
+    }
+
+    #[test]
+    fn hand_vp_extraction_cancels_camera_view_and_projects_bob_offset() {
+        let (yaw, pitch) = (37.5_f32, -18.25_f32);
+        let view = horizon_view_matrix(yaw, pitch);
+        let aspect = 16.0_f32 / 9.0;
+        let tan_half = (70.0_f32 * 0.5).to_radians().tan();
+        // Column-major perspective (y up, -z forward) + synthetic bob shift in X/Y.
+        let bob_proj = [
+            1.0 / (tan_half * aspect), 0.0, 0.0, 0.0,
+            0.0, 1.0 / tan_half, 0.0, 0.0,
+            0.0, 0.0, -1.0, -1.0,
+            0.08, -0.05, 0.0, 0.0,
+        ];
+        let hand_view_proj = mul_mat4(&bob_proj, &view);
+        let extracted = extract_hand_vp_view_space(&hand_view_proj, yaw, pitch);
+        for (i, (a, b)) in extracted.iter().zip(bob_proj.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-4, "matrix[{i}]: got {a}, expected {b}");
+        }
+
+        let frame = PipDrawFrame {
+            active: true,
+            opening: 1.0,
+            lens_center_view: [0.0, 0.0, -1.0],
+            lens_edge_view: [0.2, 0.0, -1.0],
+            cam_yaw: yaw,
+            cam_pitch: pitch,
+            hand_fov_deg: 70.0,
+            ..Default::default()
+        };
+        let payload = PipRenderPayload::from_frame_with_hand_vp(frame, [1600, 900], Some(hand_view_proj))
+            .expect("payload");
+        // Center shifts by the exact bob translation in NDC!
+        assert!((payload.center_ndc[0] - 0.08).abs() < 1e-4);
+        assert!((payload.center_ndc[1] - (-0.05)).abs() < 1e-4);
+        assert!((payload.radii_ndc[0] - 0.2 / (tan_half * aspect)).abs() < 1e-4);
+        assert!((payload.radii_ndc[1] - 0.2 / tan_half).abs() < 1e-4);
     }
 }
