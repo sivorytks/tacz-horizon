@@ -132,7 +132,7 @@ impl TaczMod {
                 );
             }
             let held = self.held_gun_item_state(host);
-        if let Ok(mut cr) = self.runtime.client_render.lock() {
+            if let Ok(mut cr) = self.runtime.client_render.lock() {
                 cr.is_aiming = false;
                 cr.last_render_instant = None;
                 // The gun still shows behind a screen: a part fitted there needs its texture now.
@@ -215,15 +215,21 @@ impl TaczMod {
             let _ = net.c2s_bolt.send(host, &crate::network::packets::ClientMessagePlayerBolt);
         }
 
-        if held.is_some()
+        let opened_refit = held.is_some()
             && host.consume_click(MOD_ID, crate::gun_fsm::input::KEY_REFIT)
-            && let Some(keys) = self.screen_keys()
-            && let Ok(mut cr) = self.runtime.client_render.lock()
-        {
-            cr.anim_fsm.cancel_inspect();
-            cr.sound.stop_interruptible(Some(host));
-            cr.is_aiming = false;
-            gui::open(host, gui::Screen::Refit, &store, keys, &mut cr);
+            && self.screen_keys().is_some();
+        if opened_refit {
+            if let Ok(mut input) = self.client_input.lock() {
+                input.is_aiming = false;
+            }
+            if let Some(keys) = self.screen_keys()
+                && let Ok(mut cr) = self.runtime.client_render.lock()
+            {
+                cr.anim_fsm.cancel_inspect();
+                cr.sound.stop_interruptible(Some(host));
+                cr.is_aiming = false;
+                gui::open(host, gui::Screen::Refit, &store, keys, &mut cr);
+            }
         }
 
         // Delayed-trigger / hammer-charge firing (e.g. `taurus500`, `rhino357`, `taurus943`).
@@ -542,10 +548,11 @@ impl TaczMod {
                 if inspect_pressed
                     && host.mod_screen().is_none()
                     && !cr.is_aiming
-                    && cr.ads_dynamics.value() < 0.99
+                    && cr.aim_progress < 0.99
                     && cr.anim_fsm.can_start_inspect()
                 {
-                    if cr.ads_dynamics.value() <= 0.005 {
+                    if cr.aim_progress <= 0.005 {
+                        cr.aim_progress = 0.0;
                         cr.ads_dynamics.snap_to(0.0);
                         cr.anim_fsm.env.aim_progress = 0.0;
                     }
@@ -612,6 +619,16 @@ impl TaczMod {
                 if let Some(gd) = store.get_gun_data(&item.gun_id) {
                     let max_ammo = effective_max_ammo(gd, item, Some(&store));
                     cr.set_held_item_env(item, max_ammo);
+                    let has_reserve = player.has_infinite_materials(&*host) == Some(true)
+                        || (self.ammo_item_key.get().copied()).is_some_and(|ammo_key| {
+                            let boxed = self.runtime.ammo_box_key.get().copied();
+                            player
+                                .inventory(&*host)
+                                .unwrap_or_default()
+                                .iter()
+                                .any(|s| crate::ammo_box::rounds_in(s, ammo_key, boxed, &gd.ammo) > 0)
+                        });
+                    cr.sync_held_gun_env_from_store(&store, item, has_reserve);
                     cr.anim_fsm.env.put_away_time = gd.put_away_time.max(0.0) as f64;
                 }
                 cr.upload_fx_textures(host);
@@ -841,6 +858,7 @@ impl TaczMod {
         }
         // Trigger `draw` immediately before the very first frame renders when switching onto a gun
         // slot, avoiding any 1-frame..0.5s static `idle` flash before `client_tick_post` runs.
+        let mut switched_gun = false;
         if cr.last_held_gun.as_ref() != Some(&item.gun_id) {
             if let Some(gd) = store.get_gun_data(&item.gun_id) {
                 let max_ammo = effective_max_ammo(gd, &item, Some(&store));
@@ -848,12 +866,31 @@ impl TaczMod {
                 cr.anim_fsm.env.put_away_time = gd.put_away_time.max(0.0) as f64;
             }
             cr.switch_held_gun(Some(host), &store, &item.gun_id);
+            if let Some(gd) = store.get_gun_data(&item.gun_id) {
+                let has_reserve = host
+                    .local_player()
+                    .is_some_and(|p| {
+                        p.has_infinite_materials(host) == Some(true)
+                            || self.ammo_item_key.get().copied().is_some_and(|ammo_key| {
+                                let boxed = self.runtime.ammo_box_key.get().copied();
+                                p.inventory(host)
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .any(|s| crate::ammo_box::rounds_in(s, ammo_key, boxed, &gd.ammo) > 0)
+                            })
+                    });
+                cr.sync_held_gun_env_from_store(&store, &item, has_reserve);
+            }
             cr.pending_draw_packet = true;
             cr.is_aiming = false;
+            switched_gun = true;
         } else if host.playing() {
             cr.advance_render_frame(Some(host), &store);
         }
+        // `f2` (spring) drives first-person gun transform, constraints, and sway;
+        // `f1` (`cr.aim_progress`, linear) drives FOV, mouse sensitivity, recoil, and Lua.
         let ads = cr.ads_dynamics.value();
+        let ads_linear = cr.aim_progress;
         let kick = cr.recoil.visual_kick;
         let pitch = cr.recoil.visual_pitch;
         let sway = cr.sway.frame(event.render.partial, ads);
@@ -921,7 +958,7 @@ impl TaczMod {
             cr.cached_mounted = built;
         }
         let aim_fov = cr.cached_mounted.iter().find_map(|m| m.aim_fov);
-        let fov_ads = if refit.is_some() { 0.0 } else { ads };
+        let fov_ads = if refit.is_some() { 0.0 } else { ads_linear };
         let fov_scale = hand_fov_scale(
             gun_disp.as_ref().map(|d| (d.model_fov, aim_fov.unwrap_or(d.zoom_model_fov))),
             fov_ads,
@@ -1134,7 +1171,19 @@ impl TaczMod {
                 let bb = cr.fx.billboards();
                 crate::client_render::first_person::draw_particles(event.draw, &bb, &cr.fx.defs, &cr.fx_sprites);
             }
+            drop(cr);
+            if switched_gun
+                && let Ok(mut input) = self.client_input.lock()
+            {
+                input.is_aiming = false;
+            }
             return Flow::Cancel;
+        }
+        drop(cr);
+        if switched_gun
+            && let Ok(mut input) = self.client_input.lock()
+        {
+            input.is_aiming = false;
         }
         // Model not available (yet): draw nothing rather than the vanilla placeholder icon.
         Flow::Cancel
@@ -1144,7 +1193,7 @@ impl TaczMod {
         if let Some(item) = self.held_gun_item_state(host) {
             let store = self.runtime.store.load_full();
             if let Ok(cr) = self.runtime.client_render.lock() {
-                let ads = cr.ads_dynamics.value();
+                let ads = cr.aim_progress;
                 let zoom = held_zoom(&cr, &store, &item);
                 let by = f64::from(zoom_sensitivity(cr.base_world_fov_deg, zoom, ads));
                 event.xo *= by;
@@ -1167,7 +1216,7 @@ impl TaczMod {
         let Ok(mut cr) = self.runtime.client_render.lock() else {
             return;
         };
-        let ads = cr.ads_dynamics.value();
+        let ads = cr.aim_progress;
         let zoom = held_zoom(&cr, &store, &item);
         cr.base_world_fov_deg = event.degrees;
         let pip_scope = if cr.cached_mounted_key.as_ref().is_some_and(|(gid, atts, _)| {
@@ -1236,7 +1285,7 @@ impl TaczMod {
             cr.third_person_held
                 .insert(event.entity_id, (item, event.humanoid.main_arm_left));
             if is_local {
-                (cr.is_aiming || cr.ads_dynamics.value() > 0.35, cr.anim_fsm.is_reloading())
+                (cr.is_aiming || cr.aim_progress > 0.35, cr.anim_fsm.is_reloading())
             } else {
                 (false, false)
             }

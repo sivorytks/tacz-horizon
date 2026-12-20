@@ -101,9 +101,10 @@ impl Default for ShooterState {
 }
 
 impl ShooterState {
-    /// Resets transient gun actions when switching/drawing a firearm.
+    /// Resets transient gun actions when switching/drawing a firearm (`ShooterDataHolder.initialData`).
     pub fn reset_for_draw(&mut self, now_ms: i64, put_away_time_s: f32) {
         self.draw_timestamp = now_ms;
+        self.heat_timestamp = now_ms;
         self.current_put_away_time_s = put_away_time_s.max(0.0);
         self.reload_state = ReloadState::NotReloading;
         self.is_bolting = false;

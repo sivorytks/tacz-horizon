@@ -3,8 +3,8 @@
 
 use crate::gun_fsm::attachment_cache::AttachmentCacheProperty;
 use crate::gun_fsm::aux_actions::{
-    MeleeHitSpec, MeleeStartResult, tick_aim, tick_heat, tick_melee, tick_sprint, try_aim,
-    try_melee,
+    MeleeHitSpec, MeleeStartResult, heat_lerp_inaccuracy, tick_aim, tick_heat, tick_melee,
+    tick_sprint, try_aim, try_melee,
 };
 use crate::gun_fsm::item_state::GunItemState;
 use crate::gun_fsm::reload_bolt::{
@@ -180,13 +180,22 @@ impl GunFsmService {
         &self,
         now_ms: i64,
         available_reserve_ammo: u32,
+        rpm: u32,
         gun_data: &GunData,
         store: Option<&GunPackStore>,
         item: &GunItemState,
         state: &mut ShooterState,
     ) -> (ReloadStartResult, Vec<FsmOutput>) {
         let max_ammo = effective_max_ammo(gun_data, item, store);
-        let res = try_reload(now_ms, available_reserve_ammo, max_ammo, gun_data, item, state);
+        let res = try_reload(
+            now_ms,
+            available_reserve_ammo,
+            max_ammo,
+            rpm,
+            gun_data,
+            item,
+            state,
+        );
         let is_empty = match res {
             ReloadStartResult::StartedEmpty => true,
             ReloadStartResult::StartedTactical => false,
@@ -221,11 +230,13 @@ impl GunFsmService {
     pub fn try_bolt(
         &self,
         now_ms: i64,
+        rpm: u32,
+        available_reserve_ammo: u32,
         gun_data: &GunData,
         item: &GunItemState,
         state: &mut ShooterState,
     ) -> (BoltStartResult, Vec<FsmOutput>) {
-        let res = try_bolt(now_ms, gun_data, item, state);
+        let res = try_bolt(now_ms, rpm, available_reserve_ammo, gun_data, item, state);
         if res == BoltStartResult::Started {
             let out = vec![
                 FsmOutput::BoltStarted,
@@ -246,10 +257,11 @@ impl GunFsmService {
         &self,
         now_ms: i64,
         want_aim: bool,
+        gun_data: &GunData,
         state: &mut ShooterState,
     ) -> (bool, Vec<FsmOutput>) {
         let prev = state.is_aiming;
-        let now_aiming = try_aim(now_ms, want_aim, state);
+        let now_aiming = try_aim(now_ms, want_aim, gun_data, state);
         let out = if now_aiming != prev {
             vec![FsmOutput::SyncState]
         } else {
@@ -295,8 +307,10 @@ impl GunFsmService {
     ) -> Vec<FsmOutput> {
         let mut outputs = Vec::new();
 
-        // 1. Burst follow-up shot
-        if let Some(ShootResult::Success) = tick_burst(input.now_ms, gun_data, cache, item, state) {
+        // 1. Burst follow-up shot(s) (allows >20 Hz hyperbursts to keep exact BPM cadence).
+        while let Some(ShootResult::Success) =
+            tick_burst(input.now_ms, gun_data, cache, item, state)
+        {
             outputs.extend(build_shot_outputs(gun_data, cache, item, state));
         }
 
@@ -311,12 +325,18 @@ impl GunFsmService {
             state,
         ) {
             ReloadTickEvent::None => {}
-            ReloadTickEvent::Fed { consumed_ammo, .. } => {
+            ReloadTickEvent::Fed {
+                consumed_ammo,
+                is_empty,
+            } => {
                 if consumed_ammo > 0 {
                     outputs.push(FsmOutput::ConsumeAmmo {
                         ammo_id: gun_data.ammo.clone(),
                         count: consumed_ammo,
                     });
+                }
+                if !state.reload_state.is_reloading() {
+                    outputs.push(FsmOutput::ReloadFinished { is_empty });
                 }
                 outputs.push(FsmOutput::SyncState);
             }
@@ -344,7 +364,7 @@ impl GunFsmService {
         }
 
         // 4. Aim & Sprint
-        tick_aim(input.dt_s, cache.ads_time, state);
+        tick_aim(input.dt_s, cache.ads_time, gun_data, state);
         tick_sprint(input.now_ms, input.dt_s, input.is_sprinting, gun_data, state);
 
         // 5. Heat cooling
@@ -382,7 +402,7 @@ fn build_shot_outputs(
     item: &GunItemState,
     state: &ShooterState,
 ) -> Vec<FsmOutput> {
-    let spread = stance_inaccuracy(cache, state);
+    let spread = stance_inaccuracy(cache, state) * heat_lerp_inaccuracy(gun_data, item);
 
     let spec = BulletSpawnSpec {
         gun_id: item.gun_id.clone(),
@@ -470,7 +490,7 @@ mod tests {
         ));
 
         // Tactical reload (1 in barrel, 1 in mag -> needs 1).
-        let (rl_res, _) = svc.try_reload(1_400, 30, &gun, None, &item, &mut state);
+        let (rl_res, _) = svc.try_reload(1_400, 30, cache.rpm, &gun, None, &item, &mut state);
         assert_eq!(rl_res, ReloadStartResult::StartedTactical);
 
         // Shooting blocked while reloading.

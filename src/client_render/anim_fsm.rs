@@ -64,6 +64,8 @@ pub struct GunAnimationStateContext {
     /// Indices of `context:popShellFrom` calls since the last drain.
     pub shell_events: Vec<i64>,
     pub hide_crosshair: bool,
+    pub reload_elapsed_s: f32,
+    pub reload_feed_s: f32,
     last_move: String,
     /// Per-track captured pose when a transition interrupts another in-flight transition
     /// (`ObjectAnimationRunner.java:132-188`): `(line, idx) -> (target_serial, bone_name -> samples)`.
@@ -535,9 +537,25 @@ impl GunAnimationStateContext {
             self.state = state;
         }
         self.env.reload_state = match self.state {
-            GunAnimState::ReloadTactical => 1,
-            GunAnimState::ReloadEmpty => 3,
-            _ => 0,
+            GunAnimState::ReloadTactical => {
+                if self.reload_feed_s > 0.0 && self.reload_elapsed_s >= self.reload_feed_s {
+                    2
+                } else {
+                    1
+                }
+            }
+            GunAnimState::ReloadEmpty => {
+                if self.reload_feed_s > 0.0 && self.reload_elapsed_s >= self.reload_feed_s {
+                    4
+                } else {
+                    3
+                }
+            }
+            _ => {
+                self.reload_elapsed_s = 0.0;
+                self.reload_feed_s = 0.0;
+                0
+            }
         };
     }
 
@@ -635,6 +653,8 @@ impl GunAnimationStateContext {
         self.sound_marks.clear();
         self.shell_events.clear();
         self.hide_crosshair = false;
+        self.reload_elapsed_s = 0.0;
+        self.reload_feed_s = 0.0;
         self.last_move.clear();
         self.track_from_poses.clear();
         self.env.reload_state = 0;
@@ -718,8 +738,15 @@ impl GunAnimationStateContext {
         }
     }
 
+    pub fn set_reload_feed_time(&mut self, feed_s: f32) {
+        self.reload_elapsed_s = 0.0;
+        self.reload_feed_s = feed_s.max(0.0);
+    }
+
     pub fn trigger_reload(&mut self, is_empty: bool) {
         self.hide_crosshair = false;
+        self.reload_elapsed_s = 0.0;
+        self.env.reload_state = if is_empty { 3 } else { 1 };
         if self.sm_trigger("reload") {
             self.state = if is_empty { GunAnimState::ReloadEmpty } else { GunAnimState::ReloadTactical };
             return;
@@ -796,6 +823,12 @@ impl GunAnimationStateContext {
 
     /// Advances the animation runner and returns any sound effect keys triggered on this step.
     pub fn tick(&mut self, dt_s: f32) -> Vec<String> {
+        if self.is_reloading() {
+            self.reload_elapsed_s += dt_s.max(0.0);
+        } else {
+            self.reload_elapsed_s = 0.0;
+            self.reload_feed_s = 0.0;
+        }
         if let Some(sm) = self.sm.0.as_mut() {
             sm.set_env(&self.env);
             match sm.update(dt_s) {
@@ -1121,6 +1154,59 @@ mod tests {
         // Sprinting (not crouching) triggers "run".
         cr.set_movement_env([0.0, 1.0, 0.0], [true, false, false, false, true], true, true, false);
         assert_eq!(cr.anim_fsm.last_move, "run");
+    }
+
+    #[test]
+    fn reload_state_emits_finishing_and_ads_spring_follows_linear_progress() {
+        let mut fsm = GunAnimationStateContext::default();
+        fsm.set_reload_feed_time(0.5);
+        fsm.state = GunAnimState::ReloadTactical;
+        fsm.sm_derive_state();
+        // Without a Lua SM, verify state machine feeding->finishing transition helper directly.
+        fsm.state = GunAnimState::ReloadTactical;
+        fsm.reload_elapsed_s = 0.2;
+        fsm.reload_feed_s = 0.5;
+        fsm.tracks.push(TrackOut {
+            line: 0,
+            idx: 0,
+            serial: 1,
+            name: "reload_tactical".to_owned(),
+            time: 0.2,
+            length: 1.0,
+            blending: false,
+            looping: false,
+            trans_t: 0.0,
+            trans_dur: 0.0,
+            prev_name: String::new(),
+            prev_time: 0.0,
+            prev_skip_recover: false,
+        });
+        fsm.sm_derive_state();
+        assert_eq!(fsm.env.reload_state, 1);
+        fsm.reload_elapsed_s = 0.6;
+        fsm.sm_derive_state();
+        assert_eq!(fsm.env.reload_state, 2);
+
+        fsm.tracks[0].name = "reload_empty".to_owned();
+        fsm.reload_elapsed_s = 0.2;
+        fsm.sm_derive_state();
+        assert_eq!(fsm.env.reload_state, 3);
+        fsm.reload_elapsed_s = 0.6;
+        fsm.sm_derive_state();
+        assert_eq!(fsm.env.reload_state, 4);
+
+        // `f1` (aim_progress) advances linearly while `f2` (`ads_dynamics`) springs smoothly behind.
+        let mut cr = crate::client_render::ClientRenderState::default();
+        cr.is_aiming = true;
+        cr.active_aim_time_s = 0.2;
+        let mut f1 = 0.0f32;
+        let mut f2 = 0.0f32;
+        for _ in 0..3 {
+            f1 = crate::client_render::camera::step_aim_progress(f1, true, 0.05, 0.2);
+            f2 = cr.ads_dynamics.update(0.05, f1);
+        }
+        assert!((f1 - 0.75).abs() < 1e-5);
+        assert!(f2 > 0.0 && f2 < 1.0, "expected f2 in (0,1), got {f2}");
     }
 }
 

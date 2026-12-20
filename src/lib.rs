@@ -661,6 +661,7 @@ impl Hooks for TaczMod {
     ) -> Option<ClickInput> {
         let store = self.runtime.store.load_full();
         let mut input = self.client_input.lock().ok()?;
+        let prev_aim = input.is_aiming;
         let out = handle_client_click_input(
             host,
             event,
@@ -669,7 +670,11 @@ impl Hooks for TaczMod {
             &mut input,
             self.payloads.get().map(|p| p.as_ref()),
         );
-        if let Ok(mut cr) = self.runtime.client_render.lock() {
+        // Only propagate actual aim transitions so clears from Refit/reload/switch are not
+        // reverted on every click poll (P1-C1).
+        if input.is_aiming != prev_aim
+            && let Ok(mut cr) = self.runtime.client_render.lock()
+        {
             cr.is_aiming = input.is_aiming;
         }
         out

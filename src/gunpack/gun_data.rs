@@ -47,11 +47,99 @@ fn default_tracer_interval() -> i32 {
     -1
 }
 
+fn default_ammo_amount() -> u32 {
+    30
+}
+
+fn default_rpm() -> u32 {
+    300
+}
+
+fn default_draw_time() -> f32 {
+    0.4
+}
+
+fn default_put_away_time() -> f32 {
+    0.4
+}
+
+fn default_aim_time() -> f32 {
+    0.2
+}
+
+fn default_sprint_time() -> f32 {
+    0.2
+}
+
+fn default_crawl_recoil() -> f32 {
+    0.5
+}
+
+fn default_hurt_bob() -> f32 {
+    0.05
+}
+
+fn default_neg_one_f32() -> f32 {
+    -1.0
+}
+
+fn default_burst_count() -> u32 {
+    3
+}
+
+fn default_burst_bpm() -> u32 {
+    200
+}
+
+fn default_charge_inc() -> f32 {
+    0.2
+}
+
+fn default_charge_dec() -> f32 {
+    0.5
+}
+
+fn default_charge_threshold() -> f32 {
+    0.6
+}
+
+fn default_melee_anim() -> String {
+    "melee_push".to_owned()
+}
+
+fn default_melee_range_angle() -> f32 {
+    30.0
+}
+
+fn default_melee_knockback() -> f32 {
+    0.2
+}
+
+fn default_melee_prep() -> f32 {
+    0.1
+}
+
+fn default_heat_max() -> f32 {
+    100.0
+}
+
+fn default_heat_per_shot() -> f32 {
+    3.0
+}
+
+fn default_cooling_delay() -> u64 {
+    1000
+}
+
+fn default_over_heat_time() -> u64 {
+    3000
+}
+
 /// Entry from `data/<ns>/data/guns/<id>.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GunData {
     pub ammo: ResourceId,
-    #[serde(default)]
+    #[serde(default = "default_ammo_amount")]
     pub ammo_amount: u32,
     #[serde(default)]
     pub extended_mag_ammo_amount: Option<Vec<u32>>,
@@ -70,21 +158,27 @@ pub struct GunData {
     pub charging: Option<HashMap<FireMode, ChargingData>>,
     #[serde(default)]
     pub bolt: BoltType,
-    #[serde(default)]
+    #[serde(default = "default_rpm")]
     pub rpm: u32,
     pub bullet: BulletData,
     #[serde(default)]
     pub fire_sound: FireSoundData,
     #[serde(default)]
     pub reload: ReloadData,
-    #[serde(default)]
+    #[serde(default = "default_draw_time")]
     pub draw_time: f32,
-    #[serde(default)]
+    #[serde(default = "default_put_away_time")]
     pub put_away_time: f32,
-    #[serde(default)]
+    #[serde(default = "default_aim_time")]
     pub aim_time: f32,
-    #[serde(default)]
+    #[serde(default = "default_sprint_time")]
     pub sprint_time: f32,
+    /// `GunData.java:56-57`: total manual bolt-action time in seconds (default `0.0`).
+    #[serde(default)]
+    pub bolt_action_time: f32,
+    /// `GunData.java:58-59`: manual bolt chamber feed time in seconds (`-1.0` = `bolt_action_time`).
+    #[serde(default = "default_neg_one_f32")]
+    pub bolt_feed_time: f32,
     #[serde(default)]
     pub weight: f32,
     #[serde(default)]
@@ -95,13 +189,13 @@ pub struct GunData {
     pub fire_mode_adjust: HashMap<FireMode, FireModeAdjustData>,
     #[serde(default)]
     pub burst_data: Option<BurstData>,
-    #[serde(default = "default_one_f32")]
+    #[serde(default = "default_crawl_recoil")]
     pub crawl_recoil_multiplier: f32,
     #[serde(default)]
     pub recoil: Option<GunRecoil>,
     #[serde(default)]
     pub recoil_push: Option<GunRecoilPushData>,
-    #[serde(default = "default_one_f32")]
+    #[serde(default = "default_hurt_bob")]
     pub hurt_bob_tweak_multiplier: f32,
     /// `GunData.java:52-53`: force exiting ADS when starting reload (default `false`).
     #[serde(default)]
@@ -211,22 +305,36 @@ pub enum ChargingMode {
 }
 
 /// Per-fire-mode delayed-trigger / hammer-charge configuration (`taurus500`, `rhino357`, `taurus943`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChargingData {
     #[serde(rename = "type", default)]
     pub mode: ChargingMode,
-    #[serde(default)]
+    #[serde(default = "default_charge_inc")]
     pub increase_per_tick: f32,
-    #[serde(default)]
+    #[serde(default = "default_charge_dec")]
     pub decrease_per_tick: f32,
     #[serde(default)]
     pub decrease_on_fire: f32,
-    #[serde(default)]
+    #[serde(default = "default_one_f32")]
     pub max_charge: f32,
-    #[serde(default)]
+    #[serde(default = "default_charge_threshold")]
     pub fire_threshold: f32,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub charge_during_cooldown: bool,
+}
+
+impl Default for ChargingData {
+    fn default() -> Self {
+        Self {
+            mode: ChargingMode::Auto,
+            increase_per_tick: default_charge_inc(),
+            decrease_per_tick: default_charge_dec(),
+            decrease_on_fire: 0.0,
+            max_charge: 1.0,
+            fire_threshold: default_charge_threshold(),
+            charge_during_cooldown: true,
+        }
+    }
 }
 
 impl GunData {
@@ -237,12 +345,12 @@ impl GunData {
     }
 }
 
-/// Bolt action mechanism of a firearm.
+/// Bolt action mechanism of a firearm (`GunData.java:36` defaults to `OPEN_BOLT`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BoltType {
-    OpenBolt,
     #[default]
+    OpenBolt,
     ClosedBolt,
     ManualAction,
 }
@@ -548,17 +656,28 @@ pub struct MovementSpeedData {
     pub reload: f32,
 }
 
-/// Burst firing parameters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Burst firing parameters (`BurstData.java:5-14`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BurstData {
     #[serde(default)]
     pub continuous_shoot: bool,
-    #[serde(default = "default_one_u32")]
+    #[serde(default = "default_burst_count")]
     pub count: u32,
-    #[serde(default)]
+    #[serde(default = "default_burst_bpm")]
     pub bpm: u32,
-    #[serde(default)]
+    #[serde(default = "default_one_f32")]
     pub min_interval: f32,
+}
+
+impl Default for BurstData {
+    fn default() -> Self {
+        Self {
+            continuous_shoot: false,
+            count: default_burst_count(),
+            bpm: default_burst_bpm(),
+            min_interval: 1.0,
+        }
+    }
 }
 
 /// Pitch and yaw recoil spline keyframes.
@@ -594,48 +713,72 @@ pub struct RecoilKeyFrame {
     pub value: [f32; 2],
 }
 
-/// Gun melee attack configuration.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Gun melee attack configuration (`GunMeleeData.java:6-13`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GunMeleeData {
-    #[serde(default)]
+    #[serde(default = "default_one_f32")]
     pub distance: f32,
-    #[serde(default)]
+    #[serde(default = "default_one_f32")]
     pub cooldown: f32,
     #[serde(default)]
     pub default: Option<MeleeAttackData>,
 }
 
-/// Default stock/bayonet melee strike stats.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+impl Default for GunMeleeData {
+    fn default() -> Self {
+        Self {
+            distance: 1.0,
+            cooldown: 1.0,
+            default: None,
+        }
+    }
+}
+
+/// Default stock/bayonet melee strike stats (`GunDefaultMeleeData.java:5-20`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeleeAttackData {
-    #[serde(default)]
+    #[serde(default = "default_melee_anim")]
     pub animation_type: String,
-    #[serde(default)]
+    #[serde(default = "default_one_f32")]
     pub distance: f32,
-    #[serde(default)]
+    #[serde(default = "default_melee_range_angle")]
     pub range_angle: f32,
     #[serde(default)]
     pub cooldown: f32,
     #[serde(default)]
     pub damage: f32,
-    #[serde(default)]
+    #[serde(default = "default_melee_knockback")]
     pub knockback: f32,
-    #[serde(default)]
+    #[serde(default = "default_melee_prep")]
     pub prep: f32,
 }
 
-/// Thermal / overheat parameters for heat-managed weapons.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+impl Default for MeleeAttackData {
+    fn default() -> Self {
+        Self {
+            animation_type: default_melee_anim(),
+            distance: 1.0,
+            range_angle: default_melee_range_angle(),
+            cooldown: 0.0,
+            damage: 0.0,
+            knockback: default_melee_knockback(),
+            prep: default_melee_prep(),
+        }
+    }
+}
+
+/// Thermal / overheat parameters for heat-managed weapons (`GunHeatData.java:5-25`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GunHeatData {
-    #[serde(default)]
+    #[serde(default = "default_heat_max")]
     pub max: f32,
-    #[serde(default)]
+    #[serde(default = "default_heat_per_shot")]
     pub per_shot: f32,
     #[serde(default = "default_one_f32")]
     pub cooling_multiplier: f32,
-    #[serde(default)]
+    #[serde(default = "default_cooling_delay")]
     pub cooling_delay: u64,
-    #[serde(default)]
+    #[serde(default = "default_over_heat_time")]
     pub over_heat_time: u64,
     #[serde(default)]
     pub inventory_cooling_per_tick: f32,
@@ -647,6 +790,23 @@ pub struct GunHeatData {
     pub min_rpm_mod: f32,
     #[serde(default = "default_one_f32")]
     pub max_rpm_mod: f32,
+}
+
+impl Default for GunHeatData {
+    fn default() -> Self {
+        Self {
+            max: default_heat_max(),
+            per_shot: default_heat_per_shot(),
+            cooling_multiplier: 1.0,
+            cooling_delay: default_cooling_delay(),
+            over_heat_time: default_over_heat_time(),
+            inventory_cooling_per_tick: 0.0,
+            min_inaccuracy: 1.0,
+            max_inaccuracy: 1.0,
+            min_rpm_mod: 1.0,
+            max_rpm_mod: 1.0,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -747,5 +907,53 @@ mod tests {
         assert_eq!(extra.damage_adjust[2].distance, DistanceBound::Infinite);
         assert_eq!(extra.damage_adjust[2].damage, 6.5);
         assert_eq!(gun.allow_attachment_types.len(), 5);
+    }
+
+    #[test]
+    fn serde_defaults_match_tacz_java() {
+        let minimal: GunData = from_jsonc_str(
+            r#"{
+                "ammo": "tacz:9mm",
+                "bullet": { "damage": 5.0, "speed": 150.0 },
+                "burst_data": {},
+                "melee": { "default": {} },
+                "heat": {},
+                "charging": { "semi": {} }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(minimal.ammo_amount, 30);
+        assert_eq!(minimal.bolt, BoltType::OpenBolt);
+        assert_eq!(minimal.rpm, 300);
+        assert!((minimal.draw_time - 0.4).abs() < 1e-6);
+        assert!((minimal.put_away_time - 0.4).abs() < 1e-6);
+        assert!((minimal.aim_time - 0.2).abs() < 1e-6);
+        assert!((minimal.sprint_time - 0.2).abs() < 1e-6);
+        assert!((minimal.bolt_action_time - 0.0).abs() < 1e-6);
+        assert!((minimal.bolt_feed_time - (-1.0)).abs() < 1e-6);
+        assert!((minimal.crawl_recoil_multiplier - 0.5).abs() < 1e-6);
+        assert!((minimal.hurt_bob_tweak_multiplier - 0.05).abs() < 1e-6);
+        let b = minimal.burst_data.unwrap();
+        assert_eq!((b.count, b.bpm), (3, 200));
+        assert!((b.min_interval - 1.0).abs() < 1e-6);
+        let c = minimal.charging.unwrap()[&FireMode::Semi];
+        assert!((c.increase_per_tick - 0.2).abs() < 1e-6);
+        assert!((c.decrease_per_tick - 0.5).abs() < 1e-6);
+        assert!((c.max_charge - 1.0).abs() < 1e-6);
+        assert!((c.fire_threshold - 0.6).abs() < 1e-6);
+        assert!(c.charge_during_cooldown);
+        let m = minimal.melee.unwrap();
+        assert!((m.distance - 1.0).abs() < 1e-6);
+        assert!((m.cooldown - 1.0).abs() < 1e-6);
+        let md = m.default.unwrap();
+        assert_eq!(md.animation_type, "melee_push");
+        assert!((md.distance - 1.0).abs() < 1e-6);
+        assert!((md.range_angle - 30.0).abs() < 1e-6);
+        assert!((md.knockback - 0.2).abs() < 1e-6);
+        assert!((md.prep - 0.1).abs() < 1e-6);
+        let h = minimal.heat.unwrap();
+        assert!((h.max - 100.0).abs() < 1e-6);
+        assert!((h.per_shot - 3.0).abs() < 1e-6);
+        assert_eq!((h.cooling_delay, h.over_heat_time), (1000, 3000));
     }
 }

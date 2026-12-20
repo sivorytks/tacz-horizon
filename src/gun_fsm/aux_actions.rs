@@ -27,17 +27,46 @@ pub struct MeleeHitSpec {
     pub knockback: f32,
 }
 
+/// Returns the interpolated heat RPM multiplier (`GunItemDataAccessor.java:423-430`).
+#[inline]
+pub fn heat_lerp_rpm(gun_data: &GunData, item: &GunItemState) -> f32 {
+    let Some(heat) = gun_data.heat else {
+        return 1.0;
+    };
+    if heat.max <= 0.0 {
+        return 1.0;
+    }
+    let t = item.heat_amount / heat.max;
+    heat.min_rpm_mod + (heat.max_rpm_mod - heat.min_rpm_mod) * t
+}
+
+/// Returns the interpolated heat inaccuracy multiplier (`GunItemDataAccessor.java:431-438`).
+#[inline]
+pub fn heat_lerp_inaccuracy(gun_data: &GunData, item: &GunItemState) -> f32 {
+    let Some(heat) = gun_data.heat else {
+        return 1.0;
+    };
+    if heat.max <= 0.0 {
+        return 1.0;
+    }
+    let t = item.heat_amount / heat.max;
+    heat.min_inaccuracy + (heat.max_inaccuracy - heat.min_inaccuracy) * t
+}
+
 /// Toggles aiming (ADS). Starting aim forces sprint transition reset (`sprint_time_s = 0.0`)
-/// and is blocked while reloading or cycling the bolt.
+/// and is blocked only when the gun requests `force_aim_exit_on_reload` / `force_aim_exit_on_bolt`
+/// (`LocalPlayerAim.java:96-102`).
 ///
 /// Returns the resulting `state.is_aiming`.
-pub fn try_aim(now_ms: i64, want_aim: bool, state: &mut ShooterState) -> bool {
+pub fn try_aim(now_ms: i64, want_aim: bool, gun_data: &GunData, state: &mut ShooterState) -> bool {
     if !want_aim {
         state.is_aiming = false;
         state.aiming_timestamp = now_ms;
         return false;
     }
-    if state.reload_state.is_reloading() || state.is_bolting {
+    if (gun_data.force_aim_exit_on_reload && state.reload_state.is_reloading())
+        || (gun_data.force_aim_exit_on_bolt && state.is_bolting)
+    {
         state.is_aiming = false;
         return false;
     }
@@ -48,8 +77,10 @@ pub fn try_aim(now_ms: i64, want_aim: bool, state: &mut ShooterState) -> bool {
 }
 
 /// Smoothly advances `state.aiming_progress` in `[0.0, 1.0]` over `dt_s` seconds.
-pub fn tick_aim(dt_s: f32, ads_time_s: f32, state: &mut ShooterState) {
-    if state.reload_state.is_reloading() || state.is_bolting {
+pub fn tick_aim(dt_s: f32, ads_time_s: f32, gun_data: &GunData, state: &mut ShooterState) {
+    if (gun_data.force_aim_exit_on_reload && state.reload_state.is_reloading())
+        || (gun_data.force_aim_exit_on_bolt && state.is_bolting)
+    {
         state.is_aiming = false;
     }
     let step = if ads_time_s <= 1e-4 {
@@ -152,21 +183,21 @@ pub fn tick_heat(
     }
 }
 
-/// Cools a holstered firearm sitting in a player's inventory.
+/// Cools a holstered firearm sitting in a player's inventory (`ModernKineticGunItem.java:21-33`).
+/// Does nothing when `inventory_cooling_per_tick` is non-finite or `<= 0.0`.
 pub fn cool_in_inventory(dt_s: f32, gun_data: &GunData, item: &mut GunItemState) {
     let Some(heat) = gun_data.heat else {
         return;
     };
+    let per_tick = heat.inventory_cooling_per_tick;
+    if !per_tick.is_finite() || per_tick <= 0.0 {
+        return;
+    }
     if item.heat_amount <= 0.0 {
         item.heat_amount = 0.0;
         item.overheated = false;
         return;
     }
-    let per_tick = if heat.inventory_cooling_per_tick > 0.0 {
-        heat.inventory_cooling_per_tick
-    } else {
-        (BASE_HEAT_COOLING_PER_SEC * 0.05) * heat.cooling_multiplier.max(0.0)
-    };
     let cool = per_tick * (dt_s.max(0.0) / 0.05);
     item.heat_amount = (item.heat_amount - cool).max(0.0);
     if item.heat_amount <= 0.0 {
@@ -394,9 +425,9 @@ mod tests {
         assert!((state.sprint_time_s - 0.15).abs() < 1e-5);
 
         // Starting aim clears sprint immediately.
-        assert!(try_aim(200, true, &mut state));
+        assert!(try_aim(200, true, &gun, &mut state));
         assert_eq!(state.sprint_time_s, 0.0);
-        tick_aim(0.1, 0.2, &mut state);
+        tick_aim(0.1, 0.2, &gun, &mut state);
         assert!((state.aiming_progress - 0.5).abs() < 1e-5);
 
         // Melee prep = 0.1s = 2 ticks; additive cooldown = 0.6 + 0.6 = 1.2s (-5ms grace = 1195ms).
@@ -409,5 +440,37 @@ mod tests {
         assert!((hit.distance - 1.8).abs() < 1e-5);
         assert_eq!(try_melee(1_490, &gun, &mut state), MeleeStartResult::Cooldown);
         assert_eq!(try_melee(1_500, &gun, &mut state), MeleeStartResult::Started);
+    }
+
+    #[test]
+    fn aim_respects_force_exit_flags_and_cool_in_inventory_skips_non_positive() {
+        let mut gun: GunData = from_jsonc_str(
+            r#"{
+                "ammo": "tacz:9mm",
+                "bullet": { "damage": 6.0, "speed": 200 },
+                "heat": { "max": 100.0, "inventory_cooling_per_tick": 0.0 }
+            }"#,
+        )
+        .unwrap();
+        let mut item = GunItemState::new_for_gun(ResourceId::parse("tacz:pistol").unwrap(), &gun);
+        item.heat_amount = 50.0;
+        // `inventory_cooling_per_tick <= 0` must NOT cool (`ModernKineticGunItem.java:21-22`).
+        cool_in_inventory(0.5, &gun, &mut item);
+        assert_eq!(item.heat_amount, 50.0);
+
+        let mut st = ShooterState::default();
+        st.reload_state = crate::gun_fsm::shooter_state::ReloadState::TacticalReloadFeeding;
+        st.aiming_progress = 0.7;
+        // Default `force_aim_exit_on_reload = false` keeps ADS allowed during reload.
+        assert!(try_aim(100, true, &gun, &mut st));
+        tick_aim(0.05, 0.2, &gun, &mut st);
+        assert!(st.is_aiming && st.aiming_progress > 0.7);
+
+        // When `force_aim_exit_on_reload = true`, ADS exits smoothly (no hard snap to 0).
+        gun.force_aim_exit_on_reload = true;
+        let before = st.aiming_progress;
+        tick_aim(0.05, 0.2, &gun, &mut st);
+        assert!(!st.is_aiming);
+        assert!(st.aiming_progress > 0.0 && st.aiming_progress < before);
     }
 }

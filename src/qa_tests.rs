@@ -76,7 +76,7 @@ fn closed_bolt_chamber_30_plus_1_and_reload_cancel() {
     // Start tactical reload, then cancel (e.g. weapon switch).
     let max = effective_max_ammo(&gd, &item, Some(&store));
     assert_eq!(
-        try_reload(1200, 60, max, &gd, &item, &mut state),
+        try_reload(1200, 60, max, cache.rpm, &gd, &item, &mut state),
         ReloadStartResult::StartedTactical
     );
     assert!(cancel_reload(&mut state));

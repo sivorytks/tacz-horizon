@@ -2,7 +2,7 @@
 //! bolt-type ammo consumption, and fire-mode selection logic.
 
 use crate::gun_fsm::attachment_cache::AttachmentCacheProperty;
-use crate::gun_fsm::aux_actions::apply_shot_heat;
+use crate::gun_fsm::aux_actions::{apply_shot_heat, heat_lerp_rpm};
 use crate::gun_fsm::item_state::GunItemState;
 use crate::gun_fsm::shooter_state::ShooterState;
 use crate::gunpack::gun_data::{BoltType, FireMode, GunData};
@@ -15,8 +15,8 @@ pub const SHOOT_ALPHA_BASE_MAX_MS: i64 = 300;
 pub const DEFAULT_TICK_MS: i64 = 50;
 /// Small tolerance subtracted from draw cooldown matching TaCZ (`- 5` ms).
 pub const DRAW_COOLDOWN_TOLERANCE_MS: i64 = 5;
-/// Minimum shoot cooldown clamp matching TaCZ `LivingEntityShoot.getShootCoolDown` (`Math.max(..., 5L)`).
-pub const MIN_SHOOT_COOLDOWN_MS: i64 = 5;
+/// Small tolerance subtracted from shoot cooldown matching TaCZ `LivingEntityShoot.getShootCoolDown` (`- 5` ms).
+pub const SHOOT_COOLDOWN_TOLERANCE_MS: i64 = 5;
 
 /// Outcome of a `try_shoot` attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,34 +88,42 @@ pub fn try_draw(
 }
 
 /// Computes the shot-to-shot interval in milliseconds from RPM:
-/// `60_000 / clamp(rpm, 1, 1200)`.
+/// `60_000 / clamp(rpm, 1, 1200)` (`GunData.java:287,295`).
 #[inline]
 pub fn rpm_to_interval_ms(rpm: u32) -> i64 {
     let clamped = rpm.clamp(1, 1200) as i64;
     60_000 / clamped
 }
 
-/// Computes the intra-burst shot interval in milliseconds from BPM (`60_000 / clamp(bpm, 1, 1200)`).
+/// Computes the shot-to-shot interval applying `heat.lerpRPM` (`GunData.java:287-295`).
 #[inline]
-pub fn burst_bpm_interval_ms(gun_data: &GunData, fallback_rpm: u32) -> i64 {
-    let bpm = gun_data
-        .burst_data
-        .map(|b| if b.bpm > 0 { b.bpm } else { fallback_rpm })
-        .unwrap_or(fallback_rpm);
-    rpm_to_interval_ms(bpm)
+pub fn rpm_to_interval_ms_with_heat(rpm: u32, gun_data: &GunData, item: &GunItemState) -> i64 {
+    let clamped = rpm.clamp(1, 1200) as f32;
+    let eff = (clamped * heat_lerp_rpm(gun_data, item)) as i64;
+    60_000 / eff.max(1)
 }
 
-/// Computes the minimum cooldown between burst cycles in milliseconds (`>= 5 ms` per TaCZ 1.2.0).
+/// Computes the intra-burst shot interval in milliseconds from BPM (`GunData.java:298-300`).
+/// Burst BPM is NOT clamped to 1200 (supports e.g. 1800 BPM hyperburst); fallback is `300 ms`.
 #[inline]
-pub fn burst_min_interval_ms(gun_data: &GunData, fallback_rpm: u32) -> i64 {
+pub fn burst_bpm_interval_ms(gun_data: &GunData, _fallback_rpm: u32) -> i64 {
+    match gun_data.burst_data {
+        Some(b) if b.bpm > 0 => 60_000 / (b.bpm as i64),
+        _ => 300,
+    }
+}
+
+/// Computes the minimum cooldown between burst cycles in milliseconds (`LivingEntityShoot.java:225-228`).
+/// Truncates `(min_interval * 1000.0) as i64` without clamping to 5 ms; default is `1000 ms`.
+#[inline]
+pub fn burst_min_interval_ms(gun_data: &GunData, _fallback_rpm: u32) -> i64 {
     gun_data
         .burst_data
-        .filter(|b| b.min_interval > 0.0)
-        .map(|b| ((b.min_interval * 1000.0).round() as i64).max(MIN_SHOOT_COOLDOWN_MS))
-        .unwrap_or_else(|| rpm_to_interval_ms(fallback_rpm))
+        .map_or(1_000, |b| (b.min_interval.max(0.0) * 1000.0) as i64)
 }
 
-/// Computes remaining shoot cooldown in milliseconds matching TaCZ `LivingEntityShoot.getShootCoolDown`.
+/// Computes remaining shoot cooldown in milliseconds matching TaCZ `LivingEntityShoot.getShootCoolDown`
+/// (with `-5 ms` grace window, without heat scaling).
 #[inline]
 pub fn get_shoot_cooldown_ms(
     now_ms: i64,
@@ -131,9 +139,28 @@ pub fn get_shoot_cooldown_ms(
         FireMode::Unknown => return 0,
         FireMode::Auto | FireMode::Semi => rpm_to_interval_ms(rpm.max(1)),
         FireMode::Burst => burst_min_interval_ms(gun_data, rpm.max(1)),
+    };
+    (interval_ms - (now_ms - state.shoot_timestamp) - SHOOT_COOLDOWN_TOLERANCE_MS).max(0)
+}
+
+/// Computes remaining shoot cooldown in milliseconds including `heat.lerpRPM` (`GunData.java:291-293`).
+#[inline]
+pub fn get_shoot_cooldown_ms_with_heat(
+    now_ms: i64,
+    gun_data: &GunData,
+    rpm: u32,
+    item: &GunItemState,
+    state: &ShooterState,
+) -> i64 {
+    if state.shoot_timestamp < 0 {
+        return 0;
     }
-    .max(MIN_SHOOT_COOLDOWN_MS);
-    (interval_ms - (now_ms - state.shoot_timestamp).max(0)).max(0)
+    let interval_ms = match item.fire_mode {
+        FireMode::Unknown => return 0,
+        FireMode::Auto | FireMode::Semi => rpm_to_interval_ms_with_heat(rpm.max(1), gun_data, item),
+        FireMode::Burst => burst_min_interval_ms(gun_data, rpm.max(1)),
+    };
+    (interval_ms - (now_ms - state.shoot_timestamp) - SHOOT_COOLDOWN_TOLERANCE_MS).max(0)
 }
 
 /// Validates the TaCZ network timestamp window:
@@ -235,18 +262,17 @@ pub fn try_shoot(
     if state.sprint_time_s > 0.0 {
         return ShootResult::IsSprinting;
     }
-    if item.overheated {
+    if gun_data.heat.is_some() && item.overheated {
         return ShootResult::Overheated;
     }
 
     let rpm = cache.rpm.max(1);
-    let required_interval_ms = match item.fire_mode {
-        FireMode::Unknown => return ShootResult::UnknownFireMode,
-        FireMode::Auto | FireMode::Semi => rpm_to_interval_ms(rpm),
-        FireMode::Burst => burst_min_interval_ms(gun_data, rpm),
-    };
-
-    if state.shoot_timestamp >= 0 && now_ms - state.shoot_timestamp < required_interval_ms {
+    if item.fire_mode == FireMode::Unknown {
+        return ShootResult::UnknownFireMode;
+    }
+    if crate::config::SERVER_SHOOT_COOLDOWN_CHECK.get()
+        && get_shoot_cooldown_ms_with_heat(now_ms, gun_data, rpm, item, state) > 0
+    {
         return ShootResult::Cooldown;
     }
 
@@ -258,9 +284,9 @@ pub fn try_shoot(
     state.shoot_timestamp = now_ms;
     apply_shot_heat(now_ms, gun_data, item, state);
 
-    // Queue remaining shots if in Burst mode.
+    // Queue remaining shots if in Burst mode (`BurstData.java:9` default count = 3).
     if item.fire_mode == FireMode::Burst {
-        let count = gun_data.burst_data.map_or(1, |b| b.count.max(1));
+        let count = gun_data.burst_data.map_or(3, |b| b.count);
         if count > 1 {
             let bpm_interval = burst_bpm_interval_ms(gun_data, rpm);
             state.burst_remaining = count - 1;
@@ -306,7 +332,7 @@ pub fn tick_burst(
         state.burst_next_shot_ms = -1;
         return Some(ShootResult::IsBolting);
     }
-    if item.overheated {
+    if gun_data.heat.is_some() && item.overheated {
         state.burst_remaining = 0;
         state.burst_next_shot_ms = -1;
         return Some(ShootResult::Overheated);
@@ -319,12 +345,13 @@ pub fn tick_burst(
         return Some(res);
     }
 
-    state.shoot_timestamp = now_ms;
+    // `min_interval` is measured from shot 1 (`LivingEntityShoot.java:149`); follow-up burst
+    // shots do NOT overwrite `state.shoot_timestamp`.
     apply_shot_heat(now_ms, gun_data, item, state);
     state.burst_remaining -= 1;
     if state.burst_remaining > 0 {
         let bpm_interval = burst_bpm_interval_ms(gun_data, cache.rpm.max(1));
-        state.burst_next_shot_ms = now_ms + bpm_interval;
+        state.burst_next_shot_ms += bpm_interval;
     } else {
         state.burst_next_shot_ms = -1;
     }
@@ -522,7 +549,7 @@ mod tests {
         let mut state = ShooterState::default();
         state.base_timestamp = 0;
 
-        // 600 RPM -> 100 ms interval.
+        // 600 RPM -> 100 ms interval with -5 ms grace window (`LivingEntityShoot.java:231`).
         assert_eq!(rpm_to_interval_ms(600), 100);
         assert_eq!(
             try_shoot(1_000, 1_000, 50, &gun, &cache, &mut item, &mut state),
@@ -530,14 +557,14 @@ mod tests {
         );
         assert_eq!(item.ammo_count, 29);
 
-        // 99 ms later -> still on cooldown.
+        // 94 ms later -> still on cooldown (100 - 94 - 5 = 1 ms left).
         assert_eq!(
-            try_shoot(1_099, 1_099, 50, &gun, &cache, &mut item, &mut state),
+            try_shoot(1_094, 1_094, 50, &gun, &cache, &mut item, &mut state),
             ShootResult::Cooldown
         );
-        // 100 ms later -> allowed.
+        // 95 ms later -> allowed (100 - 95 - 5 = 0 ms left).
         assert_eq!(
-            try_shoot(1_100, 1_100, 50, &gun, &cache, &mut item, &mut state),
+            try_shoot(1_095, 1_095, 50, &gun, &cache, &mut item, &mut state),
             ShootResult::Success
         );
         assert_eq!(item.ammo_count, 28);
@@ -599,13 +626,13 @@ mod tests {
         assert_eq!(item.ammo_count, 27);
         assert_eq!(state.burst_remaining, 0);
 
-        // Next burst trigger blocked until min_interval (300ms after last shot at 1_100ms).
+        // Next burst trigger is measured from shot 1 (1_000ms + 300ms - 5ms grace = 1_295ms).
         assert_eq!(
-            try_shoot(1_399, 1_399, 50, &gun, &cache, &mut item, &mut state),
+            try_shoot(1_294, 1_294, 50, &gun, &cache, &mut item, &mut state),
             ShootResult::Cooldown
         );
         assert_eq!(
-            try_shoot(1_400, 1_400, 50, &gun, &cache, &mut item, &mut state),
+            try_shoot(1_295, 1_295, 50, &gun, &cache, &mut item, &mut state),
             ShootResult::Success
         );
     }
@@ -796,8 +823,8 @@ mod tests {
     }
 
     #[test]
-    fn shoot_cooldown_clamps_minimum_5ms_and_alpha_window() {
-        let (gun, _, _) = make_gun(
+    fn shoot_cooldown_grace_window_and_alpha_window() {
+        let (gun, mut item, cache) = make_gun(
             r#"{
                 "ammo": "tacz:9mm",
                 "ammo_amount": 30,
@@ -805,24 +832,78 @@ mod tests {
                 "rpm": 1200,
                 "bullet": { "damage": 5.0, "speed": 150 },
                 "fire_mode": ["burst"],
-                "burst_data": { "count": 3, "bpm": 1200, "min_interval": 0.001 }
+                "burst_data": { "count": 3, "bpm": 1800, "min_interval": 0.001 }
             }"#,
         );
-        // TaCZ 1.2.0 `LivingEntityShoot.lambda$getShootCoolDown$0`: Math.max(interval, 5L).
-        assert_eq!(burst_min_interval_ms(&gun, 1200), 5);
+        // TaCZ 1.2.0 `LivingEntityShoot.java:225-233`: truncates min_interval without 5ms floor,
+        // subtracts 5ms grace window; burst BPM is NOT clamped to 1200 (1800 BPM = 33ms).
+        assert_eq!(burst_min_interval_ms(&gun, 1200), 1);
+        assert_eq!(burst_bpm_interval_ms(&gun, 600), 33);
         assert_eq!(rpm_to_interval_ms(1200), 50);
 
         let mut st = ShooterState::default();
         st.shoot_timestamp = 1_000;
-        assert_eq!(get_shoot_cooldown_ms(1_002, &gun, 1200, FireMode::Burst, &st), 3);
-        assert_eq!(get_shoot_cooldown_ms(1_005, &gun, 1200, FireMode::Burst, &st), 0);
-        assert_eq!(get_shoot_cooldown_ms(1_020, &gun, 1200, FireMode::Auto, &st), 30);
-        assert_eq!(get_shoot_cooldown_ms(1_050, &gun, 1200, FireMode::Auto, &st), 0);
+        assert_eq!(get_shoot_cooldown_ms(1_000, &gun, 1200, FireMode::Burst, &st), 0);
+        assert_eq!(get_shoot_cooldown_ms(1_020, &gun, 1200, FireMode::Auto, &st), 25);
+        assert_eq!(get_shoot_cooldown_ms(1_045, &gun, 1200, FireMode::Auto, &st), 0);
+
+        // Overheated flag without `heat` config does NOT block firing (`LivingEntityShoot.java:124`).
+        item.overheated = true;
+        assert_eq!(
+            try_shoot(2_000, 2_000, 50, &gun, &cache, &mut item, &mut st),
+            ShootResult::Success
+        );
+
+        // `bpm: 0` falls back to 300ms (`GunData.java:299`).
+        let (zero_bpm, _, _) = make_gun(
+            r#"{
+                "ammo": "tacz:9mm",
+                "bullet": { "damage": 5.0, "speed": 150 },
+                "fire_mode": ["burst"],
+                "burst_data": { "count": 2, "bpm": 0, "min_interval": 0.5 }
+            }"#,
+        );
+        assert_eq!(burst_bpm_interval_ms(&zero_bpm, 900), 300);
 
         // Alpha window: [-300, 300 + 2 * tick_ms]
         assert!(validate_shoot_alpha(1_000, 0, 1_300, 50)); // -300
         assert!(!validate_shoot_alpha(1_000, 0, 1_301, 50)); // -301
         assert!(validate_shoot_alpha(1_400, 0, 1_000, 50)); // +400 (300 + 2*50)
         assert!(!validate_shoot_alpha(1_401, 0, 1_000, 50)); // +401
+    }
+
+    #[test]
+    fn heat_lerp_rpm_scales_shoot_interval() {
+        let (gun, mut item, cache) = make_gun(
+            r#"{
+                "ammo": "tacz:556x45",
+                "ammo_amount": 100,
+                "rpm": 600,
+                "bullet": { "damage": 8.0, "speed": 250 },
+                "fire_mode": ["auto"],
+                "heat": {
+                    "max": 100.0,
+                    "per_shot": 50.0,
+                    "min_rpm_mod": 1.0,
+                    "max_rpm_mod": 0.5,
+                    "min_inaccuracy": 1.0,
+                    "max_inaccuracy": 2.0
+                }
+            }"#,
+        );
+        assert_eq!(rpm_to_interval_ms_with_heat(600, &gun, &item), 100);
+        item.heat_amount = 100.0;
+        // At full heat, RPM halves (300 RPM -> 200 ms interval).
+        assert_eq!(rpm_to_interval_ms_with_heat(600, &gun, &item), 200);
+        let mut st = ShooterState::default();
+        st.shoot_timestamp = 1_000;
+        assert_eq!(
+            try_shoot(1_150, 1_150, 50, &gun, &cache, &mut item, &mut st),
+            ShootResult::Cooldown
+        );
+        assert_eq!(
+            try_shoot(1_195, 1_195, 50, &gun, &cache, &mut item, &mut st),
+            ShootResult::Success
+        );
     }
 }

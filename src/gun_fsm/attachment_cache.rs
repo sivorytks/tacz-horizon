@@ -310,8 +310,9 @@ impl AttachmentCacheProperty {
         let recoil_yaw_multiplier =
             aggregate_numeric(1.0, &yaw_mods, sandbox.as_deref_mut())?.max(0.0);
 
-        // 14. Rpm
-        let base_rpm = (gun_data.rpm as i32 + mode_adj.map_or(0, |a| a.rpm)).max(1) as f32;
+        // 14. Rpm (`GunData.java:142`: non-positive base falls back to 300).
+        let raw_base_rpm = gun_data.rpm as i32 + mode_adj.map_or(0, |a| a.rpm);
+        let base_rpm = if raw_base_rpm <= 0 { 300.0 } else { raw_base_rpm as f32 };
         let rpm_mods: Vec<&ModifierValue> =
             equipped.iter().filter_map(|a| a.rpm.as_ref()).collect();
         let rpm = aggregate_numeric(base_rpm, &rpm_mods, sandbox.as_deref_mut())?

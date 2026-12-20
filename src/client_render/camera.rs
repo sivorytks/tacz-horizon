@@ -27,10 +27,13 @@ pub fn ease_in_expo(x: f32) -> f32 {
 }
 
 /// Linearly steps ADS aiming progress matching TaCZ `LocalPlayerAim.aimProgressCalculate(float)`.
-/// Advances by `dt_s / aim_time_s.max(0.05)` toward `1.0` when aiming or `0.0` when releasing.
+/// Advances by `dt_s / aim_time_s` toward `1.0` when aiming or `0.0` when releasing.
 pub fn step_aim_progress(current: f32, is_aiming: bool, dt_s: f32, aim_time_s: f32) -> f32 {
+    if aim_time_s <= 1e-4 {
+        return if is_aiming { 1.0 } else { 0.0 };
+    }
     let dt = dt_s.max(0.0);
-    let step = dt / aim_time_s.max(0.05);
+    let step = dt / aim_time_s;
     if is_aiming {
         (current + step).clamp(0.0, 1.0)
     } else {

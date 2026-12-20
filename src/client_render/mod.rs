@@ -171,7 +171,11 @@ pub struct ClientRenderState {
     pub recoil: RecoilController,
     pub sway: WeaponSwayController,
     pub ads_dynamics: SecondOrderDynamics,
-    /// Effective ADS transition duration in seconds (`GunData.aim_time`, clamped >= 0.05).
+    /// Linear ADS progress (`f1` in `FirstPersonRenderGunEvent.java:118`), driving FOV/sens/Lua.
+    /// `ads_dynamics` holds the smoothed spring output (`f2 = AIMING_DYNAMICS.update(f1)`),
+    /// driving first-person gun transform, animation constraints, and sway.
+    pub aim_progress: f32,
+    /// Effective ADS transition duration in seconds (`AdsModifier`, matching `LocalPlayerAim.java:105-111`).
     pub active_aim_time_s: f32,
     pub sound: SoundPlayManager,
     pub tracers: TracerPool,
@@ -295,6 +299,7 @@ impl Default for ClientRenderState {
                 camera::AIMING_DYNAMICS_PARAMS.2,
                 0.0,
             ),
+            aim_progress: 0.0,
             active_aim_time_s: 0.2,
             sound: SoundPlayManager::default(),
             tracers: TracerPool::default(),
@@ -482,7 +487,11 @@ impl ClientRenderState {
     }
 
     /// Copies the held gun's item state into the Lua state machine's inputs.
-    pub fn set_held_item_env(&mut self, item: &crate::gun_fsm::item_state::GunItemState, max_ammo: u32) {
+    pub fn set_held_item_env(
+        &mut self,
+        item: &crate::gun_fsm::item_state::GunItemState,
+        max_ammo: u32,
+    ) {
         use crate::gunpack::gun_data::FireMode;
         let env = &mut self.anim_fsm.env;
         env.fire_mode = match item.fire_mode {
@@ -494,7 +503,6 @@ impl ClientRenderState {
         env.ammo = item.ammo_count as i64;
         env.max_ammo = max_ammo as i64;
         env.bullet_in_barrel = item.has_bullet_in_barrel;
-        env.has_ammo_to_consume = item.ammo_count > 0 || item.has_bullet_in_barrel;
         env.over_heat = item.overheated;
         env.attachments = item
             .attachments
@@ -512,6 +520,47 @@ impl ClientRenderState {
                 (name.to_owned(), v.attachment_id.to_string())
             })
             .collect();
+    }
+
+    /// Updates store-dependent `SmEnv` fields (`mag_ext`, `has_ammo_to_consume`,
+    /// `shoot_interval_ms`) and `active_aim_time_s` (`AdsModifier`, P1-M2 / P2-C5).
+    pub fn sync_held_gun_env_from_store(
+        &mut self,
+        store: &GunPackStore,
+        item: &crate::gun_fsm::item_state::GunItemState,
+        has_reserve_ammo: bool,
+    ) {
+        use crate::gunpack::gun_data::FireMode;
+        use crate::gunpack::item_data::AttachmentType;
+        let mag_ext = item
+            .attachment(AttachmentType::ExtendedMag)
+            .and_then(|att| {
+                store
+                    .attachments_index
+                    .get(&att.attachment_id)
+                    .and_then(|idx| store.attachments_data.get(&idx.data))
+                    .or_else(|| store.attachments_data.get(&att.attachment_id))
+            })
+            .map_or(0, |d| d.extended_mag_level as i64);
+        self.anim_fsm.env.mag_ext = mag_ext;
+        if let Some(gd) = store.get_gun_data(&item.gun_id) {
+            self.anim_fsm.env.has_ammo_to_consume = gd.reload.infinite || has_reserve_ammo;
+            self.anim_fsm.env.over_heat = gd.heat.is_some() && item.overheated;
+            let cache = crate::gun_fsm::attachment_cache::AttachmentCacheProperty::recompute(
+                gd, item, store, None,
+            )
+            .ok();
+            self.active_aim_time_s = cache.as_ref().map_or(gd.aim_time, |c| c.ads_time).max(0.0);
+            let rpm = cache
+                .as_ref()
+                .map_or(gd.rpm, |c| c.rpm)
+                .clamp(1, 1200);
+            let interval_ms = match item.fire_mode {
+                FireMode::Burst => crate::gun_fsm::shoot::burst_min_interval_ms(gd, rpm),
+                _ => crate::gun_fsm::shoot::rpm_to_interval_ms_with_heat(rpm, gd, item),
+            };
+            self.anim_fsm.env.shoot_interval_ms = interval_ms.max(0) as f64;
+        }
     }
 
     /// Updates walking inputs from the local player's movement since the last tick.
@@ -988,11 +1037,13 @@ impl ClientRenderState {
         self.sound.stop_interruptible(host);
         if let Some(gd) = store.get_gun_data(gun_id) {
             self.anim_fsm.env.put_away_time = gd.put_away_time.max(0.0) as f64;
-            self.active_aim_time_s = gd.aim_time.max(0.05);
+            self.active_aim_time_s = gd.aim_time.max(0.0);
         } else {
             self.active_aim_time_s = 0.2;
         }
+        self.aim_progress = 0.0;
         self.ads_dynamics.snap_to(0.0);
+        self.anim_fsm.env.last_shoot_ms = -1.0;
 
         let Some(disp) = self.assets.resolve_gun_display(store, gun_id).cloned() else {
             log::warn!("[tacz] switch_held_gun: display not found for '{}'", gun_id);
@@ -1075,21 +1126,30 @@ impl ClientRenderState {
             self.anim_fsm.interrupt_inspect_for_aim();
             self.sound.stop_interruptible(host);
         }
-        // Match TaCZ `LocalPlayerAim.aimProgressCalculate`: step progress according to the active
-        // weapon's `aim_time` instead of a single fixed spring frequency for all guns.
+        if let Some(gd) = self.last_held_gun.as_ref().and_then(|g| store.get_gun_data(g))
+            && ((gd.force_aim_exit_on_reload && self.anim_fsm.is_reloading())
+                || (gd.force_aim_exit_on_bolt
+                    && self.anim_fsm.state == anim_fsm::GunAnimState::Bolt))
+        {
+            self.is_aiming = false;
+        }
+        // Match TaCZ `LocalPlayerAim.aimProgressCalculate` (`f1`) +
+        // `FirstPersonRenderGunEvent.java:118-119` (`f2 = AIMING_DYNAMICS.update(f1)`).
+        // `ads_dynamics` is initialized with `AIMING_DYNAMICS_PARAMS.0 * TACZ_SPRING_RATE_SCALE`,
+        // so stepping with real `dt_s` reproduces TaCZ's 6 ms / 0.05 background spring thread.
         let next_ads = camera::step_aim_progress(
-            self.ads_dynamics.value(),
+            self.aim_progress,
             self.is_aiming,
             dt_s,
             self.active_aim_time_s,
         );
-        self.ads_dynamics.snap_to(next_ads);
-        let ads_now = self.ads_dynamics.value();
+        self.aim_progress = next_ads;
+        let _ = self.ads_dynamics.update(dt_s, next_ads);
         self.anim_fsm.env.aiming = self.is_aiming;
-        self.anim_fsm.env.aim_progress = if !self.is_aiming && ads_now <= 0.005 {
+        self.anim_fsm.env.aim_progress = if !self.is_aiming && next_ads <= 0.005 {
             0.0
         } else {
-            ads_now.clamp(0.0, 1.0) as f64
+            next_ads.clamp(0.0, 1.0) as f64
         };
         self.anim_fsm.env.now_ms = now_millis() as f64;
         self.anim_fsm.env.shoot_cooldown_ms = if self.anim_fsm.env.last_shoot_ms > 0.0 {
