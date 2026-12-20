@@ -17,7 +17,10 @@ pub const ID_C2S_CRAWL: &str = "tacz:c2s_crawl";
 pub const ID_C2S_UNLOAD: &str = "tacz:c2s_unload";
 
 pub const ID_S2C_GUN_FIRE: &str = "tacz:s2c_gun_fire";
+pub const ID_S2C_GUN_SHOOT: &str = "tacz:s2c_gun_shoot";
+pub const ID_S2C_GUN_FIRE_POST: &str = "tacz:s2c_gun_fire_post";
 pub const ID_S2C_GUN_RELOAD: &str = "tacz:s2c_gun_reload";
+pub const ID_S2C_GUN_FINISH_RELOAD: &str = "tacz:s2c_gun_finish_reload";
 pub const ID_S2C_GUN_DRAW: &str = "tacz:s2c_gun_draw";
 pub const ID_S2C_GUN_BOLT: &str = "tacz:s2c_gun_bolt";
 pub const ID_S2C_GUN_FIRE_SELECT: &str = "tacz:s2c_gun_fire_select";
@@ -82,6 +85,24 @@ pub struct ServerMessageGunFire {
     pub shooter_id: i32,
     pub gun_id: String,
     pub display_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
+pub struct ServerMessageGunShoot {
+    pub shooter_id: i32,
+    pub gun_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
+pub struct ServerMessageGunFirePost {
+    pub shooter_id: i32,
+    pub gun_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
+pub struct ServerMessageGunFinishReload {
+    pub shooter_id: i32,
+    pub gun_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
@@ -194,6 +215,18 @@ mod tests {
             shooter_id: 42,
             gun_id: "tacz:ak47".into(),
             display_id: "tacz:ak47_display".into(),
+        });
+        assert_roundtrip(ServerMessageGunShoot {
+            shooter_id: 42,
+            gun_id: "tacz:ak47".into(),
+        });
+        assert_roundtrip(ServerMessageGunFirePost {
+            shooter_id: 42,
+            gun_id: "tacz:ak47".into(),
+        });
+        assert_roundtrip(ServerMessageGunFinishReload {
+            shooter_id: 42,
+            gun_id: "tacz:ak47".into(),
         });
         assert_roundtrip(ServerMessageGunReload {
             shooter_id: 42,

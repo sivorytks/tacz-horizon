@@ -8,10 +8,15 @@ use std::collections::BTreeMap;
 
 use crate::gun_fsm::item_state::GunItemState;
 use crate::gunpack::GunPackError;
-use crate::gunpack::gun_data::{DistanceDamagePair, ExplosionData, GunData, IgniteData};
+use crate::gunpack::gun_data::{
+    DistanceDamagePair, ExplosionData, GunData, GunRecoilPushData, IgniteData,
+};
 use crate::gunpack::item_data::{AttachmentData, ModifierValue};
 use crate::gunpack::lua_sandbox::LuaSandbox;
 use crate::gunpack::store::GunPackStore;
+
+/// Display clamp for effective range diagram (`EffectiveRangeModifier.java:78-79`).
+pub const MAX_EFFECTIVE_RANGE_DISPLAY: f32 = 1024.0;
 
 /// Aggregated firearm stats with all equipped attachments and fire-mode adjustments applied.
 ///
@@ -46,8 +51,8 @@ pub struct AttachmentCacheProperty {
     pub knockback: f32,
     /// 11. `Pierce`: maximum entity penetration count (`>= 1`).
     pub pierce: u32,
-    /// 12. `RecoilPush`: backward camera/view-model kick multiplier.
-    pub recoil_push: f32,
+    /// 12. `RecoilPush`: shooter pushback config overridden by attachments (TaCZ 1.2.0 `GunRecoilPushData`).
+    pub recoil_push: Option<GunRecoilPushData>,
     /// 13. `Recoil`: pitch and yaw recoil multipliers.
     pub recoil_pitch_multiplier: f32,
     pub recoil_yaw_multiplier: f32,
@@ -105,9 +110,12 @@ impl AttachmentCacheProperty {
         mut sandbox: Option<&mut LuaSandbox>,
     ) -> Result<Self, GunPackError> {
         // Resolve equipped AttachmentData entries in deterministic slot order.
+        // Per-gun `exclusive_attachments` overrides global attachment data (TaCZ 1.2.0).
         let mut equipped: Vec<&AttachmentData> = Vec::new();
         for stack in item_state.attachments.values() {
-            if let Some(att_idx) = store.attachments_index.get(&stack.attachment_id)
+            if let Some(exclusive) = gun_data.exclusive_attachments.get(&stack.attachment_id) {
+                equipped.push(exclusive);
+            } else if let Some(att_idx) = store.attachments_index.get(&stack.attachment_id)
                 && let Some(att_data) = store.attachments_data.get(&att_idx.data)
             {
                 equipped.push(att_data);
@@ -224,7 +232,9 @@ impl AttachmentCacheProperty {
             }
         }
 
-        // 9. Inaccuracy (hip stances use `inaccuracy` / `inaccuracy_addend`, `aim` uses `aim_inaccuracy`).
+        // 9. Inaccuracy (TaCZ 1.2.0 `InaccuracyModifier`: dedicated modifier per stance group:
+        // `aim` -> `aim_inaccuracy`, `sneak` -> `sneak_inaccuracy`, `lie` -> `lie_inaccuracy`,
+        // others (`stand`, `move`, ...) -> `inaccuracy` / `inaccuracy_addend`).
         let mut hip_owned: Vec<ModifierValue> = Vec::new();
         for a in &equipped {
             if let Some(m) = &a.inaccuracy {
@@ -241,16 +251,25 @@ impl AttachmentCacheProperty {
             .iter()
             .filter_map(|a| a.aim_inaccuracy.as_ref())
             .collect();
+        let sneak_refs: Vec<&ModifierValue> = equipped
+            .iter()
+            .filter_map(|a| a.sneak_inaccuracy.as_ref())
+            .collect();
+        let lie_refs: Vec<&ModifierValue> = equipped
+            .iter()
+            .filter_map(|a| a.lie_inaccuracy.as_ref())
+            .collect();
 
         let mut inaccuracy = BTreeMap::new();
         for (stance, &base_val) in &gun_data.inaccuracy {
-            let (adj, mods) = if stance == "aim" {
-                (mode_adj.map_or(0.0, |a| a.aim_inaccuracy), aim_refs.as_slice())
-            } else {
-                (
+            let (adj, mods) = match stance.as_str() {
+                "aim" => (mode_adj.map_or(0.0, |a| a.aim_inaccuracy), aim_refs.as_slice()),
+                "sneak" => (mode_adj.map_or(0.0, |a| a.other_inaccuracy), sneak_refs.as_slice()),
+                "lie" => (mode_adj.map_or(0.0, |a| a.other_inaccuracy), lie_refs.as_slice()),
+                _ => (
                     mode_adj.map_or(0.0, |a| a.other_inaccuracy),
                     hip_refs.as_slice(),
-                )
+                ),
             };
             let v = aggregate_numeric(base_val + adj, mods, sandbox.as_deref_mut())?.max(0.0);
             inaccuracy.insert(stance.clone(), v);
@@ -331,9 +350,13 @@ impl AttachmentCacheProperty {
         let weight = aggregate_numeric(gun_data.weight, &weight_mods, sandbox.as_deref_mut())?
             .max(0.0);
 
-        // 12. RecoilPush (inverse weight stabilization factor combined with pitch recoil).
-        let base_weight = gun_data.weight.max(0.5);
-        let recoil_push = (recoil_pitch_multiplier * (base_weight / weight.max(0.5))).max(0.0);
+        // 12. RecoilPush (TaCZ 1.2.0 `RecoilPushModifier`: replaces gun's `GunRecoilPushData`).
+        let mut recoil_push = gun_data.recoil_push;
+        for a in &equipped {
+            if let Some(rp) = a.recoil_push {
+                recoil_push = Some(rp);
+            }
+        }
 
         // 17. ExtraMovement (1:1 MoveSpeed.of: gun movement_speed + sum of attachment movement_speed, clamped >= -1.0; weight is applied separately as ADD_MULTIPLIED_BASE).
         let movement_speed_base = (gun_data.movement_speed.base
@@ -570,7 +593,7 @@ mod tests {
         assert!((cache.inaccuracy["aim"] - 0.1).abs() < 1e-5);
         assert!((cache.knockback - 0.5).abs() < 1e-5);
         assert_eq!(cache.pierce, 3);
-        assert!(cache.recoil_push > 0.0 && cache.recoil_push < 1.0);
+        assert_eq!(cache.recoil_push, None);
         assert!((cache.recoil_pitch_multiplier - 0.8).abs() < 1e-5);
         assert!((cache.recoil_yaw_multiplier - 0.9).abs() < 1e-5);
         assert_eq!(cache.rpm, 660);
@@ -638,5 +661,157 @@ mod tests {
         assert!((cache.movement_speed_base - 0.05).abs() < 1e-5);
         assert!((cache.movement_speed_aim - (-0.10)).abs() < 1e-5);
         assert!((cache.movement_speed_reload - (-0.15)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn inaccuracy_stances_use_dedicated_modifiers() {
+        let mut gun_data: GunData = from_jsonc_str(
+            r#"{
+                "ammo": "tacz:556x45",
+                "rpm": 600,
+                "bullet": { "damage": 8.0, "speed": 200.0 },
+                "inaccuracy": {
+                    "stand": 4.0,
+                    "move": 5.0,
+                    "sneak": 2.0,
+                    "lie": 1.0,
+                    "aim": 0.4
+                }
+            }"#,
+        )
+        .unwrap();
+        gun_data.allow_attachment_types = vec![AttachmentType::Laser, AttachmentType::Grip];
+
+        let mut store = GunPackStore::default();
+        // Matches `laser_peq6_data.json` from tacz_default_gun.
+        let laser_id = ResourceId::parse("tacz:laser_peq6").unwrap();
+        let laser_data_id = ResourceId::parse("tacz:laser_peq6_data").unwrap();
+        store.attachments_index.insert(
+            laser_id.clone(),
+            AttachmentIndex {
+                name: "PEQ-6".into(),
+                display: laser_id.clone(),
+                data: laser_data_id.clone(),
+                attachment_type: AttachmentType::Laser,
+                tooltip: None,
+                sort: 0,
+                hidden: false,
+            },
+        );
+        store.attachments_data.insert(
+            laser_data_id,
+            AttachmentData {
+                inaccuracy: Some(ModifierValue { multiplier: 0.5, ..ModifierValue::default() }),
+                aim_inaccuracy: Some(ModifierValue { multiplier: 0.5, ..ModifierValue::default() }),
+                sneak_inaccuracy: Some(ModifierValue { multiplier: 0.35, ..ModifierValue::default() }),
+                lie_inaccuracy: Some(ModifierValue { multiplier: 0.75, ..ModifierValue::default() }),
+                ..AttachmentData::default()
+            },
+        );
+
+        let mut state =
+            GunItemState::new_for_gun(ResourceId::parse("tacz:m4a1").unwrap(), &gun_data);
+        state.install_attachment(AttachmentType::Laser, AttachmentStack::new(laser_id));
+
+        let cache = AttachmentCacheProperty::recompute(&gun_data, &state, &store, None).unwrap();
+        assert!((cache.inaccuracy["stand"] - 2.0).abs() < 1e-5);
+        assert!((cache.inaccuracy["move"] - 2.5).abs() < 1e-5);
+        assert!((cache.inaccuracy["sneak"] - 0.7).abs() < 1e-5);
+        assert!((cache.inaccuracy["lie"] - 0.75).abs() < 1e-5);
+        assert!((cache.inaccuracy["aim"] - 0.2).abs() < 1e-5);
+
+        // Matches `grip_troy_data.json`: modifies `inaccuracy` + `sneak_inaccuracy` only, leaving `lie`/`aim` untouched.
+        let grip_id = ResourceId::parse("tacz:grip_troy").unwrap();
+        let grip_data_id = ResourceId::parse("tacz:grip_troy_data").unwrap();
+        store.attachments_index.insert(
+            grip_id.clone(),
+            AttachmentIndex {
+                name: "Troy Grip".into(),
+                display: grip_id.clone(),
+                data: grip_data_id.clone(),
+                attachment_type: AttachmentType::Grip,
+                tooltip: None,
+                sort: 0,
+                hidden: false,
+            },
+        );
+        store.attachments_data.insert(
+            grip_data_id,
+            AttachmentData {
+                inaccuracy: Some(ModifierValue { multiplier: 0.5, ..ModifierValue::default() }),
+                sneak_inaccuracy: Some(ModifierValue { multiplier: 0.5, ..ModifierValue::default() }),
+                ..AttachmentData::default()
+            },
+        );
+        let mut grip_state =
+            GunItemState::new_for_gun(ResourceId::parse("tacz:m4a1").unwrap(), &gun_data);
+        grip_state.install_attachment(AttachmentType::Grip, AttachmentStack::new(grip_id));
+
+        let grip_cache =
+            AttachmentCacheProperty::recompute(&gun_data, &grip_state, &store, None).unwrap();
+        assert!((grip_cache.inaccuracy["stand"] - 2.0).abs() < 1e-5);
+        assert!((grip_cache.inaccuracy["move"] - 2.5).abs() < 1e-5);
+        assert!((grip_cache.inaccuracy["sneak"] - 1.0).abs() < 1e-5);
+        assert!((grip_cache.inaccuracy["lie"] - 1.0).abs() < 1e-5);
+        assert!((grip_cache.inaccuracy["aim"] - 0.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn recoil_push_modifier_overrides_gun_data_not_weight() {
+        let mut gun_data: GunData = from_jsonc_str(
+            r#"{
+                "ammo": "tacz:12g",
+                "rpm": 120,
+                "bullet": { "damage": 8.0, "speed": 150.0 },
+                "weight": 4.0,
+                "recoil_push": {
+                    "ground_strength": 0.01,
+                    "air_strength": 0.05
+                }
+            }"#,
+        )
+        .unwrap();
+        gun_data.allow_attachment_types = vec![AttachmentType::ExtendedMag];
+
+        let mut store = GunPackStore::default();
+        let ammo_mod_id = ResourceId::parse("tacz:ammo_mod_overpressure_recoil").unwrap();
+        let ammo_mod_data_id = ResourceId::parse("tacz:ammo_mod_overpressure_recoil_data").unwrap();
+        store.attachments_index.insert(
+            ammo_mod_id.clone(),
+            AttachmentIndex {
+                name: "Overpressure".into(),
+                display: ammo_mod_id.clone(),
+                data: ammo_mod_data_id.clone(),
+                attachment_type: AttachmentType::ExtendedMag,
+                tooltip: None,
+                sort: 0,
+                hidden: false,
+            },
+        );
+        // Matches `ammo_mod_overpressure_recoil_data.json` from tacz_default_gun.
+        let expected = GunRecoilPushData {
+            ground_strength: 0.02,
+            air_strength: 0.1,
+            sneak_strength: Some(0.02),
+            crawl_strength: Some(0.02),
+            per_projectile: true,
+            projectile_multiplier: 0.35,
+        };
+        store.attachments_data.insert(
+            ammo_mod_data_id,
+            AttachmentData {
+                recoil_push: Some(expected),
+                ..AttachmentData::default()
+            },
+        );
+
+        let mut state =
+            GunItemState::new_for_gun(ResourceId::parse("tacz:db_short").unwrap(), &gun_data);
+        let base_cache = AttachmentCacheProperty::recompute(&gun_data, &state, &store, None).unwrap();
+        assert_eq!(base_cache.recoil_push.unwrap().air_strength, 0.05);
+
+        state.install_attachment(AttachmentType::ExtendedMag, AttachmentStack::new(ammo_mod_id));
+        let cache = AttachmentCacheProperty::recompute(&gun_data, &state, &store, None).unwrap();
+        assert_eq!(cache.recoil_push, Some(expected));
     }
 }

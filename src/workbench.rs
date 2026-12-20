@@ -57,6 +57,21 @@ fn replaceable(state: &str) -> bool {
         .any(|b| name.strip_prefix("minecraft:") == Some(*b))
 }
 
+/// Extracts horizontal facing yaw (degrees) from `PlacementContext::source` (Horizon SDK `c666da0+`).
+pub fn placement_yaw(ctx: &mod_api::PlacementContext) -> f32 {
+    match ctx.source {
+        mod_api::PlacementSource::Player { yaw, .. } => yaw,
+        mod_api::PlacementSource::Directional { direction } => match direction {
+            mod_api::Direction::South => 0.0,
+            mod_api::Direction::West => 90.0,
+            mod_api::Direction::North => 180.0,
+            mod_api::Direction::East => 270.0,
+            _ => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
 #[derive(Clone)]
 pub struct BenchBlock;
 
@@ -66,7 +81,7 @@ impl BlockPart for BenchBlock {
         let name = level.state_string(event.state)?;
         let (bench, ..) = parse(&name)?;
         let layout = BENCHES[bench].1;
-        let looking = ((event.context.yaw / 90.0).round() as i32).rem_euclid(4) as usize;
+        let looking = ((placement_yaw(event.context) / 90.0).round() as i32).rem_euclid(4) as usize;
         // Clockwise of the look for the wide bench, else towards the placer.
         let facing = match layout {
             Layout::Wide => (looking + 1) % 4,

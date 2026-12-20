@@ -96,7 +96,9 @@ fn strip_trailing_commas(input: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         let ch_len = ch.len_utf8();
 
         if in_string {

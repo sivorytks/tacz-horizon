@@ -42,6 +42,11 @@ pub struct ClientGunInputState {
     pub is_aiming: bool,
     pub is_crawling: bool,
     pub attack_up_streak: u32,
+    pub attack_down: bool,
+    pub charge_trigger_edge: bool,
+    pub last_charge_fire_ms: i64,
+    pub last_charge_gun: Option<crate::gunpack::ResourceId>,
+    pub charge_state: crate::gun_fsm::shooter_state::ShooterState,
     pub last_auto_send_ms: i64,
     pub use_up_streak: u32,
     pub released_before_use: bool,
@@ -97,11 +102,14 @@ pub fn handle_client_click_input(
     host: &mut dyn ClientHost,
     event: &mut ClientClickInputEvent,
     gun_item_key: Option<ItemKey>,
+    store: Option<&crate::gunpack::store::GunPackStore>,
     input_state: &mut ClientGunInputState,
     payloads: Option<&RegisteredPayloads>,
 ) -> Option<ClickInput> {
     let Some(stack) = held_gun_stack(host, gun_item_key) else {
         input_state.attack_up_streak = 0;
+        input_state.attack_down = false;
+        input_state.charge_trigger_edge = false;
         return None;
     };
 
@@ -110,6 +118,10 @@ pub fn handle_client_click_input(
         .as_ref()
         .map(|s| s.fire_mode == FireMode::Auto)
         .unwrap_or(true);
+    let has_charging = store
+        .zip(item_state.as_ref())
+        .and_then(|(st, it)| st.get_gun_data(&it.gun_id).map(|g| g.charging_for(it.fire_mode).is_some()))
+        .unwrap_or(false);
 
     let vanilla = event.vanilla;
     let now = now_millis();
@@ -119,7 +131,11 @@ pub fn handle_client_click_input(
         || (vanilla.attack_down && input_state.attack_up_streak >= 4);
     let held_auto =
         is_auto && vanilla.attack_down && (now - input_state.last_auto_send_ms >= 25);
-    let trigger_shoot = clicked_edge || held_auto;
+    let trigger_shoot = !has_charging && (clicked_edge || held_auto);
+    input_state.attack_down = vanilla.attack_down;
+    if has_charging && clicked_edge {
+        input_state.charge_trigger_edge = true;
+    }
     // The hook can be consulted more than once per tick, some of those calls with the use button
     // already consumed: release aim only after several consecutive "up" readings.
     if vanilla.use_down {
@@ -209,7 +225,18 @@ pub fn poll_client_keybinds(
     input_state: &mut ClientGunInputState,
     payloads: Option<&RegisteredPayloads>,
 ) -> bool {
-    if !host.playing() || !is_local_player_holding_gun(host, gun_item_key) {
+    if !host.playing() {
+        return false;
+    }
+    if !is_local_player_holding_gun(host, gun_item_key) {
+        if input_state.is_crawling {
+            input_state.is_crawling = false;
+            if let Some(net) = payloads {
+                let _ = net
+                    .c2s_crawl
+                    .send(host, &ClientMessagePlayerCrawl { is_crawl: false });
+            }
+        }
         return false;
     }
     let inspect_pressed = host.consume_click(MOD_ID, KEY_INSPECT);

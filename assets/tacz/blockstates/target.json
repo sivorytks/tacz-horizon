@@ -1,0 +1,8 @@
+{
+  "variants": {
+    "facing=north": { "model": "tacz:block/target" },
+    "facing=east":  { "model": "tacz:block/target", "y": 90 },
+    "facing=south": { "model": "tacz:block/target", "y": 180 },
+    "facing=west":  { "model": "tacz:block/target", "y": 270 }
+  }
+}

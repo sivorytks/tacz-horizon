@@ -252,8 +252,39 @@ pub struct GunDisplay {
     /// The simpler model and its texture.
     #[serde(default)]
     pub lod: Option<LodDisplay>,
+    #[serde(default)]
+    pub text_show: HashMap<String, TextShowEntry>,
     #[serde(default, deserialize_with = "lenient_sounds")]
     pub sounds: HashMap<String, SoundEntry>,
+}
+
+/// In-world model text overlay (`GunDisplay.text_show`), e.g. digital ammo counter on
+/// `ak47`, `rpk`, `type_81`, and `minigun`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextShowEntry {
+    #[serde(default = "default_one_f32")]
+    pub scale: f32,
+    #[serde(default)]
+    pub align: Option<String>,
+    #[serde(default)]
+    pub shadow: bool,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub light: Option<u8>,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+impl TextShowEntry {
+    /// Parses `color` (`"#RRGGBB"` or `"0xRRGGBB"`) into packed `0xRRGGBB`, defaulting to white.
+    pub fn color_rgb(&self) -> u32 {
+        let Some(raw) = self.color.as_deref() else {
+            return 0xFFFFFF;
+        };
+        let hex = raw.trim().trim_start_matches('#').trim_start_matches("0x").trim_start_matches("0X");
+        u32::from_str_radix(hex, 16).unwrap_or(0xFFFFFF) & 0xFFFFFF
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -278,7 +309,24 @@ pub struct AmmoDisplay {
     #[serde(default)]
     pub shell: Option<ShellDisplay>,
     #[serde(default)]
+    pub particle: Option<AmmoParticle>,
+    #[serde(default)]
     pub hit_surface_particles: Vec<HitSurfaceParticle>,
+}
+
+/// Projectile flight trail particle config from `display/ammo/*.json` (`particle` object).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AmmoParticle {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub delta: [f32; 3],
+    #[serde(default)]
+    pub speed: f32,
+    #[serde(default)]
+    pub life_time: f32,
+    #[serde(default = "default_hit_count")]
+    pub count: u32,
 }
 
 /// One entry of an ammo display's `hit_surface_particles` (dust where a bullet strikes a block).
@@ -335,6 +383,10 @@ pub struct ScopeLensConfig {
     pub tint_strength: f32,
     #[serde(default)]
     pub vision_mode: Option<String>,
+    #[serde(default)]
+    pub vision_gain: f32,
+    #[serde(default)]
+    pub vision_noise: f32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -375,6 +427,8 @@ pub struct AttachmentDisplay {
     pub laser: Option<LaserConfig>,
     #[serde(default)]
     pub scope_lens: Option<ScopeLensConfig>,
+    #[serde(default)]
+    pub adapter: Option<String>,
     #[serde(default, deserialize_with = "lenient_sounds")]
     pub sounds: HashMap<String, SoundEntry>,
 }
@@ -489,6 +543,16 @@ pub struct ClientAssetStore {
     sound_cache: HashMap<ResourceId, Vec<u8>>,
     decoded_sound_cache: HashMap<ResourceId, DecodedSound>,
     pub loaded: bool,
+    pub loaded_dir: Option<PathBuf>,
+    pub loaded_fingerprint: Option<u64>,
+    pub generation: u64,
+}
+
+fn needs_eager_bytes(rel_slash: &str) -> bool {
+    (rel_slash.starts_with("display/") && rel_slash.ends_with(".json"))
+        || (rel_slash.starts_with("particle_definitions/")
+            && rel_slash.ends_with(".particle.json"))
+        || (rel_slash.starts_with("scripts/") && rel_slash.ends_with(".lua"))
 }
 
 impl ClientAssetStore {
@@ -496,7 +560,16 @@ impl ClientAssetStore {
         self.geo_sources.len()
     }
 
-    /// Scans `<tacz_dir>` (both unpacked folders and `.zip` archives) for client assets.
+    /// Returns `true` when `tacz_dir` has not been loaded yet or its metadata fingerprint changed.
+    pub fn needs_reload(&self, tacz_dir: &Path) -> bool {
+        if !self.loaded || self.loaded_dir.as_deref() != Some(tacz_dir) {
+            return true;
+        }
+        self.loaded_fingerprint != Some(crate::gunpack::loader::dir_fingerprint(tacz_dir))
+    }
+
+    /// Scans `<tacz_dir>` across raw root assets, unpacked directories (`tacz/<pack>/`,
+    /// `tacz/custom/<pack>/`), and `.zip` archives (with overlays) in unified override order.
     pub fn load_from_dir(&mut self, tacz_dir: &Path) {
         self.gun_displays.clear();
         self.ammo_displays.clear();
@@ -511,52 +584,98 @@ impl ClientAssetStore {
         self.sound_cache.clear();
         self.decoded_sound_cache.clear();
 
-        let Ok(entries) = fs::read_dir(tacz_dir) else {
-            log::warn!(
-                "[tacz] ClientAssetStore: cannot read gunpack dir '{}'",
-                tacz_dir.display()
-            );
-            self.loaded = true;
-            return;
-        };
-
-        let mut dirs = Vec::new();
-        let mut zips = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("zip") {
-                zips.push(path);
+        let mc_version =
+            crate::gunpack::meta::Version::parse(crate::gunpack::loader::DEFAULT_MC_VERSION).ok();
+        if let Some(ver) = mc_version {
+            for pack in crate::gunpack::loader::discover_packs(tacz_dir, &ver) {
+                match pack.kind {
+                    crate::gunpack::loader::PackKind::RawRoot(root) => {
+                        for sub in crate::gunpack::loader::RAW_ASSET_SUBDIRS {
+                            let sub_dir = root.join(sub);
+                            if sub_dir.is_dir() {
+                                self.walk_asset_dir(&root, "tacz", &sub_dir);
+                            }
+                        }
+                        self.scan_assets_root(&root.join("assets"));
+                    }
+                    crate::gunpack::loader::PackKind::Dir(dir) => {
+                        self.scan_assets_root(&dir.join("assets"));
+                        for overlay in &pack.overlays {
+                            self.scan_assets_root(&dir.join(overlay).join("assets"));
+                        }
+                    }
+                    crate::gunpack::loader::PackKind::Zip { path, prefix } => {
+                        self.scan_zip(&path, &prefix, &pack.overlays);
+                    }
+                }
             }
         }
-        dirs.sort();
-        zips.sort();
-
-        for dir in dirs {
-            self.scan_directory(&dir);
-        }
-        for zip_path in zips {
-            self.scan_zip(&zip_path);
-        }
         self.loaded = true;
+        self.loaded_dir = Some(tacz_dir.to_path_buf());
+        self.loaded_fingerprint = Some(crate::gunpack::loader::dir_fingerprint(tacz_dir));
+        self.generation = self.generation.wrapping_add(1);
         log::info!(
-            "[tacz] ClientAssetStore loaded '{}': displays={}, geo={}, anims={}, textures={}, sounds={}",
+            "[tacz] ClientAssetStore loaded '{}' (gen={}): displays={}, geo={}, anims={}, textures={}, sounds={}, scripts={}, particles={}",
             tacz_dir.display(),
+            self.generation,
             self.gun_displays.len(),
             self.geo_sources.len(),
             self.anim_sources.len(),
             self.texture_sources.len(),
             self.sound_sources.len(),
+            self.scripts.len(),
+            self.particle_defs.len(),
         );
     }
 
-    fn scan_directory(&mut self, pack_root: &Path) {
-        let assets_dir = pack_root.join("assets");
-        let Ok(ns_entries) = fs::read_dir(&assets_dir) else {
+    /// Loads and decodes all unique `slot` textures referenced by `store` (clamped to `<= 64x64`)
+    /// so Horizon's `sprite_source` hook can stitch them directly into the GUI atlas.
+    pub fn collect_slot_icons(&mut self, store: &GunPackStore) -> Vec<(ResourceId, DecodedTexture)> {
+        let mut wanted = std::collections::BTreeSet::new();
+        for id in store.guns_index.keys() {
+            if let Some(slot) = self.resolve_gun_display(store, id).and_then(|d| d.slot.clone()) {
+                wanted.insert(slot);
+            }
+        }
+        for idx in store.ammo_index.values() {
+            if let Some(slot) = self.ammo_displays.get(&idx.display).and_then(|d| d.slot.clone()) {
+                wanted.insert(slot);
+            }
+        }
+        for idx in store.attachments_index.values() {
+            if let Some(slot) = self
+                .attachment_displays
+                .get(&idx.display)
+                .and_then(|d| d.slot.clone())
+            {
+                wanted.insert(slot);
+            }
+        }
+        let mut out = Vec::with_capacity(wanted.len());
+        for tex_id in wanted {
+            let Some(mut tex) = self.get_texture(&tex_id).cloned() else {
+                continue;
+            };
+            while tex.width > 128 || tex.height > 128 {
+                tex = super::downscale_rgba_2x(&tex);
+            }
+            if tex.width > 0
+                && tex.height > 0
+                && tex.rgba.len() == (tex.width as usize * tex.height as usize * 4)
+            {
+                out.push((tex_id, tex));
+            }
+        }
+        out
+    }
+
+    fn scan_assets_root(&mut self, assets_dir: &Path) {
+        let Ok(ns_entries) = fs::read_dir(assets_dir) else {
             return;
         };
-        for ns_entry in ns_entries.flatten() {
+        let mut ns_entries: Vec<_> = ns_entries.flatten().collect();
+        ns_entries.sort_by_key(|e| e.file_name());
+        for ns_entry in ns_entries {
             let ns_path = ns_entry.path();
             if !ns_path.is_dir() {
                 continue;
@@ -572,7 +691,9 @@ impl ClientAssetStore {
         let Ok(entries) = fs::read_dir(current) else {
             return;
         };
-        for entry in entries.flatten() {
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
             let path = entry.path();
             if path.is_dir() {
                 self.walk_asset_dir(root, ns, &path);
@@ -582,18 +703,23 @@ impl ClientAssetStore {
                 continue;
             };
             let rel_slash = rel.to_string_lossy().replace('\\', "/");
-            if let Some(bytes) = fs::read(&path).ok() {
-                self.ingest_asset_entry(
-                    ns,
-                    &rel_slash,
-                    AssetSource::File(path.clone()),
-                    Some(&bytes),
-                );
-            }
+            // Only read display JSONs, particle definitions, and Lua scripts eagerly; models,
+            // animations, PNGs, and `.ogg` sounds are lazy-loaded on demand.
+            let bytes = if needs_eager_bytes(&rel_slash) {
+                fs::read(&path).ok()
+            } else {
+                None
+            };
+            self.ingest_asset_entry(
+                ns,
+                &rel_slash,
+                AssetSource::File(path),
+                bytes.as_deref(),
+            );
         }
     }
 
-    fn scan_zip(&mut self, zip_path: &Path) {
+    fn scan_zip(&mut self, zip_path: &Path, prefix: &str, overlays: &[String]) {
         let Ok(file) = File::open(zip_path) else {
             return;
         };
@@ -601,6 +727,8 @@ impl ClientAssetStore {
             return;
         };
         let len = archive.len();
+        let mut base_entries = Vec::new();
+        let mut overlay_entries = Vec::new();
         for i in 0..len {
             let Ok(mut entry) = archive.by_index(i) else {
                 continue;
@@ -608,30 +736,61 @@ impl ClientAssetStore {
             if entry.is_dir() {
                 continue;
             }
-            let name = entry.name().replace('\\', "/");
-            let Some(after_assets) = name.strip_prefix("assets/") else {
+            let raw_name = entry.name().to_owned();
+            let normalized = crate::gunpack::loader::normalize_zip_entry_name(&raw_name);
+            let Some(rel_in_pack) = normalized.strip_prefix(prefix) else {
+                continue;
+            };
+            let (layer, after_assets) = if let Some(rest) = rel_in_pack.strip_prefix("assets/") {
+                (None, rest)
+            } else if let Some((ov_idx, rest)) = overlays.iter().enumerate().find_map(|(idx, ov)| {
+                let p = format!("{ov}/assets/");
+                rel_in_pack.strip_prefix(&p).map(|r| (idx, r))
+            }) {
+                (Some(ov_idx), rest)
+            } else {
                 continue;
             };
             let Some((ns, rel_slash)) = after_assets.split_once('/') else {
                 continue;
             };
-            let is_display = rel_slash.starts_with("display/") && rel_slash.ends_with(".json");
-            let bytes = if is_display {
+            let bytes = if needs_eager_bytes(rel_slash) {
                 let mut buf = Vec::new();
-                if entry.read_to_end(&mut buf).is_ok() {
-                    Some(buf)
-                } else {
-                    None
-                }
+                entry.read_to_end(&mut buf).ok().map(|_| buf)
             } else {
                 None
             };
+            let item = (
+                ns.to_owned(),
+                rel_slash.to_owned(),
+                raw_name,
+                bytes,
+            );
+            match layer {
+                None => base_entries.push(item),
+                Some(ov_idx) => overlay_entries.push((ov_idx, item)),
+            }
+        }
+        base_entries.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        overlay_entries.sort_by(|a, b| (a.0, &a.1.0, &a.1.1).cmp(&(b.0, &b.1.0, &b.1.1)));
+        for (ns, rel_slash, raw_name, bytes) in base_entries {
             self.ingest_asset_entry(
-                ns,
-                rel_slash,
+                &ns,
+                &rel_slash,
                 AssetSource::ZipEntry {
                     archive_path: zip_path.to_path_buf(),
-                    entry_name: entry.name().to_owned(),
+                    entry_name: raw_name,
+                },
+                bytes.as_deref(),
+            );
+        }
+        for (_, (ns, rel_slash, raw_name, bytes)) in overlay_entries {
+            self.ingest_asset_entry(
+                &ns,
+                &rel_slash,
+                AssetSource::ZipEntry {
+                    archive_path: zip_path.to_path_buf(),
+                    entry_name: raw_name,
                 },
                 bytes.as_deref(),
             );
@@ -914,5 +1073,48 @@ mod tests {
         let mf_leg = legacy.muzzle_flash.expect("muzzle_flash present");
         assert_eq!(mf_leg.smoke_direction, Some([0.0, 0.2, -1.0]));
         assert_eq!(mf_leg.smoke_spread, Some(0.35));
+    }
+
+    #[test]
+    fn loads_zip_scripts_particles_and_overlay_assets() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("tacz_asset_zip_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let zip_path = root.join("01_pack.zip");
+        let file = File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+
+        zip.start_file("Pack\\gunpack.meta.json", opts).unwrap();
+        zip.write_all(
+            br#"{
+                "namespace": "demo",
+                "dependencies": { "minecraft": "[1.21.1]" },
+                "overlays": { "entries": [{ "directory": "compat_1_21_1", "minecraft": "[1.21.1]" }] }
+            }"#,
+        )
+        .unwrap();
+        zip.start_file("Pack\\assets\\demo\\scripts\\sm.lua", opts).unwrap();
+        zip.write_all(b"return { base = true }").unwrap();
+        zip.start_file("Pack\\compat_1_21_1\\assets\\demo\\scripts\\sm.lua", opts)
+            .unwrap();
+        zip.write_all(b"return { overlay = true }").unwrap();
+        zip.start_file("Pack\\assets\\demo\\particle_definitions\\muzzle.particle.json", opts)
+            .unwrap();
+        zip.write_all(br#"{"format_version":"1.10.0"}"#).unwrap();
+        zip.finish().unwrap();
+
+        let mut store = ClientAssetStore::default();
+        store.load_from_dir(&root);
+        assert_eq!(
+            store.scripts.get(&ResourceId::parse("demo:sm").unwrap()).map(String::as_str),
+            Some("return { overlay = true }"),
+        );
+        assert_eq!(
+            store.particle_defs.get("muzzle").map(String::as_str),
+            Some(r#"{"format_version":"1.10.0"}"#),
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

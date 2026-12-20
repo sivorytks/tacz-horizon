@@ -200,9 +200,15 @@ pub struct AttachmentData {
     #[serde(default)]
     pub aim_inaccuracy: Option<ModifierValue>,
     #[serde(default)]
+    pub sneak_inaccuracy: Option<ModifierValue>,
+    #[serde(default)]
+    pub lie_inaccuracy: Option<ModifierValue>,
+    #[serde(default)]
     pub recoil: Option<RecoilModifier>,
     #[serde(default)]
     pub recoil_modifier: Option<RecoilModifier>,
+    #[serde(default)]
+    pub recoil_push: Option<crate::gunpack::gun_data::GunRecoilPushData>,
     #[serde(default)]
     pub damage: Option<ModifierValue>,
     #[serde(default)]

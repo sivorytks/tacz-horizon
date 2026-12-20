@@ -111,8 +111,12 @@ pub struct LuaSandbox {
 impl LuaSandbox {
     /// Creates a new sandboxed Lua VM with access only to `scripts` via custom `require`.
     pub fn new(scripts: BTreeMap<ResourceId, String>) -> Result<Self, GunPackError> {
+        Self::new_shared(Arc::new(scripts))
+    }
+
+    /// Creates a new sandboxed Lua VM sharing an existing immutable script map (`Arc`).
+    pub fn new_shared(scripts: Arc<BTreeMap<ResourceId, String>>) -> Result<Self, GunPackError> {
         let mut lua = Lua::full();
-        let scripts = Arc::new(scripts);
 
         // Install bit32 shim, TaCZ constants, and strip coroutine/system globals.
         let init_exec = lua

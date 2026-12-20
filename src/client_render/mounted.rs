@@ -10,6 +10,29 @@ use crate::gun_fsm::item_state::GunItemState;
 use crate::gunpack::item_data::AttachmentType;
 use crate::gunpack::store::GunPackStore;
 
+/// Scope riser/adapter presets from `tacz_default_gun/assets/tacz/display/slot_adapters/*.json`.
+/// Tuple: `(adapter_id, display_label, mount_offset_y_texels)`.
+pub const SCOPE_SLOT_ADAPTERS: &[(&str, &str, f32)] = &[
+    ("", "No Adapter", 0.0),
+    ("tacz:riser_pistol_low", "Pistol Low", 0.375),
+    ("tacz:riser_pistol_mid", "Pistol Mid", 1.0),
+    ("tacz:riser_pistol_high", "Pistol High", 1.25),
+    ("tacz:riser_rail_mid", "Rail Mid", 0.75),
+    ("tacz:riser_rail_unity", "Unity Riser", 0.85),
+    ("tacz:riser_rail_high", "Rail High", 1.825),
+];
+
+/// Returns the Y mount offset in blocks (`mount_offset_y_texels / 16.0`) for `adapter_id`.
+pub fn slot_adapter_y_offset(adapter_id: Option<&str>) -> f32 {
+    let Some(id) = adapter_id.filter(|s| !s.is_empty()) else {
+        return 0.0;
+    };
+    SCOPE_SLOT_ADAPTERS
+        .iter()
+        .find(|(key, _, _)| *key == id)
+        .map_or(0.0, |(_, _, y)| *y / 16.0)
+}
+
 #[derive(Clone)]
 pub struct Mounted {
     pub kind: AttachmentType,
@@ -23,8 +46,21 @@ pub struct Mounted {
     pub hip_drop: f32,
     /// Whether aiming looks through a thermal screen.
     pub thermal: bool,
+    /// Active magnifying lens (`(local_center, local_half_size)`) if this attachment's current
+    /// `scope_view` looks straight through a `LENS_SHADE` (false for reflex sights / top red dots).
+    pub lens_shade: Option<([f32; 3], f32)>,
+    /// Optical post-processing parameters parsed from `AttachmentDisplay::scope_lens`.
+    pub lens_params: super::pip_scope::ScopeLensParams,
+    /// Pre-extracted `division` reticle mesh + RGBA texture for GPU PiP overlay in `hand_drawn`.
+    pub reticle_data: Option<Arc<super::pip_scope::ReticleData>>,
     /// Missing for attachments without a model or texture (and for magazines, which the gun draws).
     pub model: Option<(Arc<BakedGeoModel>, String)>,
+    /// Active `views` index from attachment display (1 -> `scope_view`, 2 -> `scope_view_2`, ...).
+    pub scope_view_index: u8,
+    /// Optional gun adapter bone name required by this attachment (TaCZ `adapterToRender`).
+    pub adapter: Option<String>,
+    /// Vertical mount offset in blocks from an equipped slot riser/adapter (`ClientMessageSetSlotAdapter`).
+    pub adapter_y_offset: f32,
 }
 
 /// The gun bone an attachment of this kind hangs on.
@@ -44,16 +80,36 @@ pub fn mount_bone(kind: AttachmentType) -> &'static str {
 pub fn bone_override(name: &str, mounted: &[Mounted]) -> Option<bool> {
     let has = |kind| mounted.iter().any(|m| m.kind == kind);
     let is = |n: &str| name.eq_ignore_ascii_case(n);
+    // Explicit `adapter` bone requests from mounted attachment displays (`BedrockGunModel.adapterToRender`).
+    if mounted
+        .iter()
+        .any(|m| m.adapter.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(name)))
+    {
+        return Some(true);
+    }
     if has(AttachmentType::Scope) {
-        if is("mount") || is("sight_folded") {
+        if is("mount")
+            || is("sight_folded")
+            || is("sight_folded2")
+            || is("sight_folded3")
+            || is("sight_folded_illuminated")
+        {
             return Some(true);
         }
-        if is("sight") {
+        if is("sight") || is("sight_illuminated") {
             return Some(false);
         }
     }
     if has(AttachmentType::Muzzle) && is("muzzle_default") {
         return Some(false);
+    }
+    if has(AttachmentType::Grip) {
+        if is("handguard_tactical") || is("handguard_tac") {
+            return Some(true);
+        }
+        if is("handguard_default") {
+            return Some(false);
+        }
     }
     let level = mounted
         .iter()
@@ -70,23 +126,35 @@ pub fn bone_override(name: &str, mounted: &[Mounted]) -> Option<bool> {
     None
 }
 
-/// Aim position through a mounted scope: its `scope_view` seen from the gun's `scope_pos`.
-pub fn scope_view(gun: &BakedGeoModel, mounted: &[Mounted]) -> Option<[f32; 3]> {
-    let (scope, _) = mounted
+/// Aim position and rotation through a mounted scope: its active `scope_view[_N]` seen from the gun's `scope_pos`.
+pub fn scope_view(gun: &BakedGeoModel, mounted: &[Mounted]) -> Option<([f32; 3], [f32; 3])> {
+    let scope_m = mounted.iter().find(|m| m.kind == AttachmentType::Scope)?;
+    let (scope, _) = scope_m.model.as_ref()?;
+    let at = gun
+        .bones
         .iter()
-        .find(|m| m.kind == AttachmentType::Scope)?
-        .model
-        .as_ref()?;
-    let find = |model: &BakedGeoModel, name: &str| {
-        model
-            .bones
-            .iter()
-            .find(|b| b.name.eq_ignore_ascii_case(name))
-            .map(|b| to_horizon_pos(b.pivot))
+        .find(|b| b.name.eq_ignore_ascii_case("scope_pos"))
+        .map(|b| to_horizon_pos(b.pivot))?;
+    let wanted = if scope_m.scope_view_index <= 1 {
+        "scope_view".to_owned()
+    } else {
+        format!("scope_view_{}", scope_m.scope_view_index)
     };
-    let at = find(gun, "scope_pos")?;
-    let view = find(scope, "scope_view")?;
-    Some([at[0] + view[0], at[1] + view[1], at[2] + view[2]])
+    let (view_pos, view_rot) = scope
+        .scope_views
+        .iter()
+        .find(|(n, _)| n == &wanted)
+        .or_else(|| scope.scope_views.iter().find(|(n, _)| n == "scope_view"))
+        .or_else(|| scope.scope_views.first())
+        .map(|(_, v)| *v)?;
+    Some((
+        [
+            at[0] + view_pos[0],
+            at[1] + view_pos[1] + scope_m.adapter_y_offset,
+            at[2] + view_pos[2],
+        ],
+        view_rot,
+    ))
 }
 
 fn display_of<'a>(
@@ -125,13 +193,55 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
                 let at = stack.zoom_number as usize % d.views_fov.len().max(1);
                 d.views_fov.get(at).copied().or(d.fov).unwrap_or(70.0)
             });
-        let model = parts.and_then(|(model, texture, view, scope)| {
-            let sprite = sprite_id(&texture);
+        let model = parts.as_ref().and_then(|(model, texture, view, scope)| {
+            let sprite = sprite_id(texture);
             if !cr.uploaded_hud_textures.contains(&sprite) {
                 return None;
             }
-            cr.get_or_bake_attachment(&model, view.unwrap_or(1), scope).map(|m| (m, sprite))
+            cr.get_or_bake_attachment(model, view.unwrap_or(1), *scope).map(|m| (m, sprite))
         });
+        let lens_params = display_of(cr, store, &stack.attachment_id)
+            .and_then(|d| d.scope_lens.as_ref())
+            .map(super::pip_scope::ScopeLensParams::from_config)
+            .unwrap_or_default();
+        let lens_shade = if kind == AttachmentType::Scope {
+            model
+                .as_ref()
+                .and_then(|(m, _)| super::pip_scope::find_active_lens_shade(m))
+        } else {
+            None
+        };
+        let reticle_data = if let (Some((m, _)), Some((mid, half)), Some((_, tex_id, _, _))) =
+            (&model, lens_shade, &parts)
+        {
+            let quads = super::pip_scope::extract_lens_reticle(m, mid, half);
+            if quads.is_empty() {
+                None
+            } else {
+                let entry = if let Some(cached) = cr.reticle_textures.get(tex_id) {
+                    Some(cached.clone())
+                } else if let Some(tex) = cr.assets.get_texture(tex_id).cloned() {
+                    let id = cr.next_reticle_tex_id;
+                    cr.next_reticle_tex_id += 1;
+                    let tup = (id, tex.width, tex.height, Arc::new(tex.rgba));
+                    cr.reticle_textures.insert(tex_id.clone(), tup.clone());
+                    Some(tup)
+                } else {
+                    None
+                };
+                entry.map(|(rid, w, h, rgba)| {
+                    Arc::new(super::pip_scope::ReticleData {
+                        tex_id: rid,
+                        tex_w: w,
+                        tex_h: h,
+                        tex_rgba: rgba,
+                        quads,
+                    })
+                })
+            }
+        } else {
+            None
+        };
         let beam = display_of(cr, store, &stack.attachment_id).and_then(|d| d.laser.as_ref()).map(|l| {
             let own = u32::from_str_radix(l.default_color.trim_start_matches("0x"), 16).unwrap_or(0xFF0000);
             (stack.laser_color.map_or(own, |c| c & 0xFF_FFFF), l.length / 16.0)
@@ -139,10 +249,33 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
         let hip_drop = display_of(cr, store, &stack.attachment_id)
             .filter(|_| kind == AttachmentType::Scope)
             .map_or(0.0, |d| d.idle_scope_height_adjust / 16.0);
-        let thermal = display_of(cr, store, &stack.attachment_id)
-            .and_then(|d| d.scope_lens.as_ref()?.vision_mode.as_deref())
-            .is_some_and(|m| m.to_ascii_lowercase().starts_with("thermal"));
-        out.push(Mounted { kind, level, beam, aim_fov, hip_drop, thermal, model });
+        let thermal = lens_params.is_thermal();
+        let adapter = display_of(cr, store, &stack.attachment_id).and_then(|d| d.adapter.clone());
+        let adapter_y_offset = if kind == AttachmentType::Scope {
+            slot_adapter_y_offset(stack.adapter_id.as_deref())
+        } else {
+            0.0
+        };
+        let scope_view_index = parts
+            .as_ref()
+            .and_then(|(_, _, view, _)| *view)
+            .unwrap_or(1)
+            .max(1);
+        out.push(Mounted {
+            kind,
+            level,
+            beam,
+            aim_fov,
+            hip_drop,
+            thermal,
+            lens_shade,
+            lens_params,
+            reticle_data,
+            model,
+            scope_view_index,
+            adapter,
+            adapter_y_offset,
+        });
     }
     out
 }
@@ -166,11 +299,14 @@ pub fn upload(host: &mut dyn ClientHost, cr: &mut ClientRenderState, store: &Gun
             let _ = host.free_dynamic_texture(&ident);
         }
         cr.uploaded_hud_textures.remove(&sprite);
+        cr.uploaded_textures_gen = cr.uploaded_textures_gen.wrapping_add(1);
+        cr.cached_mounted_key = None;
     }
     for stack in item.attachments.values() {
         let Some(display) = display_of(cr, store, &stack.attachment_id) else { continue };
-        // A sight is looked at up close: its texture stays sharper than the other parts'.
-        let side = if display.scope || display.sight { 512 } else { 128 };
+        // Horizon `c666da0+` allocates standalone GPU textures without the old 4 MiB atlas budget:
+        // upload attachment textures at full native resolution (safety-capped at 2048 px).
+        let side = 2048;
         let Some(texture) = display.texture.clone() else { continue };
         let sprite = sprite_id(&texture);
         if cr.uploaded_hud_textures.contains(&sprite) || cr.failed_hud_textures.contains(&sprite) {
@@ -198,11 +334,31 @@ pub fn upload(host: &mut dyn ClientHost, cr: &mut ClientRenderState, store: &Gun
         match created {
             Ok(()) | Err(DynamicTextureError::NameTaken) => {
                 cr.uploaded_hud_textures.insert(sprite);
+                cr.uploaded_textures_gen = cr.uploaded_textures_gen.wrapping_add(1);
+                cr.cached_mounted_key = None;
             }
             Err(e) => {
                 log::warn!("[tacz] attachment texture '{sprite}' upload failed: {e:?}");
                 cr.failed_hud_textures.insert(sprite);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_adapter_offsets_match_tacz_1_2_0_display_json() {
+        assert_eq!(slot_adapter_y_offset(None), 0.0);
+        assert_eq!(slot_adapter_y_offset(Some("")), 0.0);
+        assert_eq!(slot_adapter_y_offset(Some("tacz:unknown")), 0.0);
+        assert!((slot_adapter_y_offset(Some("tacz:riser_pistol_low")) - 0.375 / 16.0).abs() < 1e-6);
+        assert!((slot_adapter_y_offset(Some("tacz:riser_pistol_mid")) - 1.0 / 16.0).abs() < 1e-6);
+        assert!((slot_adapter_y_offset(Some("tacz:riser_pistol_high")) - 1.25 / 16.0).abs() < 1e-6);
+        assert!((slot_adapter_y_offset(Some("tacz:riser_rail_mid")) - 0.75 / 16.0).abs() < 1e-6);
+        assert!((slot_adapter_y_offset(Some("tacz:riser_rail_unity")) - 0.85 / 16.0).abs() < 1e-6);
+        assert!((slot_adapter_y_offset(Some("tacz:riser_rail_high")) - 1.825 / 16.0).abs() < 1e-6);
     }
 }

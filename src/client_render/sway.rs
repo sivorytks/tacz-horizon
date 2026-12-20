@@ -1,7 +1,10 @@
 //! Procedural first-person weapon inertia, as TaCZ does it: the game's own hand lag is undone
 //! and replaced by a much smaller one, plus a dip on jumping and landing.
 
-use super::dynamics::SecondOrderDynamics;
+use super::dynamics::{SecondOrderDynamics, TACZ_SPRING_RATE_SCALE};
+
+/// `FirstPersonRenderGunEvent.JUMPING_DYNAMICS` (`(0.28, 1.0, 0.65)`) scaled to real-time `dt`.
+const JUMPING_DYNAMICS_FREQ_RT: f32 = 0.28 * TACZ_SPRING_RATE_SCALE;
 
 /// Per-frame procedural offset and rotation applied to the first-person ViewModel.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -43,7 +46,7 @@ impl Default for WeaponSwayController {
             bob_o: [0.0; 2],
             last_on_ground: true,
             jump_progress: 0.0,
-            jump_dip: SecondOrderDynamics::new(3.2, 0.75, 0.0, 0.0),
+            jump_dip: SecondOrderDynamics::new(JUMPING_DYNAMICS_FREQ_RT, 1.0, 0.65, 0.0),
         }
     }
 }
@@ -54,7 +57,7 @@ impl WeaponSwayController {
     pub fn reset(&mut self) {
         self.last_on_ground = true;
         self.jump_progress = 0.0;
-        self.jump_dip = SecondOrderDynamics::new(3.2, 0.75, 0.0, 0.0);
+        self.jump_dip = SecondOrderDynamics::new(JUMPING_DYNAMICS_FREQ_RT, 1.0, 0.65, 0.0);
     }
 
     /// One client tick: follow the view exactly as the game's hand sway does.
@@ -85,7 +88,8 @@ impl WeaponSwayController {
         // Jump & landing vertical impulse (mirrors TaCZ `FirstPersonRenderGunEvent.applyJumpingSway`).
         if on_ground {
             if !self.last_on_ground {
-                self.jump_progress = (-vertical_vel / 0.25).clamp(0.2, 1.0);
+                // Match `FirstPersonRenderGunEvent.java:301-304`: `vel / -0.1f` clamped `<= 1.0`.
+                self.jump_progress = (vertical_vel / -0.1).clamp(0.0, 1.0);
                 self.last_on_ground = true;
             } else {
                 self.jump_progress = (self.jump_progress - dt / 0.15).max(0.0);
@@ -114,13 +118,13 @@ impl WeaponSwayController {
         let soft = |v: f32| (v / 25.0).tanh() * 25.0;
         let (x, y) = (soft(lag_x), soft(lag_y));
         let texel = 0.1 / 16.0 / 3.0;
-        let hip = 1.0 - ads_progress.clamp(0.0, 1.0) * 0.88;
+        let hip = 1.0 - ads_progress.clamp(0.0, 1.0) * 0.96;
         // TaCZ moves the gun up to two texels of 1/16 block when jumping.
         let jump = self.jump_dip.value().clamp(-1.0, 1.0) * 0.125 * hip;
 
         WeaponSwayOutput {
-            translation: [-y * texel, x * texel - jump, 0.0],
-            rotation_deg: [-x * 0.05, -y * 0.05],
+            translation: [-y * texel * hip, x * texel * hip - jump, 0.0],
+            rotation_deg: [-x * 0.05 * hip, -y * 0.05 * hip],
             game_lag_deg: [lag_x * 0.1, lag_y * 0.1],
         }
     }

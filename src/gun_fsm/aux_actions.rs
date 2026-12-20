@@ -135,7 +135,17 @@ pub fn tick_heat(
         return;
     }
 
-    let cool = BASE_HEAT_COOLING_PER_SEC * heat.cooling_multiplier.max(0.0) * dt_s.max(0.0);
+    // Matches TaCZ 1.2.0 `ModernKineticGunScriptAPI.calcHeatReduction(heatTimestamp)`:
+    // per 50 ms tick reduction ramps linearly with time since the last shot so cooling is
+    // quadratic (`max = cooling_multiplier * t^2`), keeping sustained fire heating up even
+    // when `cooling_delay` is tiny (e.g. M134 Minigun's 5 ms).
+    let elapsed_ms = if state.heat_timestamp >= 0 {
+        (now_ms - state.heat_timestamp).max(0) as f32
+    } else {
+        1_000.0
+    };
+    let per_tick = (elapsed_ms / 10_000.0) * heat.cooling_multiplier.max(0.0);
+    let cool = per_tick * (dt_s.max(0.0) / 0.05);
     item.heat_amount = (item.heat_amount - cool).max(0.0);
     if item.heat_amount <= 0.0 {
         item.overheated = false;
@@ -152,7 +162,12 @@ pub fn cool_in_inventory(dt_s: f32, gun_data: &GunData, item: &mut GunItemState)
         item.overheated = false;
         return;
     }
-    let cool = BASE_HEAT_COOLING_PER_SEC * heat.cooling_multiplier.max(0.0) * dt_s.max(0.0);
+    let per_tick = if heat.inventory_cooling_per_tick > 0.0 {
+        heat.inventory_cooling_per_tick
+    } else {
+        (BASE_HEAT_COOLING_PER_SEC * 0.05) * heat.cooling_multiplier.max(0.0)
+    };
+    let cool = per_tick * (dt_s.max(0.0) / 0.05);
     item.heat_amount = (item.heat_amount - cool).max(0.0);
     if item.heat_amount <= 0.0 {
         item.overheated = false;
@@ -168,41 +183,43 @@ pub fn try_melee(
     let Some(melee) = &gun_data.melee else {
         return MeleeStartResult::NoMeleeConfig;
     };
-    if state.reload_state.is_reloading()
-        || state.is_bolting
+    // Match `LivingEntityMelee.java:37-41`: melee is allowed during reload (only blocked by draw/bolt/cooldown).
+    if state.is_bolting
         || get_draw_cooldown_ms(now_ms, gun_data, state) > 0
         || state.melee_prep_ticks > 0
     {
         return MeleeStartResult::Blocked;
     }
 
-    let cooldown_s = melee
-        .default
-        .as_ref()
-        .map(|d| if d.cooldown > 0.0 { d.cooldown } else { melee.cooldown })
-        .unwrap_or(melee.cooldown);
-    let cooldown_ms = (cooldown_s.max(0.0) * 1000.0).round() as i64;
-    if state.melee_timestamp >= 0 && now_ms - state.melee_timestamp < cooldown_ms {
+    // Match `LivingEntityMelee.java:130-133`: total cooldown = base + default/attachment extra, -5 ms grace.
+    let extra_cooldown_s = melee.default.as_ref().map_or(0.0, |d| d.cooldown.max(0.0));
+    let cooldown_ms = ((melee.cooldown.max(0.0) + extra_cooldown_s) * 1000.0).round() as i64 - 5;
+    if state.melee_timestamp >= 0 && now_ms - state.melee_timestamp < cooldown_ms.max(0) {
         return MeleeStartResult::Cooldown;
     }
 
     let prep_s = melee.default.as_ref().map_or(0.0, |d| d.prep.max(0.0));
     state.melee_timestamp = now_ms;
-    state.melee_prep_ticks = ((prep_s * 20.0).round() as i32).max(1);
+    // Match `LivingEntityMelee.java:51, 59, 68`: `(int)Math.max(0, prep * 20)`.
+    state.melee_prep_ticks = (prep_s * 20.0).max(0.0) as i32;
     state.is_aiming = false;
     state.aiming_progress = 0.0;
     MeleeStartResult::Started
 }
 
 /// Ticks pending melee prep countdown; returns `Some(MeleeHitSpec)` on the tick the strike lands.
+/// Matches `LivingEntityMelee.java:79-95` (prep == 0 fires on the very next tick).
 pub fn tick_melee(gun_data: &GunData, state: &mut ShooterState) -> Option<MeleeHitSpec> {
-    if state.melee_prep_ticks <= 0 {
+    if state.melee_prep_ticks < 0 {
         return None;
     }
-    state.melee_prep_ticks -= 1;
     if state.melee_prep_ticks > 0 {
-        return None;
+        state.melee_prep_ticks -= 1;
+        if state.melee_prep_ticks > 0 {
+            return None;
+        }
     }
+    state.melee_prep_ticks = -1;
     let melee = gun_data.melee.as_ref()?;
     let (distance, range_angle, damage, knockback) = match &melee.default {
         Some(d) => (
@@ -283,10 +300,65 @@ mod tests {
         assert_eq!(item.heat_amount, 20.0);
         assert!(item.overheated);
 
-        // After over_heat_time (2_100), 1.0s at 20 heat/s cools fully to 0 and clears overheat.
-        tick_heat(2_100, 1.0, &gun, &mut item, &state);
+        // After over_heat_time (2_100), TaCZ calcHeatReduction ramps linearly with elapsed time:
+        // at elapsed=1000 ms, cooling = 0.1/tick (2.0/s); over 10s of cooling ticks it drains to 0.
+        tick_heat(2_100, 0.05, &gun, &mut item, &state);
+        assert!((item.heat_amount - 19.9).abs() < 1e-4, "expected 19.9, got {}", item.heat_amount);
+        assert!(item.overheated);
+
+        for step in 1..=200 {
+            tick_heat(2_100 + step * 50, 0.05, &gun, &mut item, &state);
+        }
         assert_eq!(item.heat_amount, 0.0);
         assert!(!item.overheated);
+    }
+
+    #[test]
+    fn minigun_heats_up_and_overheats_with_5ms_cooling_delay() {
+        let gun: GunData = from_jsonc_str(
+            r#"{
+                "ammo": "tacz:308",
+                "ammo_amount": 400,
+                "bolt": "open_bolt",
+                "rpm": 1200,
+                "bullet": { "damage": 8.0, "speed": 250 },
+                "fire_mode": ["auto"],
+                "heat": {
+                    "max": 500.0,
+                    "per_shot": 2.0,
+                    "cooling_multiplier": 15.0,
+                    "inventory_cooling_per_tick": 3.25,
+                    "cooling_delay": 5,
+                    "over_heat_time": 2500
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut item = GunItemState::new_for_gun(ResourceId::parse("tacz:minigun").unwrap(), &gun);
+        let cache =
+            AttachmentCacheProperty::recompute(&gun, &item, &GunPackStore::default(), None)
+                .unwrap();
+        let mut state = ShooterState::default();
+
+        // Fire at 1200 rpm (1 shot every 50 ms) ticking heat every 50 ms (stops once overheated).
+        let mut reached_overheat = false;
+        for i in 0..300 {
+            let t = 1_000 + i * 50;
+            if !item.overheated {
+                let _ = try_shoot(t, t, 50, &gun, &cache, &mut item, &mut state);
+                if item.overheated {
+                    reached_overheat = true;
+                    break;
+                }
+            }
+            tick_heat(t + 50, 0.05, &gun, &mut item, &state);
+        }
+        assert!(reached_overheat, "minigun must reach overheat while firing, heat={}", item.heat_amount);
+
+        // Background inventory cooling uses `inventory_cooling_per_tick` (3.25 / tick).
+        let before = item.heat_amount;
+        cool_in_inventory(0.05, &gun, &mut item);
+        assert!((before - item.heat_amount - 3.25).abs() < 1e-3);
     }
 
     #[test]
@@ -327,12 +399,15 @@ mod tests {
         tick_aim(0.1, 0.2, &mut state);
         assert!((state.aiming_progress - 0.5).abs() < 1e-5);
 
-        // Melee prep = 0.1s = 2 ticks.
+        // Melee prep = 0.1s = 2 ticks; additive cooldown = 0.6 + 0.6 = 1.2s (-5ms grace = 1195ms).
         assert_eq!(try_melee(300, &gun, &mut state), MeleeStartResult::Started);
         assert!(!state.is_aiming);
+        assert_eq!(try_melee(400, &gun, &mut state), MeleeStartResult::Blocked);
         assert_eq!(tick_melee(&gun, &mut state), None);
         let hit = tick_melee(&gun, &mut state).expect("melee hit expected on 2nd tick");
         assert!((hit.damage - 5.0).abs() < 1e-5);
         assert!((hit.distance - 1.8).abs() < 1e-5);
+        assert_eq!(try_melee(1_490, &gun, &mut state), MeleeStartResult::Cooldown);
+        assert_eq!(try_melee(1_500, &gun, &mut state), MeleeStartResult::Started);
     }
 }

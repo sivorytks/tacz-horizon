@@ -65,6 +65,9 @@ pub struct GunData {
     pub can_crawl: bool,
     #[serde(default = "default_true")]
     pub can_slide: bool,
+    /// Optional delayed-trigger / hammer-charge configuration (e.g. `rhino357`, `taurus500`).
+    #[serde(default)]
+    pub charging: Option<HashMap<FireMode, ChargingData>>,
     #[serde(default)]
     pub bolt: BoltType,
     #[serde(default)]
@@ -96,8 +99,16 @@ pub struct GunData {
     pub crawl_recoil_multiplier: f32,
     #[serde(default)]
     pub recoil: Option<GunRecoil>,
+    #[serde(default)]
+    pub recoil_push: Option<GunRecoilPushData>,
     #[serde(default = "default_one_f32")]
     pub hurt_bob_tweak_multiplier: f32,
+    /// `GunData.java:52-53`: force exiting ADS when starting reload (default `false`).
+    #[serde(default)]
+    pub force_aim_exit_on_reload: bool,
+    /// `GunData.java:54-55`: force exiting ADS when cycling manual bolt (default `false`).
+    #[serde(default)]
+    pub force_aim_exit_on_bolt: bool,
     #[serde(default)]
     pub inaccuracy: HashMap<String, f32>,
     #[serde(default)]
@@ -108,6 +119,9 @@ pub struct GunData {
     pub allow_attachment_types: Vec<AttachmentType>,
     #[serde(default)]
     pub builtin_attachments: HashMap<AttachmentType, BuiltinAttachmentEntry>,
+    /// Per-gun attachment stat overrides (TaCZ 1.2.0 `exclusive_attachments`).
+    #[serde(default)]
+    pub exclusive_attachments: HashMap<ResourceId, super::item_data::AttachmentData>,
 }
 
 /// Entry in `builtin_attachments`: either a single default attachment ID (legacy)
@@ -122,8 +136,105 @@ pub enum BuiltinAttachmentEntry {
         #[serde(default)]
         default_attached: Option<ResourceId>,
         #[serde(default)]
+        display_attachment: Option<ResourceId>,
+        #[serde(default)]
         show_icon: Option<bool>,
     },
+}
+
+impl BuiltinAttachmentEntry {
+    /// Returns the attachment ID mounted by default on a newly created gun, if any.
+    pub fn default_attachment_id(&self) -> Option<&ResourceId> {
+        match self {
+            Self::Single(id) => Some(id),
+            Self::Group {
+                default_attached,
+                display_attachment,
+                ..
+            } => default_attached.as_ref().or(display_attachment.as_ref()),
+        }
+    }
+
+    /// Returns all unique built-in attachment IDs in deterministic display order.
+    pub fn all_ids(&self) -> Vec<&ResourceId> {
+        let mut out = Vec::new();
+        match self {
+            Self::Single(id) => out.push(id),
+            Self::Group {
+                attachments,
+                default_attached,
+                display_attachment,
+                ..
+            } => {
+                if let Some(d) = default_attached && !out.contains(&d) {
+                    out.push(d);
+                }
+                if let Some(d) = display_attachment && !out.contains(&d) {
+                    out.push(d);
+                }
+                for id in attachments {
+                    if !out.contains(&id) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns `true` if `id` belongs to this built-in attachment entry.
+    pub fn contains(&self, id: &ResourceId) -> bool {
+        match self {
+            Self::Single(single) => single == id,
+            Self::Group {
+                attachments,
+                default_attached,
+                display_attachment,
+                ..
+            } => {
+                attachments.iter().any(|a| a == id)
+                    || default_attached.as_ref() == Some(id)
+                    || display_attachment.as_ref() == Some(id)
+            }
+        }
+    }
+}
+
+/// Trigger-charge mode matching TaCZ 1.2.0 `ChargingData.type`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChargingMode {
+    #[default]
+    Auto,
+    Hold,
+    Delay,
+}
+
+/// Per-fire-mode delayed-trigger / hammer-charge configuration (`taurus500`, `rhino357`, `taurus943`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChargingData {
+    #[serde(rename = "type", default)]
+    pub mode: ChargingMode,
+    #[serde(default)]
+    pub increase_per_tick: f32,
+    #[serde(default)]
+    pub decrease_per_tick: f32,
+    #[serde(default)]
+    pub decrease_on_fire: f32,
+    #[serde(default)]
+    pub max_charge: f32,
+    #[serde(default)]
+    pub fire_threshold: f32,
+    #[serde(default)]
+    pub charge_during_cooldown: bool,
+}
+
+impl GunData {
+    /// Returns the active charging configuration for `mode`, if any.
+    #[inline]
+    pub fn charging_for(&self, mode: FireMode) -> Option<&ChargingData> {
+        self.charging.as_ref()?.get(&mode)
+    }
 }
 
 /// Bolt action mechanism of a firearm.
@@ -459,6 +570,23 @@ pub struct GunRecoil {
     pub yaw: Vec<RecoilKeyFrame>,
 }
 
+/// Knockback push applied to the shooter per shot (TaCZ 1.2.0 `GunRecoilPushData`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GunRecoilPushData {
+    #[serde(default)]
+    pub ground_strength: f64,
+    #[serde(default)]
+    pub air_strength: f64,
+    #[serde(default)]
+    pub sneak_strength: Option<f64>,
+    #[serde(default)]
+    pub crawl_strength: Option<f64>,
+    #[serde(default)]
+    pub per_projectile: bool,
+    #[serde(default)]
+    pub projectile_multiplier: f64,
+}
+
 /// Single keyframe in a recoil curve (`time` in seconds, `[min, max]` angle range).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RecoilKeyFrame {
@@ -509,6 +637,8 @@ pub struct GunHeatData {
     pub cooling_delay: u64,
     #[serde(default)]
     pub over_heat_time: u64,
+    #[serde(default)]
+    pub inventory_cooling_per_tick: f32,
     #[serde(default = "default_one_f32")]
     pub min_inaccuracy: f32,
     #[serde(default = "default_one_f32")]

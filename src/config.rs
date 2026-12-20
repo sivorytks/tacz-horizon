@@ -54,29 +54,59 @@ const AMMO: &str = "tacz.config.category.ammo";
 pub static HOLD_TO_AIM: Flag = Flag::new("hold_to_aim", true, KEYS);
 pub static AUTO_RELOAD: Flag = Flag::new("auto_reload", false, KEYS);
 pub static GUN_HUD: Flag = Flag::new("gun_hud_enable", true, RENDER);
+pub static KILL_AMOUNT_ENABLE: Flag = Flag::new("kill_amount_enable", true, RENDER);
 pub static MUZZLE_SMOKE: Flag = Flag::new("render_muzzle_smoke", true, RENDER);
 pub static BULLET_TRACER: Flag = Flag::new("first_person_bullet_tracer_enable", true, RENDER);
 pub static HIT_PARTICLES: Flag = Flag::new("hit_particle_enable", true, RENDER);
-/// The original defaults to `true`; this port keeps creative ammo infinite unless asked.
-pub static CREATIVE_CONSUMES_AMMO: Flag = Flag::new("creative_player_consume_ammo", false, GUN);
+/// Original TaCZ `GunConfig.CreativePlayerConsumeAmmo` defaults to `true`: magazine depletes on
+/// shot while Creative reserve remains infinite on reload.
+pub static CREATIVE_CONSUMES_AMMO: Flag = Flag::new("creative_player_consume_ammo", true, GUN);
+pub static AUTO_DOWNLOAD_DEFAULT_PACK: Flag = Flag::new("auto_download_default_pack", true, GUN);
 pub static ENABLE_CRAWL: Flag = Flag::new("enable_crawl", true, GUN);
+pub static DESTROY_GLASS: Flag = Flag::new("destroy_glass", true, AMMO);
 pub static DESTROY_BLOCKS: Flag = Flag::new("explosive_ammo_destroys_blocks", true, AMMO);
 pub static EXPLOSION_KNOCKBACK: Flag = Flag::new("explosive_ammo_knock_back", true, AMMO);
 pub static IGNITE_ENTITY: Flag = Flag::new("ignite_entity", true, AMMO);
+pub static DEBUG_MODE: Flag = Flag::new("debug_mode", false, GUN);
+pub static OVERWRITE_PACK: Flag = Flag::new("overwrite_pack", false, GUN);
+/// Verified `GunConfig.java` / `SyncConfig.java` default constants from decompiled TaCZ 1.2.0.
+pub const DEFAULT_GUN_FIRE_SOUND_DISTANCE: i32 = 64;
+pub const DEFAULT_GUN_SILENCE_SOUND_DISTANCE: i32 = 16;
+pub const DEFAULT_GUN_OTHER_SOUND_DISTANCE: i32 = 16;
+pub const DEFAULT_GUN_SOUND_NEUTRAL_MOB_ANGER_DISTANCE: i32 = 24;
+pub const DEFAULT_GUN_SOUND_HOSTILE_MOB_ANGER_DISTANCE: i32 = 32;
+pub const DEFAULT_CRAWL_MAX_UP_ANGLE: f32 = 45.0;
+pub const DEFAULT_CRAWL_MAX_DOWN_ANGLE: f32 = 30.0;
+pub const DEFAULT_BULLET_HIT_BLOCK_EFFECT_SEND_DISTANCE: i32 = 128;
+pub const DEFAULT_WEIGHT_SPEED_MULTIPLIER: f32 = 0.015;
+pub const DEFAULT_AMMO_BOX_STACK_SIZE: i32 = 3;
+
+pub static DEFAULT_TABLE_LIMIT: Flag = Flag::new("defaultTableLimit", true, GUN);
+pub static SERVER_SHOOT_NETWORK_CHECK: Flag = Flag::new("serverShootNetworkCheck", true, GUN);
+pub static SERVER_SHOOT_COOLDOWN_CHECK: Flag = Flag::new("serverShootCooldownCheck", true, GUN);
 
 pub static HIT_MARKER_START: Number = Number::new("hit_market_start_position", 4.0, 1.0, 16.0, 1.0, RENDER);
+/// Index into `CrosshairType::ALL` (0 = `empty`, 1 = `dot_1`, ..., 21 = `trident_2`).
+/// Original TaCZ 1.2.0 `RenderConfig.CROSSHAIR_TYPE` defaults to `DOT_1` (1).
+pub static CROSSHAIR_TYPE: Number = Number::new("crosshair_type", 1.0, 0.0, 21.0, 1.0, RENDER);
+pub static KILL_AMOUNT_DURATION_SECOND: Number =
+    Number::new("kill_amount_duration_second", 3.0, 0.5, 15.0, 0.5, RENDER);
 pub static DAMAGE_MULTIPLIER: Number = Number::new("damage_base_multiplier", 1.0, 0.0, 5.0, 0.1, GUN);
 pub static HEADSHOT_MULTIPLIER: Number = Number::new("head_shot_base_multiplier", 1.0, 0.0, 5.0, 0.1, GUN);
 pub static ARMOR_IGNORE_MULTIPLIER: Number =
     Number::new("armor_ignore_base_multiplier", 1.0, 0.0, 5.0, 0.1, GUN);
 pub static BULLET_SPEED: Number = Number::new("global_speed_modifier", 2.0, 0.1, 20.0, 0.1, AMMO);
 
-const FLAGS: [&Flag; 11] = [
-    &HOLD_TO_AIM, &AUTO_RELOAD, &GUN_HUD, &MUZZLE_SMOKE, &BULLET_TRACER, &HIT_PARTICLES,
-    &CREATIVE_CONSUMES_AMMO, &ENABLE_CRAWL, &DESTROY_BLOCKS, &EXPLOSION_KNOCKBACK, &IGNITE_ENTITY,
+const FLAGS: [&Flag; 19] = [
+    &HOLD_TO_AIM, &AUTO_RELOAD, &GUN_HUD, &KILL_AMOUNT_ENABLE, &MUZZLE_SMOKE, &BULLET_TRACER,
+    &HIT_PARTICLES, &CREATIVE_CONSUMES_AMMO, &AUTO_DOWNLOAD_DEFAULT_PACK, &ENABLE_CRAWL,
+    &DESTROY_GLASS, &DESTROY_BLOCKS, &EXPLOSION_KNOCKBACK, &IGNITE_ENTITY, &DEBUG_MODE,
+    &OVERWRITE_PACK, &DEFAULT_TABLE_LIMIT, &SERVER_SHOOT_NETWORK_CHECK,
+    &SERVER_SHOOT_COOLDOWN_CHECK,
 ];
-const NUMBERS: [&Number; 5] = [
-    &HIT_MARKER_START, &DAMAGE_MULTIPLIER, &HEADSHOT_MULTIPLIER, &ARMOR_IGNORE_MULTIPLIER, &BULLET_SPEED,
+const NUMBERS: [&Number; 7] = [
+    &HIT_MARKER_START, &CROSSHAIR_TYPE, &KILL_AMOUNT_DURATION_SECOND, &DAMAGE_MULTIPLIER,
+    &HEADSHOT_MULTIPLIER, &ARMOR_IGNORE_MULTIPLIER, &BULLET_SPEED,
 ];
 
 pub fn register(r: &mut dyn Registrar) {
@@ -153,4 +183,24 @@ fn apply_text(text: &str) {
             n.set(v);
         }
     }
+}
+
+/// Looks up a boolean config flag by exact or case-insensitive key.
+pub fn find_flag(key: &str) -> Option<&'static Flag> {
+    FLAGS
+        .iter()
+        .copied()
+        .find(|f| f.key == key || f.key.eq_ignore_ascii_case(key))
+}
+
+/// Sets a boolean config flag at runtime, returning the canonical key if found.
+pub fn set_flag_by_key(key: &str, value: bool) -> Option<&'static str> {
+    let flag = find_flag(key)?;
+    flag.value.store(value, Ordering::Relaxed);
+    Some(flag.key)
+}
+
+/// Returns all boolean config flags and their current values.
+pub fn list_flags() -> Vec<(&'static str, bool)> {
+    FLAGS.iter().map(|f| (f.key, f.get())).collect()
 }

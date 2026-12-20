@@ -1,0 +1,20 @@
+{
+  "variants": {
+    "facing=north,locked=false,open=false": { "model": "tacz:block/target" },
+    "facing=south,locked=false,open=false": { "model": "tacz:block/target" },
+    "facing=west,locked=false,open=false":  { "model": "tacz:block/target" },
+    "facing=east,locked=false,open=false":  { "model": "tacz:block/target" },
+    "facing=north,locked=true,open=false":  { "model": "tacz:block/target" },
+    "facing=south,locked=true,open=false":  { "model": "tacz:block/target" },
+    "facing=west,locked=true,open=false":   { "model": "tacz:block/target" },
+    "facing=east,locked=true,open=false":   { "model": "tacz:block/target" },
+    "facing=north,locked=false,open=true":  { "model": "tacz:block/target" },
+    "facing=south,locked=false,open=true":  { "model": "tacz:block/target" },
+    "facing=west,locked=false,open=true":   { "model": "tacz:block/target" },
+    "facing=east,locked=false,open=true":   { "model": "tacz:block/target" },
+    "facing=north,locked=true,open=true":   { "model": "tacz:block/target" },
+    "facing=south,locked=true,open=true":   { "model": "tacz:block/target" },
+    "facing=west,locked=true,open=true":    { "model": "tacz:block/target" },
+    "facing=east,locked=true,open=true":    { "model": "tacz:block/target" }
+  }
+}

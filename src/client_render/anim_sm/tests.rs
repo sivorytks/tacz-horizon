@@ -279,6 +279,18 @@ fn inspect_interruptions_and_edge_cases() {
             ctx.tick(0.02);
         }
         assert!(ctx.sm.0.is_some(), "{gun} lua state machine panicked during rapid shoot");
+
+        // 8. Stale sub-epsilon ADS spring tail must not abort inspect, and cancel_inspect stops immediately during 0.2s transition.
+        let mut ctx = make_ctx(gun, &mut assets);
+        ctx.env.aiming = false;
+        ctx.env.aim_progress = 0.002;
+        ctx.trigger_inspect(false);
+        ctx.tick(0.05);
+        assert!(ctx.is_inspecting(), "{gun} inspect must survive stale <= 0.005 aim tail");
+        assert!(ctx.cancel_inspect(), "{gun} cancel_inspect should succeed");
+        ctx.tick(0.02);
+        assert!(!ctx.is_inspecting(), "{gun} cancel_inspect must stop even inside 0.2s transition");
+        assert!(!ctx.hide_crosshair, "{gun} cancel_inspect must restore crosshair");
     }
 }
 
@@ -289,4 +301,15 @@ fn fire_mode_constants_match_the_numbers_sent_to_lua() {
         assert!(super::prelude::PRELUDE.contains(&format!("\n{name} = {value}")), "{name}");
     }
 }
+
+#[test]
+fn ammo_particle_trail_parses_from_json() {
+    let raw = r#"{"particle":{"name":"campfire_signal_smoke","delta":[0,0,0],"speed":0.005,"life_time":100,"count":10}}"#;
+    let disp: crate::client_render::display_data::AmmoDisplay = serde_json::from_str(raw).unwrap();
+    let p = disp.particle.expect("particle should parse");
+    assert_eq!(p.name, "campfire_signal_smoke");
+    assert_eq!(p.count, 10);
+    assert!((p.speed - 0.005).abs() < 1e-6);
+}
+
 

@@ -1,0 +1,12 @@
+{
+  "variants": {
+    "facing=north,dyed=false": { "model": "tacz:block/target" },
+    "facing=south,dyed=false": { "model": "tacz:block/target" },
+    "facing=west,dyed=false":  { "model": "tacz:block/target" },
+    "facing=east,dyed=false":  { "model": "tacz:block/target" },
+    "facing=north,dyed=true":  { "model": "tacz:block/target" },
+    "facing=south,dyed=true":  { "model": "tacz:block/target" },
+    "facing=west,dyed=true":   { "model": "tacz:block/target" },
+    "facing=east,dyed=true":   { "model": "tacz:block/target" }
+  }
+}

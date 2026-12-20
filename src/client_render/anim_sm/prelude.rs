@@ -36,14 +36,14 @@ EMPTY_RELOAD_FINISHING = 4
 
 __env = {}
 
-local sm = { M = nil, states = {}, lines = {}, pending = {}, busy = false, hide_cross = false }
+local sm = { M = nil, states = {}, lines = {}, pending = {}, busy = false, hide_cross = false, cb_id = 0 }
 local Ctx = {}
 Ctx.__index = Ctx
 local ctx = setmetatable({}, Ctx)
 
 local function new_track()
     return { state = "empty", name = "", mode = LOOP, blending = false, time = 0, length = 0,
-             trans_dur = 0, trans_t = 0, prev_name = "", prev_time = 0, serial = 0 }
+             trans_dur = 0, trans_t = 0, prev_name = "", prev_time = 0, serial = 0, started_cb = -1 }
 end
 
 function Ctx:ensureTrackLineSize(n)
@@ -111,10 +111,14 @@ function Ctx:runAnimation(name, track, blending, play_type, transition)
     track.blending = blending and true or false
     track.state = "playing"
     track.serial = track.serial + 1
+    track.started_cb = sm.cb_id
 end
 function Ctx:stopAnimation(track)
     if track == nil then return end
-    if track.trans_dur > 0 and track.state ~= "empty" and track.name ~= "" then
+    -- Mirror TaCZ `ObjectAnimationRunner.stop()` during `transition()` -> `exitAction()`:
+    -- if this exact transition callback just started a replacement clip on `track`, stop only
+    -- the outgoing `transitionFrom` clip so the replacement survives `exit()`.
+    if track.trans_dur > 0 and track.started_cb == sm.cb_id and track.state ~= "empty" and track.name ~= "" then
         track.prev_name = ""
         track.trans_dur = 0
         track.trans_t = 0
@@ -165,6 +169,7 @@ local function process_pending()
         for si = 1, #sm.states do
             local s = sm.states[si]
             if s.transition ~= nil then
+                sm.cb_id = sm.cb_id + 1
                 local ns = s.transition(sm.M, ctx, input)
                 if ns ~= nil then
                     if s.exit ~= nil then s.exit(sm.M, ctx) end
@@ -265,6 +270,8 @@ function __sm_update(dt)
                         t.state = "empty"
                         t.name = ""
                         t.prev_name = ""
+                        t.trans_dur = 0
+                        t.trans_t = 0
                     end
                 end
             end

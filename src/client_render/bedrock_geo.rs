@@ -82,7 +82,92 @@ pub struct BakedBone {
     pub pivot: [f32; 3],
     pub bind_rotation: [f32; 3],
     pub faces: Vec<BakedFace>,
+    /// Prebaked `ModelPart` (texel positions, 0..1 UVs, outward normals) excluding `lens_shade`,
+    /// ready for a single `BlockEntityDrawContext::model_part` call per bone.
+    pub part: Option<mod_api::ModelPart>,
+    /// Prebaked `ModelPart` excluding both `lens_shade` and `behind_lens` (only populated for
+    /// scope bones that actually contain `behind_lens` faces).
+    pub part_aim: Option<mod_api::ModelPart>,
+    /// Local-space bounding box (`[min, max]` in Horizon blocks) for fast lens-hole culling.
+    pub bounds: Option<([f32; 3], [f32; 3])>,
     pub children: Vec<usize>,
+}
+
+fn face_normal(corners: [[f32; 3]; 4]) -> [f32; 3] {
+    let e1 = [
+        corners[1][0] - corners[0][0],
+        corners[1][1] - corners[0][1],
+        corners[1][2] - corners[0][2],
+    ];
+    let e2 = [
+        corners[2][0] - corners[0][0],
+        corners[2][1] - corners[0][1],
+        corners[2][2] - corners[0][2],
+    ];
+    let n = [
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    ];
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if len > 1e-9 {
+        [n[0] / len, n[1] / len, n[2] / len]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
+fn build_model_part(faces: &[BakedFace], skip_behind_lens: bool) -> Option<mod_api::ModelPart> {
+    let mut polygons = Vec::with_capacity(faces.len());
+    for face in faces {
+        if face.dir == super::reticle::LENS_SHADE
+            || (skip_behind_lens && face.dir == super::reticle::BEHIND_LENS)
+        {
+            continue;
+        }
+        let [u0, v0, u1, v1] = [
+            face.uv[0] / 16.0,
+            face.uv[1] / 16.0,
+            face.uv[2] / 16.0,
+            face.uv[3] / 16.0,
+        ];
+        let to_texel = |c: [f32; 3]| [c[0] * 16.0, c[1] * 16.0, c[2] * 16.0];
+        let verts = [
+            mod_api::ModelVertex::new(to_texel(face.corners[0]), u0, v0),
+            mod_api::ModelVertex::new(to_texel(face.corners[1]), u0, v1),
+            mod_api::ModelVertex::new(to_texel(face.corners[2]), u1, v1),
+            mod_api::ModelVertex::new(to_texel(face.corners[3]), u1, v0),
+        ];
+        polygons.push(mod_api::ModelPolygon::new(verts, face_normal(face.corners)));
+    }
+    if polygons.is_empty() {
+        None
+    } else {
+        Some(mod_api::ModelPart::new(
+            polygons,
+            Vec::new(),
+            mod_api::PartPose::ZERO,
+        ))
+    }
+}
+
+fn compute_faces_bounds(faces: &[BakedFace]) -> Option<([f32; 3], [f32; 3])> {
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for face in faces {
+        if face.dir == super::reticle::LENS_SHADE {
+            continue;
+        }
+        for &c in &face.corners {
+            for i in 0..3 {
+                min_p[i] = min_p[i].min(c[i]);
+                max_p[i] = max_p[i].max(c[i]);
+            }
+            any = true;
+        }
+    }
+    any.then_some((min_p, max_p))
 }
 
 /// Baked Bedrock model with UV-mapped faces and optional view transforms.
@@ -97,12 +182,92 @@ pub struct BakedGeoModel {
     pub iron_view: Option<([f32; 3], [f32; 3])>,
     /// The refit screen's cameras by lower-case locator name (`refit_view`, `refit_scope_view`).
     pub refit_views: Vec<(String, ([f32; 3], [f32; 3]))>,
+    /// Attachment `scope_view`, `scope_view_2`, ... locators resolved with ancestor rotations.
+    pub scope_views: Vec<(String, ([f32; 3], [f32; 3]))>,
     /// Horizon-space pivot (blocks) of the `thirdperson_hand` locator: the point of the model that
     /// sits in the player's hand when it is drawn from the outside.
     pub thirdperson_hand: Option<[f32; 3]>,
+    /// Horizon-space pivot (blocks) of the `ground` locator: the anchor when dropped on the ground
+    /// (`GunItemTransforms.apply` for `ItemDisplayContext.GROUND`).
+    pub ground: Option<[f32; 3]>,
     /// Index of the `magazine` bone, cloned inside `additional_magazine` during reload/inspect
     /// (matching TaCZ `BedrockGunModel.renderAdditionalMagazine`).
     pub magazine_bone_idx: Option<usize>,
+    /// Precomputed bounding-box center (Horizon blocks, with bind rotations applied) for shell models.
+    pub center: Option<[f32; 3]>,
+}
+
+impl BakedGeoModel {
+    /// Rebuilds per-bone prebaked `ModelPart` meshes and local AABBs from `faces`.
+    /// Called by [`bake_model`] and after post-bake face mutation (e.g. `reticle::clip_to_lenses`).
+    pub fn rebuild_parts(&mut self) {
+        for bone in &mut self.bones {
+            bone.part = build_model_part(&bone.faces, false);
+            let has_behind_lens = bone
+                .faces
+                .iter()
+                .any(|f| f.dir == super::reticle::BEHIND_LENS);
+            bone.part_aim = if has_behind_lens {
+                build_model_part(&bone.faces, true)
+            } else {
+                None
+            };
+            bone.bounds = compute_faces_bounds(&bone.faces);
+        }
+    }
+}
+
+fn collect_baked_bounds(
+    bones: &[BakedBone],
+    bone_idx: usize,
+    ancestors: &mut Vec<([f32; 3], [f32; 3])>,
+    min_p: &mut [f32; 3],
+    max_p: &mut [f32; 3],
+    any: &mut bool,
+) {
+    let bone = &bones[bone_idx];
+    let has_rot = bone.bind_rotation[0].abs() > 1e-4
+        || bone.bind_rotation[1].abs() > 1e-4
+        || bone.bind_rotation[2].abs() > 1e-4;
+    if has_rot {
+        ancestors.push((to_horizon_pos(bone.pivot), bone.bind_rotation));
+    }
+    for face in &bone.faces {
+        for &corner in &face.corners {
+            let mut p = corner;
+            for &(piv, rot) in ancestors.iter().rev() {
+                p = rotate_bedrock_zyx_horizon(p, piv, rot);
+            }
+            for i in 0..3 {
+                min_p[i] = min_p[i].min(p[i]);
+                max_p[i] = max_p[i].max(p[i]);
+            }
+            *any = true;
+        }
+    }
+    for &child in &bone.children {
+        collect_baked_bounds(bones, child, ancestors, min_p, max_p, any);
+    }
+    if has_rot {
+        ancestors.pop();
+    }
+}
+
+fn compute_baked_center(bones: &[BakedBone], root_bones: &[usize]) -> Option<[f32; 3]> {
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    let mut ancestors = Vec::new();
+    for &root in root_bones {
+        collect_baked_bounds(bones, root, &mut ancestors, &mut min_p, &mut max_p, &mut any);
+    }
+    any.then(|| {
+        [
+            (min_p[0] + max_p[0]) * 0.5,
+            (min_p[1] + max_p[1]) * 0.5,
+            (min_p[2] + max_p[2]) * 0.5,
+        ]
+    })
 }
 
 /// Converts Bedrock texel coordinates (`+X` left, `+Y` up, `+Z` back, 16 texels = 1 block)
@@ -398,7 +563,9 @@ pub fn bake_model(model: &BedrockGeoModel) -> BakedGeoModel {
     let mut idle_view = None;
     let mut iron_view = None;
     let mut refit_views = Vec::new();
+    let mut scope_views = Vec::new();
     let mut thirdperson_hand = None;
+    let mut ground = None;
     let mut magazine_bone_idx = None;
     let mut bones = Vec::with_capacity(model.bones.len());
 
@@ -435,6 +602,9 @@ pub fn bake_model(model: &BedrockGeoModel) -> BakedGeoModel {
         if bone.name.eq_ignore_ascii_case("thirdperson_hand") {
             thirdperson_hand = Some(to_horizon_pos(bone.pivot));
         }
+        if bone.name.eq_ignore_ascii_case("ground") {
+            ground = Some(to_horizon_pos(bone.pivot));
+        }
         if bone.name.eq_ignore_ascii_case("magazine") {
             magazine_bone_idx = Some(bone_idx);
         }
@@ -446,6 +616,8 @@ pub fn bake_model(model: &BedrockGeoModel) -> BakedGeoModel {
         let lower = bone.name.to_ascii_lowercase();
         if lower.starts_with("refit_") && lower.ends_with("view") {
             refit_views.push((lower, resolve_view(bone_idx)));
+        } else if lower == "scope_view" || lower.starts_with("scope_view_") {
+            scope_views.push((lower, resolve_view(bone_idx)));
         }
 
         let is_left_hand = bone.name.eq_ignore_ascii_case("lefthand_pos");
@@ -647,6 +819,9 @@ pub fn bake_model(model: &BedrockGeoModel) -> BakedGeoModel {
             pivot: bone.pivot,
             bind_rotation: bone.rotation,
             faces,
+            part: None,
+            part_aim: None,
+            bounds: None,
             children: Vec::new(),
         });
     }
@@ -660,16 +835,22 @@ pub fn bake_model(model: &BedrockGeoModel) -> BakedGeoModel {
         }
     }
 
-    BakedGeoModel {
+    let center = compute_baked_center(&bones, &root_bones);
+    let mut baked = BakedGeoModel {
         identifier: model.identifier.clone(),
         bones,
         root_bones,
         idle_view,
         iron_view,
         refit_views,
+        scope_views,
         thirdperson_hand,
+        ground,
         magazine_bone_idx,
-    }
+        center,
+    };
+    baked.rebuild_parts();
+    baked
 }
 
 #[cfg(test)]

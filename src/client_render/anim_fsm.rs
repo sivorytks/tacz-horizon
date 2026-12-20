@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::anim_sm::{AnimSm, SmEnv, TrackOut};
 use super::animation::{
-    AnimLoopMode, BedrockAnimation, BedrockAnimationFile, BoneChannelSamples, BoneTransform,
-    ObjectAnimationRunner, ease_out_quartic, lerp3, sample_anim_bone_channels,
-    slerp_euler_zyx_deg,
+    AnimLoopMode, BedrockAnimation, BedrockAnimationFile, BoneChannelSamples, BoneTimeline,
+    BoneTransform, ObjectAnimationRunner, ease_out_quartic, lerp3, sample_anim_bone_channels,
+    sample_timeline_channels, slerp_euler_zyx_deg,
 };
 use crate::gunpack::ResourceId;
 
@@ -65,6 +65,14 @@ pub struct GunAnimationStateContext {
     pub shell_events: Vec<i64>,
     pub hide_crosshair: bool,
     last_move: String,
+    /// Precompiled bone-indexed animation tables for the currently bound `BakedGeoModel`.
+    bound_model_id: String,
+    bound_root_idx: Option<usize>,
+    bound_camera_idx: Option<usize>,
+    clip_index: HashMap<String, usize>,
+    compiled_clips: Vec<Vec<Option<BoneTimeline>>>,
+    /// Resolved `(cur_clip_idx, prev_clip_idx)` parallel to `self.tracks` (refreshed once per `tick`).
+    active_compiled: Vec<(Option<usize>, Option<usize>)>,
 }
 
 impl GunAnimationStateContext {
@@ -76,16 +84,28 @@ impl GunAnimationStateContext {
         entry: &ResourceId,
         params: &serde_json::Value,
     ) -> bool {
+        let shared = std::sync::Arc::new(super::anim_sm::script_map(scripts));
+        self.attach_state_machine_shared(shared, entry, params)
+    }
+
+    /// Starts the gun's Lua state machine sharing a prebuilt `script_map` (`Arc`).
+    pub fn attach_state_machine_shared(
+        &mut self,
+        scripts: std::sync::Arc<BTreeMap<ResourceId, String>>,
+        entry: &ResourceId,
+        params: &serde_json::Value,
+    ) -> bool {
         let mut lengths: HashMap<String, f32> = HashMap::new();
         for file in std::iter::once(&self.clips).chain(self.fallback_clips.iter()) {
             for (name, anim) in &file.animations {
                 lengths.entry(name.clone()).or_insert(anim.animation_length);
             }
         }
-        match AnimSm::new(scripts, entry, lengths, params, &self.env) {
+        match AnimSm::new_shared(scripts, entry, lengths, params, &self.env) {
             Ok(sm) => {
                 self.sm = SmSlot(Some(sm));
                 self.tracks.clear();
+                self.active_compiled.clear();
                 self.sound_marks.clear();
                 self.shell_events.clear();
                 self.last_move.clear();
@@ -96,6 +116,64 @@ impl GunAnimationStateContext {
                 self.sm = SmSlot(None);
                 false
             }
+        }
+    }
+
+    /// Precompiles clip timelines indexed directly by `BakedGeoModel` bone index (`usize`),
+    /// eliminating per-bone `HashMap<String, _>` hashing in the render loop.
+    pub fn bind_model(&mut self, model: &super::bedrock_geo::BakedGeoModel) {
+        if self.bound_model_id == model.identifier && !self.compiled_clips.is_empty() {
+            return;
+        }
+        self.bound_model_id = model.identifier.clone();
+        self.bound_root_idx = model
+            .bones
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case("root"));
+        self.bound_camera_idx = model
+            .bones
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case("camera"));
+        self.clip_index.clear();
+        self.compiled_clips.clear();
+
+        let bone_count = model.bones.len();
+        let mut insert_clip = |name: &str, anim: &BedrockAnimation| {
+            if self.clip_index.contains_key(name) {
+                return;
+            }
+            let mut slots = vec![None; bone_count];
+            for (bi, bone) in model.bones.iter().enumerate() {
+                if let Some(tl) = anim.bones.get(&bone.name) {
+                    slots[bi] = Some(tl.clone());
+                }
+            }
+            let ci = self.compiled_clips.len();
+            self.compiled_clips.push(slots);
+            self.clip_index.insert(name.to_owned(), ci);
+        };
+        for (name, anim) in &self.clips.animations {
+            insert_clip(name, anim);
+        }
+        if let Some(fb) = &self.fallback_clips {
+            for (name, anim) in &fb.animations {
+                insert_clip(name, anim);
+            }
+        }
+        self.refresh_active_compiled();
+    }
+
+    fn refresh_active_compiled(&mut self) {
+        self.active_compiled.clear();
+        self.active_compiled.reserve(self.tracks.len());
+        for t in &self.tracks {
+            let cur = self.clip_index.get(&t.name).copied();
+            let prev = if t.trans_dur > 0.0 && !t.prev_name.is_empty() {
+                self.clip_index.get(&t.prev_name).copied()
+            } else {
+                None
+            };
+            self.active_compiled.push((cur, prev));
         }
     }
 
@@ -133,16 +211,30 @@ impl GunAnimationStateContext {
         self.sm_sample_bone_with_ads(bone, None)
     }
 
-    fn sm_sample_bone_with_ads(&self, bone: &str, ads_dampen: Option<f32>) -> BoneTransform {
+    fn sm_sample_bone_with_ads_generic(
+        &self,
+        bone_idx: Option<usize>,
+        bone_name: &str,
+        ads_dampen: Option<f32>,
+    ) -> BoneTransform {
         let mut result = BoneTransform::default();
         let mut add = BoneTransform::default();
         let blend_scale = ads_dampen.map(|ads| 1.0 - ads.clamp(0.0, 1.0) * 0.92);
+        let use_indexed = bone_idx.is_some() && self.active_compiled.len() == self.tracks.len();
 
-        for t in &self.tracks {
-            let cur_ch = self
-                .clip(&t.name)
-                .map(|c| sample_anim_bone_channels(c, bone, t.time))
-                .unwrap_or_default();
+        for (ti, t) in self.tracks.iter().enumerate() {
+            let cur_ch = if use_indexed {
+                let bi = bone_idx.unwrap_or(0);
+                self.active_compiled[ti]
+                    .0
+                    .and_then(|ci| self.compiled_clips.get(ci)?.get(bi)?.as_ref())
+                    .map(|tl| sample_timeline_channels(tl, t.time))
+                    .unwrap_or_default()
+            } else {
+                self.clip(&t.name)
+                    .map(|c| sample_anim_bone_channels(c, bone_name, t.time))
+                    .unwrap_or_default()
+            };
 
             let (base_pos, base_rot, base_scale) = if t.blending {
                 ([0.0; 3], [0.0; 3], [1.0, 1.0, 1.0])
@@ -151,10 +243,18 @@ impl GunAnimationStateContext {
             };
 
             let eff = if t.trans_dur > 0.0 && !t.prev_name.is_empty() {
-                let prev_ch = self
-                    .clip(&t.prev_name)
-                    .map(|p| sample_anim_bone_channels(p, bone, t.prev_time))
-                    .unwrap_or_default();
+                let prev_ch = if use_indexed {
+                    let bi = bone_idx.unwrap_or(0);
+                    self.active_compiled[ti]
+                        .1
+                        .and_then(|ci| self.compiled_clips.get(ci)?.get(bi)?.as_ref())
+                        .map(|tl| sample_timeline_channels(tl, t.prev_time))
+                        .unwrap_or_default()
+                } else {
+                    self.clip(&t.prev_name)
+                        .map(|p| sample_anim_bone_channels(p, bone_name, t.prev_time))
+                        .unwrap_or_default()
+                };
                 let a = ease_out_quartic(t.trans_t / t.trans_dur);
                 let blend_vec = |prev: Option<[f32; 3]>, cur: Option<[f32; 3]>, base: [f32; 3]| {
                     match (prev, cur) {
@@ -228,6 +328,17 @@ impl GunAnimationStateContext {
         result
     }
 
+    fn sm_sample_bone_with_ads(&self, bone: &str, ads_dampen: Option<f32>) -> BoneTransform {
+        let idx = if bone.eq_ignore_ascii_case("camera") {
+            self.bound_camera_idx
+        } else if bone.eq_ignore_ascii_case("root") {
+            self.bound_root_idx
+        } else {
+            None
+        };
+        self.sm_sample_bone_with_ads_generic(idx, bone, ads_dampen)
+    }
+
     /// Sound keyframes crossed by the tracks since the previous update.
     fn sm_collect_sounds(&mut self) -> Vec<String> {
         let mut out = Vec::new();
@@ -288,9 +399,6 @@ impl GunAnimationStateContext {
             };
             state = s;
         }
-        if self.state != GunAnimState::PutAway || state == GunAnimState::PutAway {
-            self.state = state;
-        }
         let put_away_track = self
             .tracks
             .iter()
@@ -299,8 +407,11 @@ impl GunAnimationStateContext {
             Some(t) => t.time >= t.length - 1e-3,
             None => true,
         };
-        if self.state == GunAnimState::PutAway {
+        if state == GunAnimState::PutAway || put_away_track.is_some() {
+            self.state = GunAnimState::PutAway;
             self.runner.finished = put_away_done;
+        } else {
+            self.state = state;
         }
         self.env.reload_state = match self.state {
             GunAnimState::ReloadTactical => 1,
@@ -316,6 +427,10 @@ impl GunAnimationStateContext {
     ) {
         self.clips = clips;
         self.fallback_clips = fallback_clips;
+        self.bound_model_id.clear();
+        self.clip_index.clear();
+        self.compiled_clips.clear();
+        self.active_compiled.clear();
         self.runner.base = None;
         self.state = GunAnimState::Idle;
         if let Some((name, mut anim)) = self.find_clip(&["idle", "static_idle"]) {
@@ -348,18 +463,24 @@ impl GunAnimationStateContext {
         self.state == GunAnimState::Idle
     }
 
-    /// Interrupts an active inspect animation when the player starts aiming (ADS).
+    /// Interrupts an active inspect animation (e.g. when starting ADS or opening the Refit screen).
     pub fn interrupt_inspect_for_aim(&mut self) -> bool {
         if !self.is_inspecting() {
             return false;
         }
         self.hide_crosshair = false;
         if let Some(sm) = self.sm.0.as_mut() {
+            let saved_aim_progress = self.env.aim_progress;
             if self.env.aim_progress <= 0.0 {
                 self.env.aim_progress = 0.01;
             }
             sm.set_env(&self.env);
             let _ = sm.trigger("aim_interrupt");
+            // Restore actual progress immediately so subsequent ticks do not see a fake aim value.
+            self.env.aim_progress = saved_aim_progress;
+            sm.set_env(&self.env);
+            // Snap emitted tracks immediately (e.g. when opening Refit while `host.playing()` is false).
+            let _ = self.tick(0.0);
             self.state = GunAnimState::Idle;
             return true;
         }
@@ -367,8 +488,14 @@ impl GunAnimationStateContext {
         true
     }
 
+    /// Cancels an active inspect animation immediately (e.g. when opening the Refit screen).
+    pub fn cancel_inspect(&mut self) -> bool {
+        self.interrupt_inspect_for_aim()
+    }
+
     /// Triggers fire-mode selector animation (`INPUT_FIRE_SELECT`), interrupting inspect if supported by the script.
     pub fn trigger_fire_select(&mut self) {
+        self.hide_crosshair = false;
         let _ = self.sm_trigger("fire_select");
     }
 
@@ -378,6 +505,12 @@ impl GunAnimationStateContext {
         self.runner = ObjectAnimationRunner::default();
         self.sm = SmSlot(None);
         self.tracks.clear();
+        self.active_compiled.clear();
+        self.bound_model_id.clear();
+        self.clip_index.clear();
+        self.compiled_clips.clear();
+        self.bound_root_idx = None;
+        self.bound_camera_idx = None;
         self.sound_marks.clear();
         self.shell_events.clear();
         self.hide_crosshair = false;
@@ -450,6 +583,7 @@ impl GunAnimationStateContext {
     }
 
     pub fn trigger_shoot(&mut self) {
+        self.hide_crosshair = false;
         if self.sm_trigger("shoot") {
             return;
         }
@@ -463,6 +597,7 @@ impl GunAnimationStateContext {
     }
 
     pub fn trigger_reload(&mut self, is_empty: bool) {
+        self.hide_crosshair = false;
         if self.sm_trigger("reload") {
             self.state = if is_empty { GunAnimState::ReloadEmpty } else { GunAnimState::ReloadTactical };
             return;
@@ -484,6 +619,12 @@ impl GunAnimationStateContext {
     }
 
     pub fn trigger_inspect(&mut self, is_empty: bool) {
+        if !self.env.aiming && self.env.aim_progress <= 0.005 {
+            self.env.aim_progress = 0.0;
+        }
+        if let Some(sm) = self.sm.0.as_mut() {
+            sm.set_env(&self.env);
+        }
         if self.sm_trigger("inspect") {
             self.state = if is_empty { GunAnimState::InspectEmpty } else { GunAnimState::Inspect };
             return;
@@ -505,6 +646,7 @@ impl GunAnimationStateContext {
     }
 
     pub fn trigger_bolt(&mut self) {
+        self.hide_crosshair = false;
         if self.sm_trigger("bolt") {
             return;
         }
@@ -516,6 +658,7 @@ impl GunAnimationStateContext {
     }
 
     pub fn trigger_melee(&mut self) {
+        self.hide_crosshair = false;
         let input = if self.melee_uses_stock { "bayonet_stock" } else { "bayonet_push" };
         if self.sm_trigger(input) {
             return;
@@ -536,6 +679,7 @@ impl GunAnimationStateContext {
             match sm.update(dt_s) {
                 Ok(out) => {
                     self.tracks = out.tracks;
+                    self.refresh_active_compiled();
                     self.shell_events.extend(out.shells);
                     self.hide_crosshair = out.hide_crosshair;
                     self.sm_derive_state();
@@ -593,6 +737,20 @@ impl GunAnimationStateContext {
             return self.sample_bone(bone_name);
         }
         self.sm_sample_bone_with_ads(bone_name, Some(ads))
+    }
+
+    /// Precompiled bone-index fast path used by `first_person::render_first_person_gun`.
+    pub fn sample_bone_idx_with_ads_constraint(
+        &self,
+        bone_idx: usize,
+        bone_name: &str,
+        ads: f32,
+    ) -> BoneTransform {
+        if self.sm.0.is_none() {
+            return self.runner.sample_bone(bone_name);
+        }
+        let dampen = (self.bound_root_idx == Some(bone_idx) && ads > 0.001).then_some(ads);
+        self.sm_sample_bone_with_ads_generic(Some(bone_idx), bone_name, dampen)
     }
 }
 
@@ -755,4 +913,23 @@ mod tests {
         assert!((mid.rotation[1] - (10.0 + (50.0 - 10.0) * a)).abs() < 1e-3);
         assert_eq!(mid.scale, [0.5, 0.75, 1.25]);
     }
+
+    #[test]
+    fn reload_anim_speed_scale_syncs_clip_with_gameplay_timer() {
+        assert!((reload_anim_speed_scale(2.0, 2.0) - 1.0).abs() < 1e-6);
+        assert!((reload_anim_speed_scale(3.0, 2.0) - 1.5).abs() < 1e-6);
+        // Clamps extremes safely.
+        assert_eq!(reload_anim_speed_scale(10.0, 1.0), 2.5);
+        assert_eq!(reload_anim_speed_scale(0.5, 5.0), 0.5);
+        assert_eq!(reload_anim_speed_scale(0.0, 2.0), 1.0);
+    }
+}
+
+/// Computes the playback speed multiplier so a reload animation clip of length `clip_len_s`
+/// aligns with the authoritative gameplay reload timer (`target_s` from `reload_bolt.rs`).
+pub fn reload_anim_speed_scale(clip_len_s: f32, target_s: f32) -> f32 {
+    if clip_len_s <= 0.01 || target_s <= 0.01 || !clip_len_s.is_finite() || !target_s.is_finite() {
+        return 1.0;
+    }
+    (clip_len_s / target_s).clamp(0.5, 2.5)
 }

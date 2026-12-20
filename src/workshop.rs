@@ -26,9 +26,21 @@ pub fn type_from_index(i: u8) -> Option<AttachmentType> {
     ATTACHMENT_TYPES.iter().copied().find(|t| *t as u8 == i)
 }
 
-/// Whether `attachment` of `kind` fits `gun` (gun data slot types plus the pack's allow tag).
+/// Whether `attachment` of `kind` fits `gun` (built-in OEM attachment, or gun data slot types
+/// plus the pack's allow tag). Note: TaCZ 1.2.0 `exclusive_attachments` overrides stats for specific
+/// attachments on a gun and does not block other tag-allowed attachments.
 pub fn fits(store: &GunPackStore, gun: &ResourceId, attachment: &ResourceId, kind: AttachmentType) -> bool {
-    store.get_gun_data(gun).is_some_and(|d| d.allow_attachment_types.contains(&kind))
+    let Some(data) = store.get_gun_data(gun) else {
+        return false;
+    };
+    if data
+        .builtin_attachments
+        .get(&kind)
+        .is_some_and(|entry| entry.contains(attachment))
+    {
+        return true;
+    }
+    data.allow_attachment_types.contains(&kind)
         && store.attachments_index.get(attachment).is_some_and(|i| i.attachment_type == kind)
         && store.allow_attachment_tags.check_attachment_allowed(gun, attachment)
 }
@@ -219,8 +231,24 @@ impl TaczRuntime {
     pub fn remove_attachment(&self, host: &mut dyn ServerHost, player: PlayerRef, kind: AttachmentType) {
         let Some((stack, mut item)) = self.held_state(host, player) else { return };
         let Some(old) = item.attachments.remove(&kind) else { return };
+        let store = self.store.load_full();
+        let builtin_default = store
+            .get_gun_data(&item.gun_id)
+            .and_then(|gd| gd.builtin_attachments.get(&kind))
+            .and_then(|entry| entry.default_attachment_id());
+        let is_default_builtin = builtin_default.is_some_and(|id| *id == old.attachment_id);
+        if is_default_builtin && old.is_virtual {
+            // Keep the weapon's built-in default attachment mounted.
+            item.attachments.insert(kind, old);
+            return;
+        }
         if !old.is_virtual {
             self.give_attachment(host, player, &old.attachment_id);
+        }
+        if let Some(def_id) = builtin_default {
+            let mut restored = AttachmentStack::new(def_id.clone());
+            restored.is_virtual = true;
+            item.attachments.insert(kind, restored);
         }
         self.store_gun(host, player, stack, item);
     }
@@ -230,11 +258,14 @@ impl TaczRuntime {
         let Some((stack, mut item)) = self.held_state(host, player) else { return };
         let store = self.store.load_full();
         let Some(data) = store.get_gun_data(&item.gun_id) else { return };
+        if !data.allow_ammo_unload {
+            return;
+        }
         let count = std::mem::take(&mut item.ammo_count);
         if count == 0 {
             return;
         }
-        if !data.reload.infinite && !self.ammo_is_free(host, player) {
+        if !data.reload.infinite && !self.is_creative(host, player) {
             self.give_ammo(host, player, &data.ammo, count);
         }
         self.store_gun(host, player, stack, item);

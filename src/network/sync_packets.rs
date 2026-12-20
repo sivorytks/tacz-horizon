@@ -11,10 +11,16 @@ pub const ID_C2S_SET_ATTACHMENT_VARIANT: &str = "tacz:c2s_set_attachment_variant
 pub const ID_C2S_LASER_COLOR: &str = "tacz:c2s_laser_color";
 pub const ID_C2S_CRAFT: &str = "tacz:c2s_craft";
 pub const ID_C2S_STORAGE: &str = "tacz:c2s_storage";
+pub const ID_C2S_SET_SLOT_ADAPTER: &str = "tacz:c2s_set_slot_adapter";
 
 pub const ID_S2C_REFRESH_REFIT_SCREEN: &str = "tacz:s2c_refresh_refit_screen";
 pub const ID_S2C_CRAFT: &str = "tacz:s2c_craft";
 pub const ID_S2C_GUNPACK_SYNC_PART: &str = "tacz:s2c_gunpack_sync_part";
+pub const ID_S2C_AMMO_STORAGE_CONTENTS: &str = "tacz:s2c_ammo_storage_contents";
+pub const ID_S2C_GUN_UNLOAD: &str = "tacz:s2c_gun_unload";
+pub const ID_S2C_LEVEL_UP: &str = "tacz:s2c_level_up";
+pub const ID_S2C_SWAP_ITEM: &str = "tacz:s2c_swap_item";
+pub const ID_S2C_UPDATE_ENTITY_DATA: &str = "tacz:s2c_update_entity_data";
 
 // --- C2S Attachments & Workbench Crafting ---
 
@@ -75,6 +81,51 @@ pub struct ClientMessageStorage {
 }
 
 // --- S2C GUI Refresh & Chunked GunPack Sync ---
+
+#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
+pub struct ClientMessageSetSlotAdapter {
+    pub gun_slot: i32,
+    pub attachment_type: u8,
+    pub adapter_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
+pub struct AmmoStorageEntry {
+    pub ammo_id: String,
+    pub count: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
+pub struct ServerMessageAmmoStorageContents {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub entries: Vec<AmmoStorageEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
+pub struct ServerMessageGunUnload {
+    pub entity_id: i32,
+    pub gun_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
+pub struct ServerMessageLevelUp {
+    pub entity_id: i32,
+    pub level: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
+pub struct ServerMessageSwapItem;
+
+#[derive(Clone, Debug, PartialEq, PayloadCodec)]
+pub struct ServerMessageUpdateEntityData {
+    pub entity_id: i32,
+    pub aiming: bool,
+    pub aiming_progress: f32,
+    pub reloading: bool,
+    pub crawling: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PayloadCodec)]
 pub struct ServerMessageRefreshRefitScreen;
@@ -165,5 +216,77 @@ mod tests {
         let decoded: GunPackSyncPart = decode_payload(&encoded).unwrap();
         assert_eq!(decoded, part);
         assert_eq!(GunPackSyncChunk::from(decoded), chunk);
+
+        let adapter = ClientMessageSetSlotAdapter {
+            gun_slot: 0,
+            attachment_type: 2,
+            adapter_id: "tacz:picatinny".into(),
+        };
+        assert_eq!(
+            decode_payload::<ClientMessageSetSlotAdapter>(&encode_payload(&adapter, 1024).unwrap()).unwrap(),
+            adapter
+        );
+        let contents = ServerMessageAmmoStorageContents {
+            x: 1,
+            y: 64,
+            z: -3,
+            entries: vec![AmmoStorageEntry { ammo_id: "tacz:9mm".into(), count: 128 }],
+        };
+        assert_eq!(
+            decode_payload::<ServerMessageAmmoStorageContents>(&encode_payload(&contents, 1024).unwrap()).unwrap(),
+            contents
+        );
+        let ent = ServerMessageUpdateEntityData {
+            entity_id: 42,
+            aiming: true,
+            aiming_progress: 0.75,
+            reloading: false,
+            crawling: true,
+        };
+        assert_eq!(
+            decode_payload::<ServerMessageUpdateEntityData>(&encode_payload(&ent, 1024).unwrap()).unwrap(),
+            ent
+        );
+        let unload = ServerMessageGunUnload { entity_id: 7, gun_id: "tacz:ak47".into() };
+        assert_eq!(
+            decode_payload::<ServerMessageGunUnload>(&encode_payload(&unload, 1024).unwrap()).unwrap(),
+            unload
+        );
+        let lvl = ServerMessageLevelUp { entity_id: 7, level: 3 };
+        assert_eq!(
+            decode_payload::<ServerMessageLevelUp>(&encode_payload(&lvl, 1024).unwrap()).unwrap(),
+            lvl
+        );
+        assert_eq!(
+            decode_payload::<ServerMessageSwapItem>(&encode_payload(&ServerMessageSwapItem, 64).unwrap()).unwrap(),
+            ServerMessageSwapItem
+        );
+        let virt = ClientMessageInstallVirtualAttachment {
+            gun_slot: 0,
+            attachment_type: 0,
+            attachment_id: "tacz:scope_aug_builtin".into(),
+        };
+        assert_eq!(
+            decode_payload::<ClientMessageInstallVirtualAttachment>(&encode_payload(&virt, 1024).unwrap()).unwrap(),
+            virt
+        );
+        let var = ClientMessageSetAttachmentVariant {
+            gun_slot: 0,
+            attachment_type: 0,
+            variant_id: "tacz:scope_vudu_display".into(),
+        };
+        assert_eq!(
+            decode_payload::<ClientMessageSetAttachmentVariant>(&encode_payload(&var, 1024).unwrap()).unwrap(),
+            var
+        );
+        let adapter = ClientMessageSetSlotAdapter {
+            gun_slot: 0,
+            attachment_type: 0,
+            adapter_id: "tacz:riser_rail_unity".into(),
+        };
+        assert_eq!(
+            decode_payload::<ClientMessageSetSlotAdapter>(&encode_payload(&adapter, 1024).unwrap()).unwrap(),
+            adapter
+        );
     }
 }

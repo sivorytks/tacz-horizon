@@ -262,13 +262,14 @@ fn read_resource_id(bytes: &[u8], cursor: &mut usize) -> Result<ResourceId, Bull
     ResourceId::parse(raw).map_err(|_| BulletPayloadError::Malformed("invalid ResourceId syntax"))
 }
 
-/// Converts lifetime in seconds into ticks: `clamp(round(life_s * 20), 1, i32::MAX)`.
+/// Converts lifetime in seconds into ticks matching `EntityKineticBullet.java:196`:
+/// `clamp((int)(life_s * 20.0), 1, i32::MAX)`.
 #[inline]
 pub fn life_seconds_to_ticks(life_s: f32) -> i32 {
     if !life_s.is_finite() || life_s <= 0.0 {
         return 1;
     }
-    let scaled = (life_s as f64 * TICKS_PER_SECOND).round();
+    let scaled = (life_s as f64 * TICKS_PER_SECOND).trunc();
     scaled.clamp(1.0, i32::MAX as f64) as i32
 }
 
@@ -317,6 +318,45 @@ pub fn compute_initial_velocity(
 
 /// Vanilla `Projectile.getMovementToShoot` error scale per inaccuracy unit.
 pub const INACCURACY_SCALE: f64 = 0.0172275;
+
+/// Fixed Z length used by `EntityKineticBullet.shoot` (`EntityKineticBullet.java:357`).
+pub const TACZ_SPREAD_FORWARD_Z: f64 = 8.0;
+
+/// Exact TaCZ `EntityKineticBullet.shoot` + `shootFromRotation` (`EntityKineticBullet.java:356-373`):
+/// rotates `(spread_x, spread_y, 8.0)` by `rotateX(pitch)` then `rotateY(-yaw)`, normalizes,
+/// scales by `velocity_bpt`, and adds shooter velocity (`y` ignored on ground).
+pub fn compute_tacz_spread_velocity(
+    pitch_deg: f32,
+    yaw_deg: f32,
+    spread_x: f64,
+    spread_y: f64,
+    velocity_bpt: f64,
+    shooter_vel: [f64; 3],
+    shooter_on_ground: bool,
+) -> [f64; 3] {
+    let p = (pitch_deg as f64) * 0.017_453_292_384_743_69;
+    let y = -(yaw_deg as f64) * 0.017_453_292_384_743_69;
+    let (sp, cp) = p.sin_cos();
+    let (sy, cy) = y.sin_cos();
+
+    // Rotate X by pitch: (x, y*cp - z*sp, y*sp + z*cp)
+    let x1 = spread_x;
+    let y1 = spread_y * cp - TACZ_SPREAD_FORWARD_Z * sp;
+    let z1 = spread_y * sp + TACZ_SPREAD_FORWARD_Z * cp;
+    // Rotate Y by -yaw: (x1*cy + z1*sy, y1, -x1*sy + z1*cy)
+    let rx = x1 * cy + z1 * sy;
+    let ry = y1;
+    let rz = -x1 * sy + z1 * cy;
+    let len = (rx * rx + ry * ry + rz * rz).sqrt().max(1e-12);
+    let speed = velocity_bpt.max(0.0);
+    let shooter_vy = if shooter_on_ground { 0.0 } else { shooter_vel[1] };
+
+    [
+        (rx / len) * speed + shooter_vel[0],
+        (ry / len) * speed + shooter_vy,
+        (rz / len) * speed + shooter_vel[2],
+    ]
+}
 
 /// Derives entity `(pitch_deg, yaw_deg)` angles in Minecraft convention from a 3D velocity vector.
 pub fn velocity_to_rotation_deg(vel: [f64; 3]) -> (f32, f32) {
@@ -624,6 +664,12 @@ mod tests {
         // Non-zero horizontal spread deflects the trajectory; like vanilla, the vector is not renormalised.
         let v_spread = compute_initial_velocity(0.0, 0.0, [0.1, -0.05, 0.0], 16.0, [0.0; 3], true);
         assert!(v_spread[0] > 0.0 && v_spread[1] < 0.0 && v_spread[2] > 0.0);
+
+        // Exact TaCZ `EntityKineticBullet.shoot`: always normalized to `velocity_bpt` when stationary.
+        let vt = compute_tacz_spread_velocity(0.0, 0.0, 0.5, -0.25, 16.0, [0.0; 3], true);
+        let vt_len = (vt[0] * vt[0] + vt[1] * vt[1] + vt[2] * vt[2]).sqrt();
+        assert!((vt_len - 16.0).abs() < 1e-9, "expected exact speed 16.0, got {vt_len}");
+        assert!(vt[0] > 0.0 && vt[1] < 0.0 && vt[2] > 0.0);
     }
 
     #[test]

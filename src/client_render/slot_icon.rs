@@ -4,15 +4,172 @@
 //! The base item models are hidden in the `gui` display context (see `models/item/*.json`); this
 //! `item_decorations` part draws the gunpack `slot` texture over the icon rectangle.
 
+use std::path::Path;
 use std::sync::Arc;
 
-use mod_api::{ClientHost, Identifier, ItemDecorationsEvent, ItemPart, ItemStack};
+use mod_api::{ClientHost, Identifier, ItemDecorationsEvent, ItemPart, ItemStack, SpriteSourceOutput};
 
 use crate::gun_fsm::item_state::{GunItemState, read_ammo_id_from_stack, read_attachment_id_from_stack};
 use crate::gunpack::ResourceId;
 use crate::client_render::ClientRenderState;
 use crate::gunpack::store::GunPackStore;
 use crate::runtime::TaczRuntime;
+
+pub const UI_ATLAS_ID: &str = "tacz:ui";
+pub const SLOT_ATLAS_ID: &str = "tacz:slot_icons";
+pub const SLOT_SPRITE_SOURCE_ID: &str = "tacz:gunpack_slots";
+
+/// Static resources stitched into `tacz:ui` (`assets/tacz/atlases/ui.json`).
+pub const UI_ATLAS_TEXTURES: [&str; 33] = [
+    "gui/gun_smith_table",
+    "gui/gun_smith_table_side",
+    "gui/refit_slot",
+    "gui/refit_slot_icons",
+    "gui/refit_turn_page",
+    "gui/refit_unload",
+    "hud/fire_mode_auto",
+    "hud/fire_mode_burst",
+    "hud/fire_mode_semi",
+    "hud/heat_bar",
+    "hud/heat_base",
+    "crosshair/hit/hit_marker",
+    "crosshair/normal/dot_1",
+    "crosshair/normal/circle_1",
+    "crosshair/normal/circle_2",
+    "crosshair/normal/circle_3",
+    "crosshair/normal/cross_1",
+    "crosshair/normal/cross_2",
+    "crosshair/normal/cross_3",
+    "crosshair/normal/cross_4",
+    "crosshair/normal/cross_5",
+    "crosshair/normal/cross_6",
+    "crosshair/normal/line_1",
+    "crosshair/normal/line_2",
+    "crosshair/normal/line_3",
+    "crosshair/normal/square_1",
+    "crosshair/normal/square_2",
+    "crosshair/normal/square_3",
+    "crosshair/normal/square_4",
+    "crosshair/normal/square_5",
+    "crosshair/normal/square_6",
+    "crosshair/normal/trident_1",
+    "crosshair/normal/trident_2",
+];
+
+/// GUI atlas sprite id for a `tacz:ui` texture (e.g. `"gui/gun_smith_table"`).
+pub fn ui_atlas_sprite_name(resource_path: &str) -> String {
+    format!("tacz:gui/atlases/ui/tacz/{}", resource_path.trim_start_matches('/'))
+}
+
+/// GUI atlas sprite id for a gunpack `slot` icon in `tacz:slot_icons`.
+pub fn slot_atlas_sprite_name(tex_id: &ResourceId) -> String {
+    format!(
+        "tacz:gui/atlases/slot_icons/{}/{}",
+        tex_id.namespace(),
+        tex_id.path().trim_start_matches('/'),
+    )
+}
+
+/// Collects gunpack `slot` textures as `SpriteSourceOutput::Pixels` for `tacz:gunpack_slots`.
+pub fn collect_atlas_slot_outputs(instance_dir: &Path) -> Vec<SpriteSourceOutput> {
+    let tacz_dir = instance_dir.join("tacz");
+    if !tacz_dir.is_dir() {
+        return Vec::new();
+    }
+    let Ok(mc_version) =
+        crate::gunpack::meta::Version::parse(crate::gunpack::loader::DEFAULT_MC_VERSION)
+    else {
+        return Vec::new();
+    };
+    let Ok(store) = GunPackStore::load_from_dir(&tacz_dir, &mc_version) else {
+        return Vec::new();
+    };
+    let mut assets = crate::client_render::display_data::ClientAssetStore::default();
+    assets.load_from_dir(&tacz_dir);
+    let icons = assets.collect_slot_icons(&store);
+    let mut outputs = Vec::with_capacity(icons.len());
+    for (tex_id, tex) in icons {
+        let Ok(sprite) =
+            Identifier::from_parts(tex_id.namespace(), tex_id.path().trim_start_matches('/'))
+        else {
+            continue;
+        };
+        outputs.push(SpriteSourceOutput::Pixels {
+            sprite,
+            width: tex.width,
+            height: tex.height,
+            rgba: tex.rgba,
+        });
+    }
+    outputs
+}
+
+/// Queries the stitched GUI atlas once per stitch and caches available `tacz:ui` and
+/// `tacz:slot_icons` sprite coordinates so draws consume zero dynamic texture budget.
+pub fn ensure_atlas_sprites_indexed(
+    host: &dyn ClientHost,
+    store: &GunPackStore,
+    cr: &mut ClientRenderState,
+) {
+    if cr.atlas_sprites_indexed {
+        return;
+    }
+    for key in UI_ATLAS_TEXTURES {
+        let name = ui_atlas_sprite_name(key);
+        if let Ok(ident) = Identifier::parse(&name)
+            && let Some(region) = host.gui_sprite(&ident)
+        {
+            cr.atlas_ui_sprites
+                .insert(key.to_owned(), (name, region.size[0], region.size[1]));
+        }
+    }
+    let mut slot_ids = std::collections::BTreeSet::new();
+    for id in store.guns_index.keys() {
+        if let Some(slot) = cr.assets.resolve_gun_display(store, id).and_then(|d| d.slot.clone()) {
+            slot_ids.insert(slot);
+        }
+    }
+    for idx in store.ammo_index.values() {
+        if let Some(slot) = cr.assets.ammo_displays.get(&idx.display).and_then(|d| d.slot.clone()) {
+            slot_ids.insert(slot);
+        }
+    }
+    for idx in store.attachments_index.values() {
+        if let Some(slot) = cr
+            .assets
+            .attachment_displays
+            .get(&idx.display)
+            .and_then(|d| d.slot.clone())
+        {
+            slot_ids.insert(slot);
+        }
+    }
+    for slot in slot_ids {
+        let name = slot_atlas_sprite_name(&slot);
+        if let Ok(ident) = Identifier::parse(&name)
+            && let Some(region) = host.gui_sprite(&ident)
+        {
+            let key = format!("{}/{}", slot.namespace(), slot.path().trim_start_matches('/'));
+            cr.atlas_slot_sprites
+                .insert(key, (name, region.size[0], region.size[1]));
+        }
+    }
+    cr.atlas_sprites_indexed = true;
+}
+
+/// Resolves a gunpack `slot` icon, preferring the stitched `tacz:slot_icons` atlas over the
+/// dynamic texture fallback.
+pub fn resolve_slot_sprite(
+    cr: &ClientRenderState,
+    slot: &ResourceId,
+) -> Option<(String, u32, u32)> {
+    if let Some((sprite, w, h)) = cr.slot_atlas_sprite(slot) {
+        return Some((sprite.to_owned(), w, h));
+    }
+    let dyn_id = dynamic_slot_sprite_id(slot);
+    let &(w, h) = cr.hud_texture_dims.get(&dyn_id)?;
+    Some((dyn_id, w, h))
+}
 
 /// What kind of stack the part is attached to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,8 +270,18 @@ pub fn ensure_tab_icons_uploaded(
 }
 
 fn upload(host: &mut dyn ClientHost, slot: ResourceId, cr: &mut ClientRenderState) {
+    // Already stitched directly into the GUI atlas: zero dynamic texture usage.
+    if cr.slot_atlas_sprite(&slot).is_some() {
+        return;
+    }
     let sprite_id = dynamic_slot_sprite_id(&slot);
     if cr.uploaded_hud_textures.contains(&sprite_id) || cr.failed_hud_textures.contains(&sprite_id)
+    {
+        return;
+    }
+    let now_ms = crate::client_render::now_millis();
+    if let Some(&retry_at) = cr.hud_retry_after_ms.get(&sprite_id)
+        && now_ms < retry_at
     {
         return;
     }
@@ -127,19 +294,42 @@ fn upload(host: &mut dyn ClientHost, slot: ResourceId, cr: &mut ClientRenderStat
         cr.failed_hud_textures.insert(sprite_id);
         return;
     };
-    // A mod's dynamic textures share 4 MiB and one atlas half; hundreds of creative-tab icons
-    // must stay small or the gun's 512x512 skin finds no room.
-    while tex.width > 32 || tex.height > 32 {
+    // Horizon `c666da0+` standalone GPU textures remove the 4 MiB atlas cap; keep icons crisp.
+    while tex.width > 128 || tex.height > 128 {
         tex = crate::client_render::downscale_rgba_2x(&tex);
     }
-    match host.create_dynamic_texture(&ident, tex.width, tex.height, &tex.rgba) {
-        Ok(()) => {
+    let mut result = host.create_dynamic_texture(&ident, tex.width, tex.height, &tex.rgba);
+    if matches!(
+        result,
+        Err(mod_api::DynamicTextureError::OverBudget | mod_api::DynamicTextureError::NoSlot)
+    ) && tex.width.max(tex.height) > 16
+    {
+        tex = crate::client_render::downscale_rgba_2x(&tex);
+        result = host.create_dynamic_texture(&ident, tex.width, tex.height, &tex.rgba);
+    }
+    match result {
+        Ok(()) | Err(mod_api::DynamicTextureError::NameTaken) => {
+            cr.hud_retry_after_ms.remove(&sprite_id);
             cr.uploaded_hud_textures.insert(sprite_id.clone());
             cr.hud_texture_dims.insert(sprite_id, (tex.width, tex.height));
         }
         Err(e) => {
-            log::warn!("[tacz] slot texture '{sprite_id}' upload failed: {e:?}");
-            cr.failed_hud_textures.insert(sprite_id);
+            log::warn!(
+                "[tacz] slot texture '{sprite_id}' ({}x{}) upload failed: {e:?} (budget={:?})",
+                tex.width,
+                tex.height,
+                host.dynamic_texture_budget(),
+            );
+            // Retry transient atlas pressure after a cooldown rather than banning forever or
+            // hammering every tick.
+            if matches!(
+                e,
+                mod_api::DynamicTextureError::OverBudget | mod_api::DynamicTextureError::NoSlot
+            ) {
+                cr.hud_retry_after_ms.insert(sprite_id, now_ms + 5000);
+            } else {
+                cr.failed_hud_textures.insert(sprite_id);
+            }
         }
     }
 }
@@ -157,8 +347,7 @@ impl ItemPart for TabIconPart {
         else {
             return;
         };
-        let sprite_id = dynamic_slot_sprite_id(&slot);
-        if let Some(&(w, h)) = cr.hud_texture_dims.get(&sprite_id) {
+        if let Some((sprite_id, w, h)) = resolve_slot_sprite(&cr, &slot) {
             event.draw.sprite(
                 &sprite_id,
                 [0.0, 0.0, w as f32, h as f32],
@@ -179,8 +368,7 @@ impl ItemPart for SlotIconPart {
         let Some(slot) = slot_texture_for(self.kind, event.stack, &store, &cr) else {
             return;
         };
-        let sprite_id = dynamic_slot_sprite_id(&slot);
-        let Some(&(w, h)) = cr.hud_texture_dims.get(&sprite_id) else {
+        let Some((sprite_id, w, h)) = resolve_slot_sprite(&cr, &slot) else {
             return;
         };
         event.draw.sprite(

@@ -14,6 +14,15 @@ use crate::gunpack::item_data::AttachmentType;
 use crate::runtime::TaczRuntime;
 use crate::workshop::fits;
 
+/// Dark-gray advanced tooltip ID line matching `TooltipEvent.java:35-37` (`F3+H`).
+pub const ADVANCED_ID_TOOLTIP_COLOR: u32 = 0xFF55_5555;
+
+/// Formats `GunId: "tacz:ak47"` / `AmmoId: "..."` / `AttachmentId: "..."` / `BlockId: "..."`.
+#[inline]
+pub fn format_advanced_id_tooltip(key: &str, id: &ResourceId) -> String {
+    format!("{key}: \"{id}\"")
+}
+
 const PER_ROW: usize = 16;
 
 #[derive(Clone)]

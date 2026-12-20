@@ -108,7 +108,7 @@ fn should_skip_third_person_bone(name: &str, ammo_count: u32, is_reloading: bool
     should_skip_bone(name, false, ammo_count, is_reloading)
 }
 
-fn draw_tp_bone_recursive(
+pub(super) fn draw_tp_bone_recursive(
     draw: &mut dyn BlockEntityDrawContext,
     model: &BakedGeoModel,
     bone_idx: usize,
@@ -165,10 +165,10 @@ fn draw_tp_bone_recursive(
         }
         draw.pop();
     }
-    if !skip {
-        for face in &bone.faces {
-            let _ = draw.quad(gun_sprite, face.corners, face.uv, 0xFFFFFF);
-        }
+    if !skip
+        && let Some(part) = &bone.part
+    {
+        let _ = draw.model_part(part, gun_sprite, 0xFFFFFF);
     }
 
     if let Some(prev) = saved_light {
@@ -190,10 +190,8 @@ fn draw_tp_attachment(draw: &mut dyn BlockEntityDrawContext, model: &BakedGeoMod
     if bone.name.ends_with("_view") || super::reticle::is_division(&bone.name) {
         return;
     }
-    {
-        for face in bone.faces.iter().filter(|f| f.dir != super::reticle::LENS_SHADE) {
-            let _ = draw.quad(sprite, face.corners, face.uv, 0xFFFFFF);
-        }
+    if let Some(part) = &bone.part {
+        let _ = draw.model_part(part, sprite, 0xFFFFFF);
     }
     for &child in &bone.children {
         draw_tp_attachment(draw, model, child, sprite);
@@ -224,13 +222,7 @@ pub fn render_third_person_gun(
     };
     let pose = posed_arm.pose;
 
-    let probe = [[0.0; 3]; 4];
-    let fallback = if draw.quad("block/white_concrete", probe, [0.0, 0.0, 16.0, 16.0], 0xFFFFFF) {
-        "block/white_concrete"
-    } else {
-        "block/snow"
-    };
-    let active_sprite = gun_sprite.unwrap_or(fallback);
+    let active_sprite = gun_sprite.unwrap_or("block/white_concrete");
 
     let sx = if tp_scale[0].is_finite() && tp_scale[0] > 0.01 { tp_scale[0] } else { 0.6 };
     let sy = if tp_scale[1].is_finite() && tp_scale[1] > 0.01 { tp_scale[1] } else { 0.6 };

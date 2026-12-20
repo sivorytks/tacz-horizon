@@ -356,7 +356,11 @@ impl VersionRange {
             let close_idx = rest.find([']', ')']).ok_or_else(|| {
                 GunPackError::InvalidVersion(format!("unclosed interval in range '{spec}'"))
             })?;
-            let close_ch = rest[close_idx..].chars().next().unwrap();
+            let Some(close_ch) = rest[close_idx..].chars().next() else {
+                return Err(GunPackError::InvalidVersion(format!(
+                    "unclosed interval in range '{spec}'"
+                )));
+            };
             let upper_inclusive = close_ch == ']';
             let inner = &rest[..close_idx];
             rest = &rest[close_idx + 1..];

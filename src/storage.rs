@@ -10,6 +10,7 @@ use crate::ammo_box::BoxData;
 use crate::gun_fsm::item_state::{read_ammo_id_from_stack, write_ammo_id_to_stack};
 use crate::gunpack::ResourceId;
 use crate::gunpack::store::GunPackStore;
+use crate::network::sync_packets::{AmmoStorageEntry, ServerMessageAmmoStorageContents};
 use crate::workbench::FACINGS;
 
 /// Block ids with their capacity in stacks.
@@ -37,6 +38,17 @@ pub struct Contents(pub Vec<(ResourceId, u32)>);
 impl Contents {
     pub fn used_stacks(&self, stack_size: impl Fn(&ResourceId) -> u32) -> u32 {
         self.0.iter().map(|(id, n)| n.div_ceil(stack_size(id).max(1))).sum()
+    }
+
+    /// Exact redstone comparator signal matching `AmmoStorageInventory.java:245-249`.
+    pub fn comparator_signal(&self, stack_size: impl Fn(&ResourceId) -> u32, capacity_stacks: u32) -> i32 {
+        let used = self.used_stacks(stack_size) as u64;
+        let cap = capacity_stacks.max(1) as u64;
+        if used == 0 {
+            0
+        } else {
+            ((14 * used.min(cap)) / cap + 1) as i32
+        }
     }
 
     /// Puts in as much of `n` as fits, returning that much.
@@ -92,6 +104,37 @@ impl Contents {
             .collect();
         [(ENTRIES.into(), Tag::List(list))].into()
     }
+
+    /// Converts these contents into a `ServerMessageAmmoStorageContents` S2C packet.
+    pub fn to_sync_packet(&self, pos: [i32; 3]) -> ServerMessageAmmoStorageContents {
+        ServerMessageAmmoStorageContents {
+            x: pos[0],
+            y: pos[1],
+            z: pos[2],
+            entries: self
+                .0
+                .iter()
+                .map(|(id, count)| AmmoStorageEntry {
+                    ammo_id: id.to_string(),
+                    count: (*count).min(i32::MAX as u32) as i32,
+                })
+                .collect(),
+        }
+    }
+
+    /// Reconstructs contents from a received `ServerMessageAmmoStorageContents` S2C packet.
+    pub fn from_sync_packet(msg: &ServerMessageAmmoStorageContents) -> Self {
+        Self(
+            msg.entries
+                .iter()
+                .filter_map(|e| {
+                    let id = ResourceId::parse(&e.ammo_id).ok()?;
+                    let count = u32::try_from(e.count).ok()?;
+                    Some((id, count))
+                })
+                .collect(),
+        )
+    }
 }
 
 pub fn stack_size(store: &GunPackStore) -> impl Fn(&ResourceId) -> u32 {
@@ -137,25 +180,29 @@ pub struct Keys {
 }
 
 /// One action a player asked of the storage at `pos`, checked here.
-pub fn serve(host: &mut dyn ServerHost, player: PlayerRef, keys: &Keys, store: &GunPackStore, request: Request<'_>) {
+/// Returns `Some(packet)` when the block contents changed so the server can sync the client.
+pub fn serve(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    keys: &Keys,
+    store: &GunPackStore,
+    request: Request<'_>,
+) -> Option<ServerMessageAmmoStorageContents> {
     let pos = request.pos;
     let near = player
         .entity()
         .position(host)
         .is_some_and(|p| (0..3).map(|k| (p[k] - f64::from(pos[k]) - 0.5).powi(2)).sum::<f64>() <= 64.0);
     if !near {
-        return;
+        return None;
     }
-    let Some(level) = player.entity().level(host) else { return };
-    let Some((tier, _)) = level
+    let level = player.entity().level(host)?;
+    let (tier, _) = level
         .block_state(host, pos)
         .and_then(|s| host.block_state_string(s))
-        .and_then(|name| parse(&name))
-    else {
-        return;
-    };
-    let Some(entity) = host.block_entity(level, pos) else { return };
-    let Some(data) = entity.data(host) else { return };
+        .and_then(|name| parse(&name))?;
+    let entity = host.block_entity(level, pos)?;
+    let data = entity.data(host)?;
     let mut contents = Contents::read(&data);
     let before = contents.clone();
     let capacity = STORAGES[tier].1;
@@ -163,9 +210,9 @@ pub fn serve(host: &mut dyn ServerHost, player: PlayerRef, keys: &Keys, store: &
     match request.op {
         OP_FILL_BOX | OP_UNLOAD_BOX => {
             let held = host.living(player.entity()).and_then(|l| l.hand_item(host, Hand::Main));
-            let Some(mut stack) = held.filter(|s| s.item() == keys.boxed) else { return };
+            let mut stack = held.filter(|s| s.item() == keys.boxed)?;
             let mut boxed = BoxData::read(&stack);
-            let Some(id) = boxed.ammo.clone().filter(|_| !boxed.creative && !boxed.all_types) else { return };
+            let id = boxed.ammo.clone().filter(|_| !boxed.creative && !boxed.all_types)?;
             if request.op == OP_FILL_BOX {
                 let room = boxed.capacity(size(&id)).saturating_sub(boxed.count);
                 boxed.count += contents.extract(&id, room);
@@ -177,7 +224,7 @@ pub fn serve(host: &mut dyn ServerHost, player: PlayerRef, keys: &Keys, store: &
                 }
             }
             if contents == before {
-                return;
+                return None;
             }
             boxed.write(&mut stack);
             if let Some(living) = host.living(player.entity()) {
@@ -185,39 +232,39 @@ pub fn serve(host: &mut dyn ServerHost, player: PlayerRef, keys: &Keys, store: &
             }
         }
         OP_TAKE => {
-            let Ok(id) = ResourceId::parse(request.ammo) else { return };
+            let id = ResourceId::parse(request.ammo).ok()?;
             let got = contents.extract(&id, size(&id));
             if got == 0 {
-                return;
+                return None;
             }
-            let Some(mut rounds) = ItemStack::new(keys.ammo, got) else { return };
+            let mut rounds = ItemStack::new(keys.ammo, got)?;
             write_ammo_id_to_stack(Some(&*host as &dyn Host), &mut rounds, &id);
             if player.give_stack(host, rounds).is_err() {
-                return;
+                return None;
             }
         }
         OP_DEPOSIT => {
             let slots = player.inventory_slots(host).unwrap_or_default();
             // The client names the slot by its place in the inventory list.
-            let Some((slot, stack)) = slots.into_iter().nth(request.slot) else { return };
+            let (slot, stack) = slots.into_iter().nth(request.slot)?;
             if stack.item() != keys.ammo {
-                return;
+                return None;
             }
-            let Some(id) = read_ammo_id_from_stack(&stack).filter(|id| store.ammo_index.contains_key(id)) else {
-                return;
-            };
+            let id = read_ammo_id_from_stack(&stack).filter(|id| store.ammo_index.contains_key(id))?;
             let put = contents.insert(&id, stack.count(), &size, capacity);
             if put == 0 {
-                return;
+                return None;
             }
             let rest = stack.shrink(put);
             let _ = player.set_inventory_slot(host, slot, rest);
         }
-        _ => return,
+        _ => return None,
     }
     if contents != before {
         let _ = entity.merge_data(host, contents.data());
+        return Some(contents.to_sync_packet(pos));
     }
+    None
 }
 
 #[derive(Clone)]
@@ -228,7 +275,7 @@ impl BlockPart for StorageBlock {
     fn state_for_placement(&self, level: &dyn LevelHost, event: &mut StateForPlacementEvent<'_>) -> Option<Option<BlockState>> {
         let (tier, _) = parse(&level.state_string(event.state)?)?;
         // The front towards the placer.
-        let facing = (((event.context.yaw / 90.0).round() as i32) + 2).rem_euclid(4) as usize;
+        let facing = (((crate::workbench::placement_yaw(event.context) / 90.0).round() as i32) + 2).rem_euclid(4) as usize;
         level.block_state_id(&format!("{}[facing={}]", STORAGES[tier].0, FACINGS[facing])).map(Some)
     }
 }
@@ -249,5 +296,24 @@ mod tests {
         assert_eq!(Contents::read(&c.data()), c);
         assert_eq!(c.extract(&b, 99), 10);
         assert_eq!(c.0.len(), 1);
+    }
+
+    #[test]
+    fn sync_packet_roundtrip_and_screen_cache() {
+        let a = ResourceId::parse("tacz:762x39").unwrap();
+        let b = ResourceId::parse("tacz:9mm").unwrap();
+        let c = Contents(vec![(a, 120), (b, 45)]);
+        let pos = [12, 64, -8];
+        let pkt = c.to_sync_packet(pos);
+        assert_eq!(pkt.x, 12);
+        assert_eq!(pkt.y, 64);
+        assert_eq!(pkt.z, -8);
+        assert_eq!(Contents::from_sync_packet(&pkt), c);
+
+        crate::client_render::storage_screen::apply_synced_contents(pos, c.clone());
+        assert_eq!(crate::client_render::storage_screen::synced_contents(pos), Some(c));
+        assert_eq!(crate::client_render::storage_screen::synced_contents([0, 0, 0]), None);
+        crate::client_render::storage_screen::close();
+        assert_eq!(crate::client_render::storage_screen::synced_contents(pos), None);
     }
 }

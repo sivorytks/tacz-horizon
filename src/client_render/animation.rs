@@ -268,7 +268,8 @@ pub(crate) fn slerp_euler_zyx_deg(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] 
         q2 = [-q2[0], -q2[1], -q2[2], -q2[3]];
     }
     let dot = dot.clamp(0.0, 1.0);
-    let q = if dot > 0.9995 {
+    // Match `SLerp.java:37` / `ObjectAnimationRunner.java:423`: `1.0 - dot <= 1e-6`.
+    let q = if 1.0 - dot <= 1e-6 {
         let raw = [
             q1[0] + (q2[0] - q1[0]) * t,
             q1[1] + (q2[1] - q1[1]) * t,
@@ -350,7 +351,12 @@ fn sample_channel(ch: &AnimChannel, time_s: f32) -> [f32; 3] {
             let k1 = &kfs[idx];
             let k2 = &kfs[(idx + 1).min(last)];
             if k1.lerp_mode == KeyframeLerpMode::Step {
-                return k1.post;
+                // Match `Step.java:22-33`: switch to `k2.pre` at `alpha >= 1.0` when advancing.
+                return if alpha >= 1.0 && idx != last {
+                    k2.pre
+                } else {
+                    k1.post
+                };
             }
             let dt = (k2.time_s - k1.time_s).max(1e-6);
             let alpha = ((time_s - k1.time_s) / dt).clamp(0.0, 1.0);
@@ -375,6 +381,14 @@ pub(crate) struct BoneChannelSamples {
     pub scale: Option<[f32; 3]>,
 }
 
+pub(crate) fn sample_timeline_channels(tl: &BoneTimeline, time_s: f32) -> BoneChannelSamples {
+    BoneChannelSamples {
+        position: tl.position.as_ref().map(|c| sample_channel(c, time_s)),
+        rotation: tl.rotation.as_ref().map(|c| sample_channel(c, time_s)),
+        scale: tl.scale.as_ref().map(|c| sample_channel(c, time_s)),
+    }
+}
+
 pub(crate) fn sample_anim_bone_channels(
     anim: &BedrockAnimation,
     bone_name: &str,
@@ -383,11 +397,7 @@ pub(crate) fn sample_anim_bone_channels(
     let Some(tl) = anim.bones.get(bone_name) else {
         return BoneChannelSamples::default();
     };
-    BoneChannelSamples {
-        position: tl.position.as_ref().map(|c| sample_channel(c, time_s)),
-        rotation: tl.rotation.as_ref().map(|c| sample_channel(c, time_s)),
-        scale: tl.scale.as_ref().map(|c| sample_channel(c, time_s)),
-    }
+    sample_timeline_channels(tl, time_s)
 }
 
 pub(crate) fn sample_anim_bone(anim: &BedrockAnimation, bone_name: &str, time_s: f32) -> BoneTransform {
@@ -407,6 +417,9 @@ pub struct ObjectAnimationRunner {
     pub elapsed_s: f32,
     pub finished: bool,
     prev_pose: HashMap<String, BoneTransform>,
+    /// True when the interrupted clip had `AnimLoopMode::Once` (`PLAY_ONCE_STOP`):
+    /// matches `ObjectAnimationRunner.java:359` by skipping recovery on absent channels.
+    prev_skip_recover: bool,
     pub transition_elapsed_s: f32,
     pub transition_duration_s: f32,
     last_sound_check_s: f32,
@@ -419,6 +432,10 @@ impl ObjectAnimationRunner {
     pub fn play(&mut self, name: impl Into<String>, anim: BedrockAnimation, transition_s: f32) {
         let dur = transition_s.max(0.0);
         if self.current.is_some() && dur > 0.0 {
+            self.prev_skip_recover = self
+                .current
+                .as_ref()
+                .is_some_and(|c| c.loop_mode == AnimLoopMode::Once);
             let mut bone_names: HashSet<String> = self.prev_pose.keys().cloned().collect();
             if let Some(cur) = &self.current {
                 bone_names.extend(cur.bones.keys().cloned());
@@ -432,6 +449,7 @@ impl ObjectAnimationRunner {
             self.prev_pose = snapshot;
         } else {
             self.prev_pose.clear();
+            self.prev_skip_recover = false;
         }
 
         self.current_name = name.into();
@@ -454,6 +472,7 @@ impl ObjectAnimationRunner {
                 (self.transition_elapsed_s + dt_s.max(0.0)).min(self.transition_duration_s);
             if self.transition_elapsed_s >= self.transition_duration_s {
                 self.prev_pose.clear();
+                self.prev_skip_recover = false;
             }
         }
         let prev_t = self.last_sound_check_s;
@@ -501,6 +520,7 @@ impl ObjectAnimationRunner {
         if !self.prev_pose.is_empty()
             && self.transition_duration_s > 0.0
             && self.transition_elapsed_s < self.transition_duration_s
+            && !(self.prev_skip_recover && !cur.bones.contains_key(bone_name))
         {
             let alpha = ease_out_quartic(self.transition_elapsed_s / self.transition_duration_s);
             let prev_tf = self.prev_pose.get(bone_name).copied().unwrap_or_default();
@@ -672,5 +692,37 @@ mod tests {
         // Exact half-angle on simple single-axis rotation.
         let half = slerp_euler_zyx_deg([0.0, 0.0, 0.0], [0.0, 60.0, 0.0], 0.5);
         assert!((half[1] - 30.0).abs() < 1e-3, "expected 30 deg, got {half:?}");
+    }
+
+    #[test]
+    fn play_once_stop_skips_recover_on_absent_channels_matching_java() {
+        let src = r#"{
+            "format_version": "1.8.0",
+            "animations": {
+                "once_clip": {
+                    "animation_length": 1.0,
+                    "bones": {
+                        "bolt": { "position": [0, 0, 10] }
+                    }
+                },
+                "loop_clip": {
+                    "loop": true,
+                    "animation_length": 1.0,
+                    "bones": {
+                        "magazine": { "position": [0, -2, 0] }
+                    }
+                }
+            }
+        }"#;
+        let file = parse_bedrock_animations(src).unwrap();
+        let mut runner = ObjectAnimationRunner::default();
+        runner.play("once_clip", file.animations["once_clip"].clone(), 0.0);
+        runner.play("loop_clip", file.animations["loop_clip"].clone(), 0.2);
+        runner.advance(0.05);
+        // `bolt` is absent from `loop_clip` and previous clip was PLAY_ONCE_STOP -> no recover blend.
+        assert_eq!(runner.sample_bone("bolt").position, [0.0, 0.0, 0.0]);
+        // `magazine` IS in `loop_clip` -> still cross-fades cleanly.
+        let mag_y = runner.sample_bone("magazine").position[1];
+        assert!(mag_y < 0.0 && mag_y > -2.0, "expected cross-fade, got {mag_y}");
     }
 }

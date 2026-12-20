@@ -186,7 +186,6 @@ struct Particle {
     life: f32,
     rot: f32,
     rot_rate: f32,
-    random: [f64; 4],
     vars: HashMap<String, f64>,
 }
 
@@ -306,7 +305,6 @@ impl ParticleSystem {
                 life,
                 rot,
                 rot_rate,
-                random,
                 vars: vars.clone(),
             });
         }

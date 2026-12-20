@@ -15,6 +15,8 @@ pub const SHOOT_ALPHA_BASE_MAX_MS: i64 = 300;
 pub const DEFAULT_TICK_MS: i64 = 50;
 /// Small tolerance subtracted from draw cooldown matching TaCZ (`- 5` ms).
 pub const DRAW_COOLDOWN_TOLERANCE_MS: i64 = 5;
+/// Minimum shoot cooldown clamp matching TaCZ `LivingEntityShoot.getShootCoolDown` (`Math.max(..., 5L)`).
+pub const MIN_SHOOT_COOLDOWN_MS: i64 = 5;
 
 /// Outcome of a `try_shoot` attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,14 +105,35 @@ pub fn burst_bpm_interval_ms(gun_data: &GunData, fallback_rpm: u32) -> i64 {
     rpm_to_interval_ms(bpm)
 }
 
-/// Computes the minimum cooldown between burst cycles in milliseconds.
+/// Computes the minimum cooldown between burst cycles in milliseconds (`>= 5 ms` per TaCZ 1.2.0).
 #[inline]
 pub fn burst_min_interval_ms(gun_data: &GunData, fallback_rpm: u32) -> i64 {
     gun_data
         .burst_data
         .filter(|b| b.min_interval > 0.0)
-        .map(|b| (b.min_interval * 1000.0).round() as i64)
+        .map(|b| ((b.min_interval * 1000.0).round() as i64).max(MIN_SHOOT_COOLDOWN_MS))
         .unwrap_or_else(|| rpm_to_interval_ms(fallback_rpm))
+}
+
+/// Computes remaining shoot cooldown in milliseconds matching TaCZ `LivingEntityShoot.getShootCoolDown`.
+#[inline]
+pub fn get_shoot_cooldown_ms(
+    now_ms: i64,
+    gun_data: &GunData,
+    rpm: u32,
+    fire_mode: FireMode,
+    state: &ShooterState,
+) -> i64 {
+    if state.shoot_timestamp < 0 {
+        return 0;
+    }
+    let interval_ms = match fire_mode {
+        FireMode::Unknown => return 0,
+        FireMode::Auto | FireMode::Semi => rpm_to_interval_ms(rpm.max(1)),
+        FireMode::Burst => burst_min_interval_ms(gun_data, rpm.max(1)),
+    }
+    .max(MIN_SHOOT_COOLDOWN_MS);
+    (interval_ms - (now_ms - state.shoot_timestamp).max(0)).max(0)
 }
 
 /// Validates the TaCZ network timestamp window:
@@ -307,6 +330,70 @@ pub fn tick_burst(
     }
 
     Some(ShootResult::Success)
+}
+
+/// Advances delayed-trigger / hammer-charge state by one server tick (TaCZ `ChargingData`).
+///
+/// Returns `true` when the firearm should fire a shot this tick.
+pub fn tick_charging(
+    trigger_held: bool,
+    on_cooldown: bool,
+    gun_data: &GunData,
+    mode: FireMode,
+    state: &mut ShooterState,
+) -> bool {
+    use crate::gunpack::gun_data::ChargingMode;
+    let Some(cfg) = gun_data.charging_for(mode) else {
+        state.charge_progress = 0.0;
+        return false;
+    };
+    let max_c = cfg.max_charge.max(0.0);
+    if max_c <= 0.0 {
+        state.charge_progress = 0.0;
+        return trigger_held;
+    }
+    let inc = cfg.increase_per_tick.max(0.0);
+    let dec = cfg.decrease_per_tick.max(0.0);
+    let can_charge = !on_cooldown || cfg.charge_during_cooldown;
+
+    match cfg.mode {
+        ChargingMode::Auto => {
+            if trigger_held && can_charge {
+                state.charge_progress = (state.charge_progress + inc).min(max_c);
+                if state.charge_progress + 1e-6 >= max_c {
+                    state.charge_progress = (state.charge_progress - cfg.decrease_on_fire).max(0.0);
+                    return true;
+                }
+            } else {
+                state.charge_progress = (state.charge_progress - dec).max(0.0);
+            }
+            false
+        }
+        ChargingMode::Hold => {
+            if trigger_held && can_charge {
+                state.charge_progress = (state.charge_progress + inc).min(max_c);
+                false
+            } else if state.charge_progress + 1e-6 >= cfg.fire_threshold.max(0.0) {
+                state.charge_progress = (state.charge_progress - cfg.decrease_on_fire).max(0.0);
+                true
+            } else {
+                state.charge_progress = (state.charge_progress - dec).max(0.0);
+                false
+            }
+        }
+        ChargingMode::Delay => {
+            if (trigger_held || state.charge_progress > 0.0) && can_charge {
+                state.charge_progress = (state.charge_progress + inc).min(max_c);
+                if state.charge_progress + 1e-6 >= max_c {
+                    state.charge_progress = 0.0;
+                    return true;
+                }
+            } else if !trigger_held && state.charge_progress <= 0.0 {
+                state.charge_progress = 0.0;
+            }
+            false
+        }
+    }
 }
 
 /// Cycles the firearm's [`FireMode`] to the next mode declared in `gun_data.fire_mode`.
@@ -623,5 +710,119 @@ mod tests {
             try_fire_select(1_300, &gun, &mut item, &state),
             FireSelectResult::Blocked
         );
+    }
+
+    #[test]
+    fn charging_modes_auto_hold_and_delay() {
+        let (auto_gun, _, _) = make_gun(
+            r#"{
+                "ammo": "tacz:500mag",
+                "ammo_amount": 5,
+                "bolt": "open_bolt",
+                "rpm": 120,
+                "bullet": { "damage": 20.0, "speed": 200 },
+                "fire_mode": ["semi"],
+                "charging": {
+                    "semi": {
+                        "type": "auto",
+                        "increase_per_tick": 0.1,
+                        "decrease_per_tick": 0.1,
+                        "decrease_on_fire": 0.5,
+                        "max_charge": 0.5,
+                        "fire_threshold": 0.5,
+                        "charge_during_cooldown": false
+                    }
+                }
+            }"#,
+        );
+        let mut st = ShooterState::default();
+        for _ in 0..4 {
+            assert!(!tick_charging(true, false, &auto_gun, FireMode::Semi, &mut st));
+        }
+        assert!(tick_charging(true, false, &auto_gun, FireMode::Semi, &mut st));
+        assert!((st.charge_progress - 0.0).abs() < 1e-5);
+
+        let (hold_gun, _, _) = make_gun(
+            r#"{
+                "ammo": "tacz:357mag",
+                "ammo_amount": 6,
+                "bolt": "open_bolt",
+                "rpm": 200,
+                "bullet": { "damage": 12.0, "speed": 200 },
+                "fire_mode": ["semi"],
+                "charging": {
+                    "semi": {
+                        "type": "hold",
+                        "increase_per_tick": 0.25,
+                        "decrease_per_tick": 0.1,
+                        "decrease_on_fire": 0.5,
+                        "max_charge": 0.5,
+                        "fire_threshold": 0.5,
+                        "charge_during_cooldown": false
+                    }
+                }
+            }"#,
+        );
+        st = ShooterState::default();
+        assert!(!tick_charging(true, false, &hold_gun, FireMode::Semi, &mut st));
+        assert!(!tick_charging(true, false, &hold_gun, FireMode::Semi, &mut st));
+        assert!(tick_charging(false, false, &hold_gun, FireMode::Semi, &mut st));
+
+        let (delay_gun, _, _) = make_gun(
+            r#"{
+                "ammo": "tacz:22wmr",
+                "ammo_amount": 8,
+                "bolt": "open_bolt",
+                "rpm": 200,
+                "bullet": { "damage": 8.0, "speed": 200 },
+                "fire_mode": ["semi"],
+                "charging": {
+                    "semi": {
+                        "type": "delay",
+                        "increase_per_tick": 0.1,
+                        "decrease_per_tick": 0.1,
+                        "decrease_on_fire": 0.2,
+                        "max_charge": 0.2,
+                        "fire_threshold": 0.2,
+                        "charge_during_cooldown": false
+                    }
+                }
+            }"#,
+        );
+        st = ShooterState::default();
+        assert!(!tick_charging(true, false, &delay_gun, FireMode::Semi, &mut st));
+        assert!(tick_charging(false, false, &delay_gun, FireMode::Semi, &mut st));
+        assert!((st.charge_progress - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn shoot_cooldown_clamps_minimum_5ms_and_alpha_window() {
+        let (gun, _, _) = make_gun(
+            r#"{
+                "ammo": "tacz:9mm",
+                "ammo_amount": 30,
+                "bolt": "open_bolt",
+                "rpm": 1200,
+                "bullet": { "damage": 5.0, "speed": 150 },
+                "fire_mode": ["burst"],
+                "burst_data": { "count": 3, "bpm": 1200, "min_interval": 0.001 }
+            }"#,
+        );
+        // TaCZ 1.2.0 `LivingEntityShoot.lambda$getShootCoolDown$0`: Math.max(interval, 5L).
+        assert_eq!(burst_min_interval_ms(&gun, 1200), 5);
+        assert_eq!(rpm_to_interval_ms(1200), 50);
+
+        let mut st = ShooterState::default();
+        st.shoot_timestamp = 1_000;
+        assert_eq!(get_shoot_cooldown_ms(1_002, &gun, 1200, FireMode::Burst, &st), 3);
+        assert_eq!(get_shoot_cooldown_ms(1_005, &gun, 1200, FireMode::Burst, &st), 0);
+        assert_eq!(get_shoot_cooldown_ms(1_020, &gun, 1200, FireMode::Auto, &st), 30);
+        assert_eq!(get_shoot_cooldown_ms(1_050, &gun, 1200, FireMode::Auto, &st), 0);
+
+        // Alpha window: [-300, 300 + 2 * tick_ms]
+        assert!(validate_shoot_alpha(1_000, 0, 1_300, 50)); // -300
+        assert!(!validate_shoot_alpha(1_000, 0, 1_301, 50)); // -301
+        assert!(validate_shoot_alpha(1_400, 0, 1_000, 50)); // +400 (300 + 2*50)
+        assert!(!validate_shoot_alpha(1_401, 0, 1_000, 50)); // +401
     }
 }

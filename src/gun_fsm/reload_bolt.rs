@@ -2,7 +2,7 @@
 //! and manual bolt cycling (`Bolt`) state transitions.
 
 use crate::gun_fsm::item_state::GunItemState;
-use crate::gun_fsm::shoot::get_draw_cooldown_ms;
+use crate::gun_fsm::shoot::{get_draw_cooldown_ms, get_shoot_cooldown_ms};
 use crate::gun_fsm::shooter_state::{ReloadState, ShooterState};
 use crate::gunpack::gun_data::{BoltType, GunData};
 use crate::gunpack::item_data::AttachmentType;
@@ -112,7 +112,10 @@ pub fn try_reload(
     if state.reload_state.is_reloading() {
         return ReloadStartResult::AlreadyReloading;
     }
-    if state.is_bolting || get_draw_cooldown_ms(now_ms, gun_data, state) > 0 {
+    if state.is_bolting
+        || get_draw_cooldown_ms(now_ms, gun_data, state) > 0
+        || get_shoot_cooldown_ms(now_ms, gun_data, gun_data.rpm.max(1), item.fire_mode, state) > 0
+    {
         return ReloadStartResult::Blocked;
     }
     if is_magazine_full(gun_data, item, max_ammo) {
@@ -135,8 +138,11 @@ pub fn try_reload(
     } else {
         ReloadState::TacticalReloadFeeding
     };
-    state.is_aiming = false;
-    state.aiming_progress = 0.0;
+    // Match `LivingEntityReload.java:65-67`: only exit ADS if gun requests it.
+    if gun_data.force_aim_exit_on_reload {
+        state.is_aiming = false;
+        state.aiming_progress = 0.0;
+    }
     state.burst_remaining = 0;
     state.burst_next_shot_ms = -1;
 
@@ -260,8 +266,11 @@ pub fn try_bolt(
 
     state.is_bolting = true;
     state.bolt_timestamp = now_ms;
-    state.is_aiming = false;
-    state.aiming_progress = 0.0;
+    // Match `LivingEntityBolt.java:48-50`: only exit ADS if gun requests it.
+    if gun_data.force_aim_exit_on_bolt {
+        state.is_aiming = false;
+        state.aiming_progress = 0.0;
+    }
     BoltStartResult::Started
 }
 
@@ -425,7 +434,18 @@ mod tests {
 
         assert_eq!(try_bolt(1_000, &gun, &item, &mut state), BoltStartResult::Started);
         assert!(state.is_bolting);
-        assert!(!state.is_aiming);
+        // Default `force_aim_exit_on_bolt = false` keeps the shooter scoped (`LivingEntityBolt.java:48`).
+        assert!(state.is_aiming);
+
+        let mut forced_gun = gun.clone();
+        forced_gun.force_aim_exit_on_bolt = true;
+        let mut forced_state = ShooterState::default();
+        forced_state.is_aiming = true;
+        assert_eq!(
+            try_bolt(1_000, &forced_gun, &item, &mut forced_state),
+            BoltStartResult::Started
+        );
+        assert!(!forced_state.is_aiming);
 
         // Before feed (400ms < 450ms) -> not yet chambered.
         assert_eq!(
@@ -450,5 +470,42 @@ mod tests {
             BoltTickEvent::Finished
         );
         assert!(!state.is_bolting);
+    }
+
+    #[test]
+    fn reload_blocked_during_shoot_cooldown() {
+        let gun: GunData = from_jsonc_str(
+            r#"{
+                "ammo": "tacz:556x45",
+                "ammo_amount": 30,
+                "bolt": "closed_bolt",
+                "rpm": 600,
+                "bullet": { "damage": 8.0, "speed": 200 },
+                "reload": {
+                    "feed": { "empty": 1.2, "tactical": 0.9 },
+                    "cooldown": { "empty": 1.5, "tactical": 1.2 }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut item = GunItemState::new_for_gun(ResourceId::parse("tacz:m4a1").unwrap(), &gun);
+        item.ammo_count = 10;
+        item.has_bullet_in_barrel = true;
+
+        let mut state = ShooterState::default();
+        state.shoot_timestamp = 1_000; // rpm 600 -> 100ms shoot cooldown
+
+        // Matches `LivingEntityReload.lambda$reload$0`: blocked while getShootCoolDown() > 0.
+        assert_eq!(
+            try_reload(1_050, 30, 30, &gun, &item, &mut state),
+            ReloadStartResult::Blocked
+        );
+        assert!(!state.reload_state.is_reloading());
+
+        // Allowed once shoot cooldown expires at 1_100ms.
+        assert_eq!(
+            try_reload(1_100, 30, 30, &gun, &item, &mut state),
+            ReloadStartResult::StartedTactical
+        );
     }
 }

@@ -11,7 +11,10 @@ use mod_api::{
 
 use super::gui_preview::{self, Preview};
 use crate::client_render::ClientRenderState;
-use crate::client_render::slot_icon::{SlotKind, dynamic_slot_sprite_id, ensure_slot_uploaded, slot_texture_for};
+use crate::client_render::slot_icon::{
+    SlotKind, ensure_atlas_sprites_indexed, ensure_slot_uploaded, resolve_slot_sprite,
+    slot_texture_for,
+};
 use crate::gun_fsm::attachment_cache::AttachmentCacheProperty;
 use crate::gun_fsm::item_state::{
     GunItemState, read_attachment_id_from_stack, write_ammo_id_to_stack, write_attachment_id_to_stack,
@@ -23,9 +26,13 @@ use crate::gunpack::item_data::AttachmentType;
 use crate::gunpack::jsonc::from_jsonc_str;
 use crate::gunpack::recipes::{GunSmithTableRecipe, IngredientSpec};
 use crate::gunpack::store::GunPackStore;
+use crate::network::packets::{ClientMessagePlayerFireSelect, ID_C2S_FIRE_SELECT};
 use crate::network::sync_packets::{
-    ClientMessageCraft, ClientMessageRefitGun, ClientMessageUnloadAttachment, ID_C2S_CRAFT,
-    ID_C2S_REFIT_GUN, ID_C2S_UNLOAD_ATTACHMENT,
+    ClientMessageCraft, ClientMessageInstallVirtualAttachment, ClientMessageLaserColor,
+    ClientMessageRefitGun, ClientMessageSetAttachmentVariant, ClientMessageSetSlotAdapter,
+    ClientMessageUnloadAttachment, ID_C2S_CRAFT, ID_C2S_INSTALL_VIRTUAL_ATTACHMENT,
+    ID_C2S_LASER_COLOR, ID_C2S_REFIT_GUN, ID_C2S_SET_ATTACHMENT_VARIANT,
+    ID_C2S_SET_SLOT_ADAPTER, ID_C2S_UNLOAD_ATTACHMENT, LaserColorEntry,
 };
 use crate::workshop::{ATTACHMENT_TYPES, fits, ingredient_matches, representative_item};
 
@@ -103,6 +110,55 @@ static STATE: Mutex<State> = Mutex::new(State {
 
 /// TaCZ's `REFIT_SCREEN_TRANSFORM_TIMES`.
 const TRANSFORM_MS: f32 = 250.0;
+/// Converts `(r, g, b)` (`0..=255`) into `(h, s, v)` in `[0.0, 1.0]`, matching
+/// `java.awt.Color.RGBtoHSB` (`HSVSliderGroup.java:28`).
+pub fn rgb_to_hsv(rgb: u32) -> (f32, f32, f32) {
+    let r = ((rgb >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
+    let b = (rgb & 0xFF) as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let s = if max <= 1e-6 { 0.0 } else { delta / max };
+    let h = if delta <= 1e-6 {
+        0.0
+    } else if (max - r).abs() < 1e-6 {
+        ((g - b) / delta).rem_euclid(6.0) / 6.0
+    } else if (max - g).abs() < 1e-6 {
+        ((b - r) / delta + 2.0) / 6.0
+    } else {
+        ((r - g) / delta + 4.0) / 6.0
+    };
+    (h.clamp(0.0, 1.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+}
+
+/// Converts `(h, s, v)` in `[0.0, 1.0]` into `0xRRGGBB`, matching
+/// `java.awt.Color.HSBtoRGB` (`HSVSliderGroup.java:44`).
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> u32 {
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    if s <= 1e-6 {
+        let c = (v * 255.0 + 0.5) as u32;
+        return (c << 16) | (c << 8) | c;
+    }
+    let sector = (h.rem_euclid(1.0)) * 6.0;
+    let f = sector.fract();
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    let (r, g, b) = match sector.floor() as u32 % 6 {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    (((r * 255.0 + 0.5) as u32) << 16)
+        | (((g * 255.0 + 0.5) as u32) << 8)
+        | ((b * 255.0 + 0.5) as u32)
+}
+
 const SLOT: f32 = 18.0;
 const PER_PAGE: usize = 8;
 
@@ -118,7 +174,11 @@ pub struct RefitCamera {
 pub fn refit_camera(open: bool, now_ms: i64) -> Option<RefitCamera> {
     let mut s = STATE.lock().ok()?;
     let open = open && s.screen == Screen::Refit;
-    let step = (now_ms - s.ticked_ms).clamp(0, 100) as f32 / TRANSFORM_MS;
+    let step = if s.ticked_ms == 0 {
+        0.0
+    } else {
+        (now_ms - s.ticked_ms).clamp(0, 100) as f32 / TRANSFORM_MS
+    };
     s.ticked_ms = now_ms;
     s.opening = (s.opening + if open { step } else { -step }).clamp(0.0, 1.0);
     let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
@@ -139,19 +199,35 @@ const TEXTURES: [(&str, &str); 6] = [
     ("unload", "refit_unload"),
 ];
 
-fn ui_sprite(name: &str) -> String {
+fn ui_sprite(cr: &ClientRenderState, name: &str) -> String {
+    if let Some((_, file)) = TEXTURES.iter().find(|(n, _)| *n == name)
+        && let Some((atlas_sprite, _, _)) = cr.ui_atlas_sprite(&format!("gui/{file}"))
+    {
+        return atlas_sprite.to_owned();
+    }
     format!("tacz:ui/{name}")
 }
 
-/// The original's GUI pictures, when the player's gunpack folder has them.
+/// Uploads the original's GUI pictures into dynamic memory only when missing from the static
+/// `tacz:ui` atlas (falls back to bundled mod `ClientResources` if absent from the gunpack).
 fn upload_textures(host: &mut dyn ClientHost, cr: &mut ClientRenderState) {
     for (name, file) in TEXTURES {
-        let sprite = ui_sprite(name);
+        if cr.ui_atlas_sprite(&format!("gui/{file}")).is_some() {
+            continue;
+        }
+        let sprite = format!("tacz:ui/{name}");
         if cr.uploaded_hud_textures.contains(&sprite) {
             continue;
         }
-        let Ok(id) = ResourceId::parse(&format!("tacz:gui/{file}")) else { continue };
-        let Some(tex) = cr.assets.get_texture(&id).cloned() else { continue };
+        let tex = ResourceId::parse(&format!("tacz:gui/{file}"))
+            .ok()
+            .and_then(|id| cr.assets.get_texture(&id).cloned())
+            .or_else(|| {
+                let ident = mod_api::Identifier::parse(&format!("tacz:textures/gui/{file}.png")).ok()?;
+                let bytes = host.resource(mod_api::PackType::ClientResources, &ident)?;
+                crate::client_render::display_data::DecodedTexture::decode_png(&bytes).ok()
+            });
+        let Some(tex) = tex else { continue };
         let Ok(ident) = mod_api::Identifier::parse(&sprite) else { continue };
         match host.create_dynamic_texture(&ident, tex.width, tex.height, &tex.rgba) {
             Ok(()) | Err(mod_api::DynamicTextureError::NameTaken) => {
@@ -167,16 +243,61 @@ fn upload_textures(host: &mut dyn ClientHost, cr: &mut ClientRenderState) {
     }
 }
 
-/// The files at `rel` in every gunpack folder, parsed.
+/// Reads `rel` from any unpacked, `custom/`, raw root, or `.zip` gunpack and parses JSONC.
 fn pack_json(tacz_dir: &Path, rel: &str) -> Option<serde_json::Value> {
-    std::fs::read_dir(tacz_dir).ok()?.flatten().find_map(|pack| {
-        let text = std::fs::read_to_string(pack.path().join(rel)).ok()?;
-        from_jsonc_str(&text).ok()
-    })
+    let bytes = crate::gunpack::loader::read_pack_resource(tacz_dir, rel)?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    from_jsonc_str(text).ok()
 }
 
 fn text_of(v: &serde_json::Value, key: &str) -> String {
     v.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_owned()
+}
+
+fn extract_snbt_id(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}:");
+    let idx = raw.find(&needle)?;
+    let rest = raw[idx + needle.len()..].trim_start();
+    let quote = rest.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let after = &rest[quote.len_utf8()..];
+    let end = after.find(quote)?;
+    Some(after[..end].to_owned())
+}
+
+fn parse_tab_icon(icon: &serde_json::Value) -> (String, String) {
+    let keys = ["GunId", "AmmoId", "AttachmentId"];
+    if let Some(nbt) = icon.get("nbt") {
+        for k in keys {
+            if let Some(id) = nbt.get(k).and_then(|v| v.as_str()) {
+                return (k.to_owned(), id.to_owned());
+            }
+        }
+    }
+    if let Some(custom) = icon
+        .get("components")
+        .and_then(|c| c.get("minecraft:custom_data"))
+    {
+        if let Some(obj) = custom.as_object() {
+            for k in keys {
+                if let Some(id) = obj.get(k).and_then(|v| v.as_str()) {
+                    return (k.to_owned(), id.to_owned());
+                }
+            }
+        } else if let Some(raw) = custom.as_str() {
+            for k in keys {
+                if let Some(id) = extract_snbt_id(raw, k) {
+                    return (k.to_owned(), id);
+                }
+            }
+        }
+    }
+    let fallback = icon
+        .get("item")
+        .or_else(|| icon.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    (String::new(), fallback)
 }
 
 fn read_tabs(tacz_dir: &Path, block: &str) -> Vec<Tab> {
@@ -188,12 +309,7 @@ fn read_tabs(tacz_dir: &Path, block: &str) -> Vec<Tab> {
     tabs.iter()
         .map(|t| {
             let icon = t.get("icon").cloned().unwrap_or_default();
-            let nbt = icon.get("nbt").cloned().unwrap_or_default();
-            let icon = ["GunId", "AmmoId", "AttachmentId"]
-                .iter()
-                .find_map(|k| nbt.get(*k).and_then(|v| v.as_str()).map(|id| (k.to_string(), id.to_owned())))
-                .unwrap_or_else(|| (String::new(), text_of(&icon, "item")));
-            Tab { id: text_of(t, "id"), name_key: text_of(t, "name"), icon }
+            Tab { id: text_of(t, "id"), name_key: text_of(t, "name"), icon: parse_tab_icon(&icon) }
         })
         .collect()
 }
@@ -223,7 +339,8 @@ pub fn open(
 ) {
     let tacz_dir = host.instance_dir().join("tacz");
     cr.ensure_assets_loaded(&tacz_dir);
-    // Only a mutable host can upload textures, so do it before the screen needs them.
+    ensure_atlas_sprites_indexed(host, store, cr);
+    // Only a mutable host can upload fallback textures, so do it before the screen needs them.
     upload_textures(host, cr);
     let mut upload = |kind, key, write: &dyn Fn(&mut ItemStack)| {
         if let Some(mut stack) = ItemStack::new(key, 1) {
@@ -260,6 +377,12 @@ pub fn open(
         s.slot = None;
         s.old_slot = None;
         s.page = 0;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        s.ticked_ms = now;
+        s.changed_ms = now;
     }
     crate::client_render::storage_screen::close();
     let _ = host.mod_screen_open(crate::MOD_ID);
@@ -377,7 +500,12 @@ enum Action {
     Filter,
     Slot(Option<AttachmentType>),
     Install(AttachmentType, i32),
+    InstallVirtual(AttachmentType, ResourceId),
+    SetVariant(AttachmentType, String),
+    SetAdapter(AttachmentType, String),
+    CycleFireMode,
     Remove(AttachmentType),
+    LaserColor(AttachmentType, u32),
     Stats,
 }
 
@@ -388,6 +516,8 @@ enum Look {
     Flat(String),
     /// A square of `refit_slot`, with an item picture or one of the slot glyphs.
     Slot { icon: Icon, glyph: Option<f32>, selected: bool },
+    /// Laser color preset swatch (`0xRRGGBB`, active).
+    Color(u32, bool),
     TypeTab { icon: Icon, selected: bool },
     Result { icon: Icon, name: String, selected: bool },
 }
@@ -412,11 +542,8 @@ fn widget(rect: [f32; 4], look: Look, action: Action) -> Widget {
 
 fn slot_icon_of(cr: &ClientRenderState, store: &GunPackStore, kind: SlotKind, stack: &ItemStack) -> Icon {
     slot_texture_for(kind, stack, store, cr)
-        .map(|t| dynamic_slot_sprite_id(&t))
-        .and_then(|sprite| {
-            let &(w, h) = cr.hud_texture_dims.get(&sprite)?;
-            Some(Icon::Sprite(sprite, w as f32, h as f32))
-        })
+        .and_then(|t| resolve_slot_sprite(cr, &t))
+        .map(|(sprite, w, h)| Icon::Sprite(sprite, w as f32, h as f32))
         .unwrap_or(Icon::None)
 }
 
@@ -563,29 +690,118 @@ fn refit_widgets(
             );
             unload.tip = Some(tr(host, "tooltip.tacz.refit.unload"));
             out.push(unload);
+            if kind == AttachmentType::Scope {
+                let current_adapter = installed
+                    .and_then(|a| a.adapter_id.as_deref())
+                    .unwrap_or("");
+                let row_y = 10.0 + SLOT + 14.0;
+                for (ai, (adapter_id, label, _)) in
+                    super::mounted::SCOPE_SLOT_ADAPTERS.iter().enumerate()
+                {
+                    let active = current_adapter == *adapter_id;
+                    let text = if active {
+                        format!("> {label}")
+                    } else {
+                        (*label).to_owned()
+                    };
+                    let mut btn = widget(
+                        [(x - 54.0).max(8.0), row_y + (ai as f32) * 11.0, 68.0, 10.0],
+                        Look::Flat(text),
+                        Action::SetAdapter(kind, (*adapter_id).to_owned()),
+                    );
+                    btn.tip = Some(format!("Adapter: {label}"));
+                    out.push(btn);
+                }
+            }
+            if let Some(inst) = installed {
+                let next_var = if inst.display_id.is_some() {
+                    String::new()
+                } else {
+                    store
+                        .attachments_index
+                        .get(&inst.attachment_id)
+                        .map(|idx| idx.display.to_string())
+                        .unwrap_or_default()
+                };
+                if !next_var.is_empty() || inst.display_id.is_some() {
+                    let vlabel = if inst.display_id.is_some() { "Reset" } else { "Var" };
+                    let mut vbtn = widget(
+                        [x + 15.0, 10.0 + SLOT + 2.0, 22.0, 8.0],
+                        Look::Flat(vlabel.to_owned()),
+                        Action::SetVariant(kind, next_var),
+                    );
+                    vbtn.tip = Some("Toggle attachment variant".to_owned());
+                    out.push(vbtn);
+                }
+            }
+            if kind == AttachmentType::Laser {
+                const LASER_SWATCHES: [u32; 8] = [
+                    0xFF2222, 0xFF8800, 0xFFEE22, 0x22FF44, 0x00FFFF, 0x2288FF, 0xFF22FF, 0xFFFFFF,
+                ];
+                let current_rgb = installed.and_then(|a| a.laser_color).map(|c| c & 0xFF_FFFF);
+                let row_y = 10.0 + SLOT + 14.0;
+                for (ci, rgb) in LASER_SWATCHES.iter().copied().enumerate() {
+                    let sx = (x - 42.0 + (ci as f32) * 11.0).max(8.0);
+                    let mut sw = widget(
+                        [sx, row_y, 9.0, 9.0],
+                        Look::Color(rgb, current_rgb == Some(rgb)),
+                        Action::LaserColor(kind, rgb),
+                    );
+                    sw.tip = Some(format!("#{rgb:06X}"));
+                    out.push(sw);
+                }
+            }
         }
         x -= SLOT;
     }
     if let Some(kind) = state.slot {
-        let entries: Vec<(i32, ResourceId)> = inventory(host)
-            .into_iter()
-            .enumerate()
-            .filter(|(_, s)| s.item() == keys.attachment)
-            .filter_map(|(nth, s)| Some((nth as i32, read_attachment_id_from_stack(&s)?)))
-            .filter(|(_, id)| fits(store, &item.gun_id, id, kind))
-            .collect();
+        enum RefitEntry {
+            Virtual(ResourceId),
+            Inventory(i32, ResourceId),
+        }
+        let mut entries: Vec<RefitEntry> = Vec::new();
+        if let Some(entry) = store
+            .get_gun_data(&item.gun_id)
+            .and_then(|gd| gd.builtin_attachments.get(&kind))
+        {
+            for id in entry.all_ids() {
+                entries.push(RefitEntry::Virtual(id.clone()));
+            }
+        }
+        for (nth, s) in inventory(host).into_iter().enumerate() {
+            if s.item() == keys.attachment
+                && let Some(id) = read_attachment_id_from_stack(&s)
+                && fits(store, &item.gun_id, &id, kind)
+            {
+                entries.push(RefitEntry::Inventory(nth as i32, id));
+            }
+        }
         let pages = entries.len().div_ceil(PER_PAGE).max(1);
         let page = state.page.min(pages - 1);
         let x = size[0] - 30.0;
-        for (i, (nth, id)) in entries.into_iter().skip(page * PER_PAGE).take(PER_PAGE).enumerate() {
-            let (icon, name) = content(host, store, keys, cr, "attachment", &id);
-            let mut w = widget(
-                [x, 50.0 + SLOT * i as f32, SLOT, SLOT],
-                Look::Slot { icon, glyph: None, selected: false },
-                Action::Install(kind, nth),
-            );
-            w.tip = Some(name);
-            out.push(w);
+        for (i, entry) in entries.into_iter().skip(page * PER_PAGE).take(PER_PAGE).enumerate() {
+            match entry {
+                RefitEntry::Virtual(id) => {
+                    let (icon, name) = content(host, store, keys, cr, "attachment", &id);
+                    let mut w = widget(
+                        [x, 50.0 + SLOT * i as f32, SLOT, SLOT],
+                        Look::Slot { icon, glyph: None, selected: false },
+                        Action::InstallVirtual(kind, id),
+                    );
+                    w.tip = Some(format!("{name} (Built-in)"));
+                    out.push(w);
+                }
+                RefitEntry::Inventory(nth, id) => {
+                    let (icon, name) = content(host, store, keys, cr, "attachment", &id);
+                    let mut w = widget(
+                        [x, 50.0 + SLOT * i as f32, SLOT, SLOT],
+                        Look::Slot { icon, glyph: None, selected: false },
+                        Action::Install(kind, nth),
+                    );
+                    w.tip = Some(name);
+                    out.push(w);
+                }
+            }
         }
         let turn = |y: f32, v: f32, by: i32| {
             widget(
@@ -602,6 +818,13 @@ fn refit_widgets(
         }
     }
     let toggle = if state.show_stats {
+        let mut fm = widget(
+            [11.0, 11.0, 288.0, 12.0],
+            Look::Flat(String::new()),
+            Action::CycleFireMode,
+        );
+        fm.tip = Some("Click to switch fire mode".to_owned());
+        out.push(fm);
         widget(
             [11.0, 26.0 + 10.0 * stat_rows() as f32, 288.0, 12.0],
             Look::Flat(tr(host, "gui.tacz.gun_refit.property_diagrams.hide")),
@@ -635,12 +858,25 @@ fn draw_icon(draw: &mut dyn DrawContext, icon: &Icon, at: [f32; 2]) {
     }
 }
 
-fn blit(draw: &mut dyn DrawContext, sheet: &str, src: [f32; 4], dst: [f32; 4]) -> bool {
-    draw.sprite(&ui_sprite(sheet), src, dst, None)
+fn blit(
+    draw: &mut dyn DrawContext,
+    cr: &ClientRenderState,
+    sheet: &str,
+    src: [f32; 4],
+    dst: [f32; 4],
+) -> bool {
+    draw.sprite(&ui_sprite(cr, sheet), src, dst, None)
 }
 
 /// One button; flat colours stand in when the original picture is not there.
-fn draw_widget(host: &dyn ClientHost, draw: &mut dyn DrawContext, w: &Widget, hover: bool, now_ms: i64) {
+fn draw_widget(
+    host: &dyn ClientHost,
+    draw: &mut dyn DrawContext,
+    cr: &ClientRenderState,
+    w: &Widget,
+    hover: bool,
+    now_ms: i64,
+) {
     let [x, y, width, height] = w.rect;
     let flat = |draw: &mut dyn DrawContext, lit: bool| draw.fill(w.rect, if lit { 0xFF00_CDCD } else { 0xFF3F_3F3F });
     match &w.look {
@@ -652,7 +888,7 @@ fn draw_widget(host: &dyn ClientHost, draw: &mut dyn DrawContext, w: &Widget, ho
             } else {
                 ([u, v, src[0], src[1]], w.rect)
             };
-            if !blit(draw, sheet, from, to) {
+            if !blit(draw, cr, sheet, from, to) {
                 flat(draw, hover);
             }
             if !label.is_empty() {
@@ -670,19 +906,24 @@ fn draw_widget(host: &dyn ClientHost, draw: &mut dyn DrawContext, w: &Widget, ho
             let tw = draw.text_width(label);
             draw.text(label, [(x + (width - tw) * 0.5).floor(), y + ((height - 8.0) * 0.5).floor()], 0xFFF3_EFE0, true);
         }
+        Look::Color(rgb, selected) => {
+            let border = if hover || *selected { 0xFFFF_FFFF } else { 0xFF20_2020 };
+            draw.fill(w.rect, border);
+            draw.fill([x + 1.0, y + 1.0, width - 2.0, height - 2.0], 0xFF00_0000 | *rgb);
+        }
         Look::Slot { icon, glyph, selected } => {
             let lit = hover || *selected;
             let drawn = if lit {
-                blit(draw, "slot", [0.0, 0.0, 18.0, 18.0], w.rect)
+                blit(draw, cr, "slot", [0.0, 0.0, 18.0, 18.0], w.rect)
             } else {
-                blit(draw, "slot", [1.0, 1.0, 16.0, 16.0], [x + 1.0, y + 1.0, 16.0, 16.0])
+                blit(draw, cr, "slot", [1.0, 1.0, 16.0, 16.0], [x + 1.0, y + 1.0, 16.0, 16.0])
             };
             if !drawn {
                 flat(draw, lit);
             }
             match glyph {
                 Some(u) => {
-                    blit(draw, "icons", [*u, 0.0, 32.0, 32.0], [x + 2.0, y + 2.0, 14.0, 14.0]);
+                    blit(draw, cr, "icons", [*u, 0.0, 32.0, 32.0], [x + 2.0, y + 2.0, 14.0, 14.0]);
                 }
                 None => draw_icon(draw, icon, [x + 1.0, y + 1.0]),
             }
@@ -690,7 +931,7 @@ fn draw_widget(host: &dyn ClientHost, draw: &mut dyn DrawContext, w: &Widget, ho
         Look::TypeTab { icon, selected } => {
             let v = if hover { 229.0 } else { 204.0 };
             let u = if *selected { 0.0 } else { 26.0 };
-            if !blit(draw, "table", [u, v, 24.0, 25.0], w.rect) {
+            if !blit(draw, cr, "table", [u, v, 24.0, 25.0], w.rect) {
                 flat(draw, *selected);
             }
             draw_icon(draw, icon, [x + 4.0, y + 5.0]);
@@ -702,7 +943,7 @@ fn draw_widget(host: &dyn ClientHost, draw: &mut dyn DrawContext, w: &Widget, ho
                 (false, true) => ([52.0, 211.0, 96.0, 18.0], [x - 1.0, y - 1.0, width + 2.0, height + 2.0]),
                 (false, false) => ([53.0, 212.0, 94.0, 16.0], w.rect),
             };
-            if !blit(draw, "table", src, dst) {
+            if !blit(draw, cr, "table", src, dst) {
                 flat(draw, *selected);
             }
             draw_icon(draw, icon, [x + 1.0, y]);
@@ -741,10 +982,10 @@ fn draw_smith(
 ) {
     let [l, t] = smith_origin(size);
     draw.fill_gradient([0.0, 0.0, size[0], size[1]], 0xC010_1010, 0xD010_1010);
-    if !blit(draw, "side", [0.0, 0.0, 134.0, 186.0], [l, t, 134.0, 186.0]) {
+    if !blit(draw, cr, "side", [0.0, 0.0, 134.0, 186.0], [l, t, 134.0, 186.0]) {
         draw.fill([l, t, 134.0, 186.0], 0xFFBA_BABA);
     }
-    if !blit(draw, "table", [0.0, 0.0, 208.0, 160.0], [l + 136.0, t + 27.0, 208.0, 160.0]) {
+    if !blit(draw, cr, "table", [0.0, 0.0, 208.0, 160.0], [l + 136.0, t + 27.0, 208.0, 160.0]) {
         draw.fill([l + 136.0, t + 27.0, 208.0, 160.0], 0xFFBA_BABA);
     }
     let grey = 0xFF55_5555;
@@ -825,7 +1066,7 @@ fn draw_smith(
 
 /// Rows of the property diagram under the fire mode.
 fn stat_rows() -> usize {
-    11
+    18
 }
 
 /// TaCZ's `GunPropertyDiagrams`: each value as a bar, green or red where attachments change it.
@@ -857,23 +1098,46 @@ fn draw_stats(host: &dyn ClientHost, draw: &mut dyn DrawContext, store: &GunPack
 
     let capacity = |i: &GunItemState| crate::gun_fsm::reload_bolt::effective_max_ammo(gun, i, Some(store)) as f32;
     let spread = |c: &AttachmentCacheProperty, key: &str| c.inaccuracy.get(key).copied().unwrap_or(0.0);
-    // (name, value, value without attachments, full bar, whether more is better, format)
-    let rows: [(&str, f32, f32, f32, bool, fn(f32) -> String); 11] = [
-        ("ammo_capacity", capacity(item), capacity(&bare), 100.0, true, |v| format!("{v:.0}")),
-        ("sprint_time", gun.sprint_time, gun.sprint_time, 0.5, false, |v| format!("{v:.2}s")),
-        ("ads_time", now.ads_time, base.ads_time, 0.5, false, |v| format!("{v:.2}s")),
-        ("damage", now.damage, base.damage, 50.0, true, |v| format!("{v:.1}")),
-        ("ammo_speed", now.ammo_speed, base.ammo_speed, 600.0, true, |v| format!("{v:.0}m/s")),
-        ("rpm", now.rpm as f32, base.rpm as f32, 1200.0, true, |v| format!("{v:.0}rpm")),
-        ("head_shot", now.head_shot_multiplier, base.head_shot_multiplier, 5.0, true, |v| format!("x{v:.2}")),
-        ("armor_ignore", now.armor_ignore, base.armor_ignore, 1.0, true, |v| format!("{:.0}%", v * 100.0)),
-        ("recoil", now.recoil_pitch_multiplier, base.recoil_pitch_multiplier, 2.0, false, |v| format!("{:.0}%", v * 100.0)),
-        ("inaccuracy", spread(&now, "stand"), spread(&base, "stand"), 10.0, false, |v| format!("{v:.2}")),
-        ("weight", now.weight, base.weight, 20.0, false, |v| format!("{v:.1}kg")),
+    let aim_accuracy = |c: &AttachmentCacheProperty| (1.0 - (spread(c, "aim") * 0.5).clamp(0.0, 1.0)) * 100.0;
+    let label_or = |key: &str, fallback: &str| {
+        let full_key = format!("gui.tacz.gun_refit.property_diagrams.{key}");
+        let t = tr(host, &full_key);
+        if t == full_key { fallback.to_owned() } else { t }
+    };
+    let fmt_int = |v: f32| format!("{v:.0}");
+    let fmt_s = |v: f32| format!("{v:.2}s");
+    let fmt_ms = |v: f32| format!("{v:.0}m/s");
+    let fmt_pct = |v: f32| format!("{:.1}%", v * 100.0);
+    let fmt_f2 = |v: f32| format!("{v:.2}");
+    let fmt_m = |v: f32| format!("{v:.1}m");
+    let fmt_x = |v: f32| format!("x{v:.2}");
+    let fmt_pct100 = |v: f32| format!("{v:.1}%");
+    let fmt_rpm = |v: f32| format!("{v:.0}rpm");
+    let fmt_kg = |v: f32| format!("{v:.2}kg");
+    // (label, value, value without attachments, full bar, more_is_better, format, suffix_delta_scale)
+    let rows: [(String, f32, f32, f32, bool, &dyn Fn(f32) -> String, bool); 18] = [
+        (label_or("ammo_capacity", "Ammo"), capacity(item), capacity(&bare), 100.0, true, &fmt_int, false),
+        (label_or("sprint_time", "SPT"), gun.sprint_time, gun.sprint_time, 0.5, false, &fmt_s, false),
+        (label_or("ads_time", "ADS"), now.ads_time, base.ads_time, 0.5, false, &fmt_s, false),
+        (label_or("ammo_speed", "Ammo Speed"), now.ammo_speed, base.ammo_speed, 600.0, true, &fmt_ms, false),
+        (label_or("armor_ignore", "AP Ratio"), now.armor_ignore, base.armor_ignore, 1.0, true, &fmt_pct, true),
+        (label_or("damage", "Damage"), now.damage, base.damage, 50.0, true, &fmt_f2, false),
+        (label_or("effective_range", "Eff.Range"), now.effective_range, base.effective_range, 100.0, true, &fmt_m, false),
+        (label_or("head_shot", "Headshot"), now.head_shot_multiplier, base.head_shot_multiplier, 5.0, true, &fmt_x, false),
+        (label_or("inaccuracy", "Hipfire"), spread(&now, "stand"), spread(&base, "stand"), 10.0, false, &fmt_f2, false),
+        (label_or("sneak_inaccuracy", "Sneak Spread"), spread(&now, "sneak"), spread(&base, "sneak"), 10.0, false, &fmt_f2, false),
+        (label_or("lie_inaccuracy", "Crawl Spread"), spread(&now, "lie"), spread(&base, "lie"), 10.0, false, &fmt_f2, false),
+        (label_or("aim_inaccuracy", "Accuracy"), aim_accuracy(&now), aim_accuracy(&base), 100.0, true, &fmt_pct100, false),
+        (label_or("knockback", "Knockback"), now.knockback, base.knockback, 2.0, true, &fmt_f2, false),
+        (label_or("pierce", "Pierce"), now.pierce as f32, base.pierce as f32, 10.0, true, &fmt_int, false),
+        (label_or("recoil", "Ver.Recoil"), now.recoil_pitch_multiplier, base.recoil_pitch_multiplier, 2.0, false, &fmt_f2, false),
+        (label_or("yaw_recoil", "Hor.Recoil"), now.recoil_yaw_multiplier, base.recoil_yaw_multiplier, 2.0, false, &fmt_f2, false),
+        (label_or("rpm", "RPM"), now.rpm as f32, base.rpm as f32, 1200.0, true, &fmt_rpm, false),
+        (label_or("weight", "Weight"), now.weight, base.weight, 20.0, false, &fmt_kg, false),
     ];
-    for (n, (name, value, without, full, more_is_better, show)) in rows.into_iter().enumerate() {
+    for (n, (label, value, without, full, more_is_better, show, pct_delta)) in rows.into_iter().enumerate() {
         let ry = y + 15.0 + 10.0 * n as f32;
-        draw.text(&tr(host, &format!("gui.tacz.gun_refit.property_diagrams.{name}")), [x + 5.0, ry], grey, false);
+        draw.text(&label, [x + 5.0, ry], grey, false);
         let (bar, max) = (x + 83.0, 120.0);
         draw.fill([bar, ry + 2.0, max, 4.0], 0xFF00_0000);
         let len = |v: f32| (v / full).clamp(0.0, 1.0) * max;
@@ -883,7 +1147,12 @@ fn draw_stats(host: &dyn ClientHost, draw: &mut dyn DrawContext, store: &GunPack
         if change.abs() > 1e-4 {
             let colour = if (change > 0.0) == more_is_better { 0xFF55_FF55 } else { 0xFFFF_5555 };
             draw.fill([bar + from.min(to), ry + 2.0, (to - from).abs(), 4.0], colour);
-            draw.text(&format!("{} ({change:+.2})", show(value)), [x + 210.0, ry], colour, false);
+            let delta = if pct_delta {
+                format!("{:+.1}%", change * 100.0)
+            } else {
+                format!("{change:+.2}")
+            };
+            draw.text(&format!("{} ({delta})", show(value)), [x + 210.0, ry], colour, false);
         } else {
             draw.text(&show(value), [x + 210.0, ry], grey, false);
         }
@@ -933,7 +1202,7 @@ pub fn draw(
     }
     let all = widgets(host, store, keys, cr, &state);
     for w in &all {
-        draw_widget(host, draw, w, inside(w.rect, mouse), now);
+        draw_widget(host, draw, cr, w, inside(w.rect, mouse), now);
     }
     if let Some(tip) = all.iter().find(|w| inside(w.rect, mouse)).and_then(|w| w.tip.as_ref()) {
         let _ = draw.gui_tooltip(&[Text::literal(tip.clone())], mouse);
@@ -1016,10 +1285,49 @@ pub fn click(
             ID_C2S_REFIT_GUN,
             &ClientMessageRefitGun { gun_slot: 0, attachment_slot: nth, attachment_type: kind as u8 },
         ),
+        Action::InstallVirtual(kind, id) => send(
+            host,
+            ID_C2S_INSTALL_VIRTUAL_ATTACHMENT,
+            &ClientMessageInstallVirtualAttachment {
+                gun_slot: 0,
+                attachment_type: kind as u8,
+                attachment_id: id.to_string(),
+            },
+        ),
+        Action::SetVariant(kind, variant_id) => send(
+            host,
+            ID_C2S_SET_ATTACHMENT_VARIANT,
+            &ClientMessageSetAttachmentVariant {
+                gun_slot: 0,
+                attachment_type: kind as u8,
+                variant_id,
+            },
+        ),
+        Action::SetAdapter(kind, adapter_id) => send(
+            host,
+            ID_C2S_SET_SLOT_ADAPTER,
+            &ClientMessageSetSlotAdapter {
+                gun_slot: 0,
+                attachment_type: kind as u8,
+                adapter_id,
+            },
+        ),
+        Action::CycleFireMode => send(host, ID_C2S_FIRE_SELECT, &ClientMessagePlayerFireSelect {}),
         Action::Remove(kind) => send(
             host,
             ID_C2S_UNLOAD_ATTACHMENT,
             &ClientMessageUnloadAttachment { gun_slot: 0, attachment_type: kind as u8 },
+        ),
+        Action::LaserColor(kind, rgb) => send(
+            host,
+            ID_C2S_LASER_COLOR,
+            &ClientMessageLaserColor {
+                gun_slot: 0,
+                colors: vec![LaserColorEntry {
+                    attachment_type: kind as u8,
+                    rgb: (rgb & 0xFF_FFFF) as i32,
+                }],
+            },
         ),
         Action::Stats => state.show_stats = !state.show_stats,
     }
@@ -1040,4 +1348,33 @@ pub fn scroll(host: &dyn ClientHost, delta: f64, mouse: [f32; 2], store: &GunPac
         step(&mut smith.page, if delta > 0.0 { -1 } else { 1 }, pages);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_tab_icon;
+
+    #[test]
+    fn parses_legacy_nbt_and_1_21_component_tab_icons() {
+        let legacy: serde_json::Value = serde_json::from_str(
+            r#"{ "item": "tacz:modern_kinetic_gun", "nbt": { "GunId": "tacz:glock_17" } }"#,
+        )
+        .unwrap();
+        assert_eq!(parse_tab_icon(&legacy), ("GunId".into(), "tacz:glock_17".into()));
+
+        let snbt: serde_json::Value = serde_json::from_str(
+            r#"{ "id": "tacz:ammo", "count": 1, "components": { "minecraft:custom_data": "{AmmoId:\"tacz:762x39\"}" } }"#,
+        )
+        .unwrap();
+        assert_eq!(parse_tab_icon(&snbt), ("AmmoId".into(), "tacz:762x39".into()));
+
+        let obj: serde_json::Value = serde_json::from_str(
+            r#"{ "id": "tacz:attachment", "components": { "minecraft:custom_data": { "AttachmentId": "tacz:scope_acog_ta31" } } }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_tab_icon(&obj),
+            ("AttachmentId".into(), "tacz:scope_acog_ta31".into())
+        );
+    }
 }

@@ -89,7 +89,7 @@ impl Default for ShooterState {
             aiming_progress: 0.0,
             sprint_time_s: 0.0,
             current_put_away_time_s: 0.0,
-            melee_prep_ticks: 0,
+            melee_prep_ticks: -1,
             charge_progress: 0.0,
             is_crawling: false,
             is_sneaking: false,
@@ -109,7 +109,7 @@ impl ShooterState {
         self.is_bolting = false;
         self.is_aiming = false;
         self.aiming_progress = 0.0;
-        self.melee_prep_ticks = 0;
+        self.melee_prep_ticks = -1;
         self.charge_progress = 0.0;
         self.burst_remaining = 0;
         self.burst_next_shot_ms = -1;

@@ -42,10 +42,54 @@ pub const DEFAULT_BULLET_IGNORE_BLOCKS: &[&str] = &[
     "minecraft:light",
 ];
 
+/// Strips `[prop=val,...]` blockstate properties from a serialized block id string.
+#[inline]
+pub fn strip_block_properties(block_id: &str) -> &str {
+    block_id.split('[').next().unwrap_or(block_id)
+}
+
+/// Returns `true` if `block_id` matches TaCZ's `data/tacz/tags/block/bullet_ignore.json`
+/// (`minecraft:iron_bars`, `#minecraft:fences`, `#minecraft:fence_gates`, `#minecraft:leaves`).
+pub fn is_bullet_ignore_tag_member(block_id: &str) -> bool {
+    let base = strip_block_properties(block_id);
+    base == "minecraft:iron_bars"
+        || base.ends_with("_fence")
+        || base.ends_with("_fence_gate")
+        || base.ends_with("_leaves")
+}
+
+/// Returns `true` if `block_id` is a fragile block destroyed by bullets when `destroy_glass` is
+/// enabled (`AmmoConfig.DEFAULT_DESTROY_BLOCKS`: `#c:glass_blocks`, `#c:glass_panes`, plus fragile
+/// pots/ice with hardness <= 1.0). Unbreakable blocks are never included.
+pub fn is_fragile_destructible_block(block_id: &str) -> bool {
+    let base = strip_block_properties(block_id);
+    let path = base.strip_prefix("minecraft:").unwrap_or(base);
+    matches!(
+        path,
+        "glass"
+            | "tinted_glass"
+            | "glass_pane"
+            | "flower_pot"
+            | "decorated_pot"
+            | "ice"
+            | "frosted_ice"
+    ) || path.ends_with("_stained_glass")
+        || path.ends_with("_stained_glass_pane")
+        || path.starts_with("potted_")
+}
+
+/// Returns `true` when `block_id` is a ceramic pot (selects shatter sound on bullet break).
+pub fn is_pot_block(block_id: &str) -> bool {
+    let base = strip_block_properties(block_id);
+    let path = base.strip_prefix("minecraft:").unwrap_or(base);
+    path == "flower_pot" || path == "decorated_pot" || path.starts_with("potted_")
+}
+
 /// Configurable set of block IDs ignored during bullet block raycasting (`BULLET_IGNORE_BLOCKS`).
 #[derive(Clone, Debug)]
 pub struct BulletIgnoreBlocks {
     ignored: HashSet<String>,
+    include_tag_defaults: bool,
 }
 
 impl Default for BulletIgnoreBlocks {
@@ -59,16 +103,21 @@ impl BulletIgnoreBlocks {
     pub fn empty() -> Self {
         Self {
             ignored: HashSet::new(),
+            include_tag_defaults: false,
         }
     }
 
-    /// Creates a pass-through block set pre-populated with [`DEFAULT_BULLET_IGNORE_BLOCKS`].
+    /// Creates a pass-through block set pre-populated with [`DEFAULT_BULLET_IGNORE_BLOCKS`]
+    /// and vanilla `bullet_ignore.json` tag patterns (`fences`, `fence_gates`, `leaves`).
     pub fn with_tacz_defaults() -> Self {
         let ignored = DEFAULT_BULLET_IGNORE_BLOCKS
             .iter()
             .map(|s| (*s).to_owned())
             .collect();
-        Self { ignored }
+        Self {
+            ignored,
+            include_tag_defaults: true,
+        }
     }
 
     /// Marks `block_id` as penetrable/ignored by kinetic bullets.
@@ -84,7 +133,9 @@ impl BulletIgnoreBlocks {
     /// Returns `true` if `block_id` is ignored by kinetic bullets.
     #[inline]
     pub fn contains(&self, block_id: &str) -> bool {
-        self.ignored.contains(block_id)
+        let base = strip_block_properties(block_id);
+        self.ignored.contains(base)
+            || (self.include_tag_defaults && is_bullet_ignore_tag_member(base))
     }
 }
 
@@ -599,5 +650,34 @@ mod tests {
         assert_eq!(out_p5.remaining_pierce, 2);
         assert!(!out_p5.bullet_stopped);
         assert_eq!(out_p5.final_pos, [0.0, 65.0, 12.0]);
+    }
+
+    #[test]
+    fn bullet_ignore_matches_vanilla_tags_and_blockstate_properties() {
+        let ignore = BulletIgnoreBlocks::with_tacz_defaults();
+        assert!(ignore.contains("minecraft:iron_bars[east=true,north=false]"));
+        assert!(ignore.contains("minecraft:oak_fence[west=true]"));
+        assert!(ignore.contains("minecraft:birch_fence_gate[open=false]"));
+        assert!(ignore.contains("minecraft:spruce_leaves[persistent=true]"));
+        assert!(!ignore.contains("minecraft:stone"));
+        assert!(!ignore.contains("minecraft:glass"));
+    }
+
+    #[test]
+    fn fragile_block_matcher_covers_glass_and_pots_but_not_solid_stone() {
+        assert!(is_fragile_destructible_block("minecraft:glass"));
+        assert!(is_fragile_destructible_block("minecraft:tinted_glass"));
+        assert!(is_fragile_destructible_block("minecraft:glass_pane[east=true]"));
+        assert!(is_fragile_destructible_block("minecraft:red_stained_glass"));
+        assert!(is_fragile_destructible_block("minecraft:blue_stained_glass_pane[north=true]"));
+        assert!(is_fragile_destructible_block("minecraft:flower_pot"));
+        assert!(is_fragile_destructible_block("minecraft:potted_oak_sapling"));
+        assert!(is_fragile_destructible_block("minecraft:decorated_pot[facing=north]"));
+        assert!(is_fragile_destructible_block("minecraft:ice"));
+        assert!(is_pot_block("minecraft:decorated_pot[facing=south]"));
+        assert!(!is_pot_block("minecraft:glass"));
+        assert!(!is_fragile_destructible_block("minecraft:stone"));
+        assert!(!is_fragile_destructible_block("minecraft:obsidian"));
+        assert!(!is_fragile_destructible_block("minecraft:bedrock"));
     }
 }

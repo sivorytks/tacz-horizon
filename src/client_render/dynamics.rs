@@ -2,6 +2,10 @@
 
 use std::f32::consts::PI;
 
+/// Ratio matching TaCZ's `SecondOrderDynamics.java` background thread
+/// (`f = 0.05` stepped every `6 ms` = `25/3 ≈ 8.333×` real-time `dt`).
+pub const TACZ_SPRING_RATE_SCALE: f32 = 50.0 / 6.0;
+
 /// Second-order spring-damper system (`f` frequency Hz, `z` damping ratio, `r` initial response).
 #[derive(Clone, Copy, Debug)]
 pub struct SecondOrderDynamics {
@@ -34,7 +38,20 @@ impl SecondOrderDynamics {
         self.y
     }
 
+    pub fn snap_to(&mut self, target: f32) {
+        self.xp = target;
+        self.y = target;
+        self.yd = 0.0;
+    }
+
     pub fn update(&mut self, dt: f32, x: f32) -> f32 {
+        // Match `SecondOrderDynamics.java:35-41`: guard NaN state before stepping.
+        if self.y.is_nan() {
+            self.y = 0.0;
+        }
+        if self.yd.is_nan() {
+            self.yd = 0.0;
+        }
         let dt = dt.clamp(0.0001, 0.1);
         let xd = (x - self.xp) / dt;
         self.xp = x;

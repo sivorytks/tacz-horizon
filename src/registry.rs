@@ -20,6 +20,8 @@ pub const ITEM_ATTACHMENT: &str = "attachment";
 pub const BLOCK_GUN_SMITH_TABLE: &str = "gun_smith_table";
 pub const BLOCK_AMMO_WORKBENCH: &str = "ammo_workbench";
 pub const BLOCK_ATTACHMENT_WORKBENCH: &str = "attachment_workbench";
+/// Shooting range target block (`tacz:target`).
+pub const BLOCK_TARGET: &str = "target";
 
 /// General entity type path for kinetic bullets (`tacz:kinetic_bullet`).
 pub const ENTITY_KINETIC_BULLET: &str = "kinetic_bullet";
@@ -74,6 +76,58 @@ pub fn declare_blocks(event: &mut BlocksEvent<'_>) {
         block.properties.occludes = Some(false);
         event.blocks.push(block);
     }
+
+    let mut target = Block::new(BLOCK_TARGET, "minecraft:target").with_item(true);
+    target.state_properties.insert(
+        "facing".into(),
+        BlockStateProperty::Enum {
+            values: ["north", "south", "west", "east"].iter().map(|s| (*s).to_owned()).collect(),
+        },
+    );
+    target.default_state.insert("facing".into(), "north".into());
+    target.properties.render_shape = Some(RenderShape::Invisible);
+    target.properties.occludes = Some(false);
+    event.blocks.push(target);
+}
+
+/// Declares the decorative/interactive TaCZ prop blocks (`statue`, `gun_pegboard`,
+/// `glow_gun_pegboard`, `gun_display_case`).
+pub fn declare_props(event: &mut BlocksEvent<'_>) {
+    let enum_prop = |vals: &[&str]| BlockStateProperty::Enum {
+        values: vals.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    let bool_prop = || BlockStateProperty::Boolean;
+
+    let mut statue = Block::new("statue", "minecraft:stone").with_item(true);
+    statue.state_properties.insert("facing".into(), enum_prop(&["south", "west", "north", "east"]));
+    statue.state_properties.insert("part".into(), enum_prop(&["main", "other"]));
+    statue.default_state.insert("facing".into(), "north".into());
+    statue.default_state.insert("part".into(), "main".into());
+    statue.properties.render_shape = Some(RenderShape::Invisible);
+    statue.properties.occludes = Some(false);
+    event.blocks.push(statue);
+
+    for id in ["gun_pegboard", "glow_gun_pegboard"] {
+        let mut board = Block::new(id, "minecraft:iron_block").with_item(true);
+        board.state_properties.insert("facing".into(), enum_prop(&["south", "west", "north", "east"]));
+        board.state_properties.insert("dyed".into(), bool_prop());
+        board.default_state.insert("facing".into(), "north".into());
+        board.default_state.insert("dyed".into(), "false".into());
+        board.properties.render_shape = Some(RenderShape::Invisible);
+        board.properties.occludes = Some(false);
+        event.blocks.push(board);
+    }
+
+    let mut case = Block::new("gun_display_case", "minecraft:iron_block").with_item(true);
+    case.state_properties.insert("facing".into(), enum_prop(&["south", "west", "north", "east"]));
+    case.state_properties.insert("locked".into(), bool_prop());
+    case.state_properties.insert("open".into(), bool_prop());
+    case.default_state.insert("facing".into(), "north".into());
+    case.default_state.insert("locked".into(), "false".into());
+    case.default_state.insert("open".into(), "false".into());
+    case.properties.render_shape = Some(RenderShape::Invisible);
+    case.properties.occludes = Some(false);
+    event.blocks.push(case);
 }
 
 /// The ammo storage blocks, drawn from the original's models like the benches.
@@ -115,6 +169,12 @@ pub fn declare_items(event: &mut ItemsEvent<'_>) {
     attachment.max_stack_size = Some(1);
     event.items.push(attachment);
 
+    let mut minecart = Item::default();
+    minecart.id = crate::props::ITEM_TARGET_MINECART.into();
+    minecart.template = "minecraft:minecart".into();
+    minecart.max_stack_size = Some(1);
+    event.items.push(minecart);
+
     // Creative tab buttons: a tab icon is a bare item id, so each picture needs its own item.
     for (tab, ..) in TAB_ICONS {
         let mut icon = Item::default();
@@ -127,7 +187,7 @@ pub fn declare_items(event: &mut ItemsEvent<'_>) {
 
 /// Registers dynamic content in `Hooks::register`: `kinetic_bullet` general entity type.
 pub fn register_content(registrar: &mut dyn Registrar) {
-    let _ = registrar.declare_general_entity(
+    if let Err(e) = registrar.declare_general_entity(
         ENTITY_KINETIC_BULLET,
         GeneralEntityCategory::Misc,
         KINETIC_BULLET_WIDTH,
@@ -138,6 +198,45 @@ pub fn register_content(registrar: &mut dyn Registrar) {
         KINETIC_BULLET_UPDATE_INTERVAL,
         KINETIC_BULLET_PAYLOAD_VERSION,
         &[],
-    );
+    ) {
+        log::warn!("[tacz] kinetic_bullet entity registration refused: {e:?}");
+    }
+    if let Err(e) = registrar.declare_general_entity(
+        crate::props::ENTITY_TARGET_MINECART,
+        GeneralEntityCategory::Misc,
+        0.98,
+        2.15,
+        GeneralSavePolicy::Save,
+        true,
+        KINETIC_BULLET_TRACKING_CHUNKS,
+        KINETIC_BULLET_UPDATE_INTERVAL,
+        1,
+        &[],
+    ) {
+        log::warn!("[tacz] target_minecart entity registration refused: {e:?}");
+    }
     registrar.request_entity_tick_each(ENTITY_KINETIC_BULLET_ID);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_blocks_have_unique_ids() {
+        let mut blocks = Vec::new();
+        let mut event = BlocksEvent { blocks: &mut blocks };
+        declare_blocks(&mut event);
+        declare_storages(&mut event);
+        declare_props(&mut event);
+        let mut seen = std::collections::HashSet::new();
+        for b in &blocks {
+            assert!(seen.insert(b.id.as_str()), "duplicate block id declared: {}", b.id);
+        }
+        assert!(seen.contains(BLOCK_TARGET));
+        assert!(seen.contains("statue"));
+        assert!(seen.contains("gun_pegboard"));
+        assert!(seen.contains("glow_gun_pegboard"));
+        assert!(seen.contains("gun_display_case"));
+    }
 }

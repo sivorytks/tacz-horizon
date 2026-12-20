@@ -31,13 +31,17 @@ pub struct RegisteredPayloads {
     pub c2s_unload_attachment: ToServer<ClientMessageUnloadAttachment>,
     pub c2s_install_virtual_attachment: ToServer<ClientMessageInstallVirtualAttachment>,
     pub c2s_set_attachment_variant: ToServer<ClientMessageSetAttachmentVariant>,
+    pub c2s_set_slot_adapter: ToServer<ClientMessageSetSlotAdapter>,
     pub c2s_laser_color: ToServer<ClientMessageLaserColor>,
     pub c2s_craft: ToServer<ClientMessageCraft>,
     pub c2s_storage: ToServer<ClientMessageStorage>,
 
     // S2C handles
     pub s2c_gun_fire: ToClient<ServerMessageGunFire>,
+    pub s2c_gun_shoot: ToClient<ServerMessageGunShoot>,
+    pub s2c_gun_fire_post: ToClient<ServerMessageGunFirePost>,
     pub s2c_gun_reload: ToClient<ServerMessageGunReload>,
+    pub s2c_gun_finish_reload: ToClient<ServerMessageGunFinishReload>,
     pub s2c_gun_draw: ToClient<ServerMessageGunDraw>,
     pub s2c_gun_bolt: ToClient<ServerMessageGunBolt>,
     pub s2c_gun_fire_select: ToClient<ServerMessageGunFireSelect>,
@@ -49,6 +53,11 @@ pub struct RegisteredPayloads {
     pub s2c_refresh_refit_screen: ToClient<ServerMessageRefreshRefitScreen>,
     pub s2c_craft: ToClient<ServerMessageCraft>,
     pub s2c_gunpack_sync_part: ToClient<GunPackSyncPart>,
+    pub s2c_ammo_storage_contents: ToClient<ServerMessageAmmoStorageContents>,
+    pub s2c_gun_unload: ToClient<ServerMessageGunUnload>,
+    pub s2c_level_up: ToClient<ServerMessageLevelUp>,
+    pub s2c_swap_item: ToClient<ServerMessageSwapItem>,
+    pub s2c_update_entity_data: ToClient<ServerMessageUpdateEntityData>,
 
     // Bidirectional handles
     pub bidi_sync_base_timestamp: (ToServer<SyncBaseTimestamp>, ToClient<SyncBaseTimestamp>),
@@ -94,6 +103,9 @@ pub trait NetworkPacketDispatcher: Send + Sync + 'static {
     fn on_c2s_refit(&self, _host: &mut dyn ServerHost, _player: PlayerRef, _msg: ClientMessageRefitGun) {}
     fn on_c2s_remove_attachment(&self, _host: &mut dyn ServerHost, _player: PlayerRef, _msg: ClientMessageUnloadAttachment) {}
     fn on_c2s_install_virtual(&self, _host: &mut dyn ServerHost, _player: PlayerRef, _msg: ClientMessageInstallVirtualAttachment) {}
+    fn on_c2s_set_attachment_variant(&self, _host: &mut dyn ServerHost, _player: PlayerRef, _msg: ClientMessageSetAttachmentVariant) {}
+    fn on_c2s_set_slot_adapter(&self, _host: &mut dyn ServerHost, _player: PlayerRef, _msg: ClientMessageSetSlotAdapter) {}
+    fn on_c2s_laser_color(&self, _host: &mut dyn ServerHost, _player: PlayerRef, _msg: ClientMessageLaserColor) {}
     fn on_c2s_craft(&self, _host: &mut dyn ServerHost, _player: PlayerRef, _msg: ClientMessageCraft) {}
     fn on_c2s_storage(&self, _host: &mut dyn ServerHost, _player: PlayerRef, _msg: ClientMessageStorage) {}
     fn on_c2s_unload(
@@ -107,7 +119,10 @@ pub trait NetworkPacketDispatcher: Send + Sync + 'static {
 
     // S2C client callbacks (default no-op for headless/server-only dispatchers)
     fn on_s2c_gun_fire(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunFire) {}
+    fn on_s2c_gun_shoot(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunShoot) {}
+    fn on_s2c_gun_fire_post(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunFirePost) {}
     fn on_s2c_gun_reload(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunReload) {}
+    fn on_s2c_gun_finish_reload(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunFinishReload) {}
     fn on_s2c_gun_draw(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunDraw) {}
     fn on_s2c_gun_bolt(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunBolt) {}
     fn on_s2c_gun_fire_select(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunFireSelect) {}
@@ -116,6 +131,11 @@ pub trait NetworkPacketDispatcher: Send + Sync + 'static {
     fn on_s2c_gun_kill(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunKill) {}
     fn on_s2c_bullet_hit_block(&self, _host: &mut dyn ClientHost, _msg: ServerMessageBulletHitBlock) {}
     fn on_s2c_sound(&self, _host: &mut dyn ClientHost, _msg: ServerMessageSound) {}
+    fn on_s2c_ammo_storage_contents(&self, _host: &mut dyn ClientHost, _msg: ServerMessageAmmoStorageContents) {}
+    fn on_s2c_gun_unload(&self, _host: &mut dyn ClientHost, _msg: ServerMessageGunUnload) {}
+    fn on_s2c_level_up(&self, _host: &mut dyn ClientHost, _msg: ServerMessageLevelUp) {}
+    fn on_s2c_swap_item(&self, _host: &mut dyn ClientHost, _msg: ServerMessageSwapItem) {}
+    fn on_s2c_update_entity_data(&self, _host: &mut dyn ClientHost, _msg: ServerMessageUpdateEntityData) {}
 }
 
 fn noop_handler<T>(_packet: T, _ctx: &mut dyn IPayloadContext) -> Result<(), String> {
@@ -327,13 +347,44 @@ pub fn register_payloads_with_dispatcher(
             Ok(())
         },
     );
+    let d = dispatcher.clone();
     let c2s_set_attachment_variant = reg.play_to_server_typed(
         PayloadId(ID_C2S_SET_ATTACHMENT_VARIANT.into()),
-        noop_handler::<ClientMessageSetAttachmentVariant>,
+        move |pkt: ClientMessageSetAttachmentVariant, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d
+                && let Ok(player) = ctx.player()
+                && let Ok(host) = ctx.server_host()
+            {
+                d.on_c2s_set_attachment_variant(host, player, pkt);
+            }
+            Ok(())
+        },
     );
+    let d = dispatcher.clone();
+    let c2s_set_slot_adapter = reg.play_to_server_typed(
+        PayloadId(ID_C2S_SET_SLOT_ADAPTER.into()),
+        move |pkt: ClientMessageSetSlotAdapter, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d
+                && let Ok(player) = ctx.player()
+                && let Ok(host) = ctx.server_host()
+            {
+                d.on_c2s_set_slot_adapter(host, player, pkt);
+            }
+            Ok(())
+        },
+    );
+    let d = dispatcher.clone();
     let c2s_laser_color = reg.play_to_server_typed(
         PayloadId(ID_C2S_LASER_COLOR.into()),
-        noop_handler::<ClientMessageLaserColor>,
+        move |pkt: ClientMessageLaserColor, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d
+                && let Ok(player) = ctx.player()
+                && let Ok(host) = ctx.server_host()
+            {
+                d.on_c2s_laser_color(host, player, pkt);
+            }
+            Ok(())
+        },
     );
     let d = dispatcher.clone();
     let c2s_craft = reg.play_to_server_typed(
@@ -495,6 +546,102 @@ pub fn register_payloads_with_dispatcher(
         PayloadId(ID_S2C_GUNPACK_SYNC_PART.into()),
         noop_handler::<GunPackSyncPart>,
     );
+    let d_s2c_storage = dispatcher.clone();
+    let s2c_ammo_storage_contents = reg.play_to_client_typed(
+        PayloadId(ID_S2C_AMMO_STORAGE_CONTENTS.into()),
+        move |pkt: ServerMessageAmmoStorageContents, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d_s2c_storage
+                && let Ok(host) = ctx.client_host()
+            {
+                d.on_s2c_ammo_storage_contents(host, pkt);
+            }
+            Ok(())
+        },
+    );
+    let d_s2c_unload = dispatcher.clone();
+    let s2c_gun_unload = reg.play_to_client_typed(
+        PayloadId(ID_S2C_GUN_UNLOAD.into()),
+        move |pkt: ServerMessageGunUnload, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d_s2c_unload
+                && let Ok(host) = ctx.client_host()
+            {
+                d.on_s2c_gun_unload(host, pkt);
+            }
+            Ok(())
+        },
+    );
+    let d_s2c_level_up = dispatcher.clone();
+    let s2c_level_up = reg.play_to_client_typed(
+        PayloadId(ID_S2C_LEVEL_UP.into()),
+        move |pkt: ServerMessageLevelUp, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d_s2c_level_up
+                && let Ok(host) = ctx.client_host()
+            {
+                d.on_s2c_level_up(host, pkt);
+            }
+            Ok(())
+        },
+    );
+    let d_s2c_swap_item = dispatcher.clone();
+    let s2c_swap_item = reg.play_to_client_typed(
+        PayloadId(ID_S2C_SWAP_ITEM.into()),
+        move |pkt: ServerMessageSwapItem, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d_s2c_swap_item
+                && let Ok(host) = ctx.client_host()
+            {
+                d.on_s2c_swap_item(host, pkt);
+            }
+            Ok(())
+        },
+    );
+    let d_s2c_entity_data = dispatcher.clone();
+    let s2c_update_entity_data = reg.play_to_client_typed(
+        PayloadId(ID_S2C_UPDATE_ENTITY_DATA.into()),
+        move |pkt: ServerMessageUpdateEntityData, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d_s2c_entity_data
+                && let Ok(host) = ctx.client_host()
+            {
+                d.on_s2c_update_entity_data(host, pkt);
+            }
+            Ok(())
+        },
+    );
+    let d_s2c_gun_shoot = dispatcher.clone();
+    let s2c_gun_shoot = reg.play_to_client_typed(
+        PayloadId(ID_S2C_GUN_SHOOT.into()),
+        move |pkt: ServerMessageGunShoot, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d_s2c_gun_shoot
+                && let Ok(host) = ctx.client_host()
+            {
+                d.on_s2c_gun_shoot(host, pkt);
+            }
+            Ok(())
+        },
+    );
+    let d_s2c_fire_post = dispatcher.clone();
+    let s2c_gun_fire_post = reg.play_to_client_typed(
+        PayloadId(ID_S2C_GUN_FIRE_POST.into()),
+        move |pkt: ServerMessageGunFirePost, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d_s2c_fire_post
+                && let Ok(host) = ctx.client_host()
+            {
+                d.on_s2c_gun_fire_post(host, pkt);
+            }
+            Ok(())
+        },
+    );
+    let d_s2c_finish_reload = dispatcher.clone();
+    let s2c_gun_finish_reload = reg.play_to_client_typed(
+        PayloadId(ID_S2C_GUN_FINISH_RELOAD.into()),
+        move |pkt: ServerMessageGunFinishReload, ctx: &mut dyn IPayloadContext| {
+            if let Some(d) = &d_s2c_finish_reload
+                && let Ok(host) = ctx.client_host()
+            {
+                d.on_s2c_gun_finish_reload(host, pkt);
+            }
+            Ok(())
+        },
+    );
 
     let d_bidi_srv = dispatcher.clone();
     let d_bidi_cli = dispatcher;
@@ -537,11 +684,15 @@ pub fn register_payloads_with_dispatcher(
         c2s_unload_attachment,
         c2s_install_virtual_attachment,
         c2s_set_attachment_variant,
+        c2s_set_slot_adapter,
         c2s_laser_color,
         c2s_craft,
         c2s_storage,
         s2c_gun_fire,
+        s2c_gun_shoot,
+        s2c_gun_fire_post,
         s2c_gun_reload,
+        s2c_gun_finish_reload,
         s2c_gun_draw,
         s2c_gun_bolt,
         s2c_gun_fire_select,
@@ -553,6 +704,11 @@ pub fn register_payloads_with_dispatcher(
         s2c_refresh_refit_screen,
         s2c_craft,
         s2c_gunpack_sync_part,
+        s2c_ammo_storage_contents,
+        s2c_gun_unload,
+        s2c_level_up,
+        s2c_swap_item,
+        s2c_update_entity_data,
         bidi_sync_base_timestamp,
     }
 }

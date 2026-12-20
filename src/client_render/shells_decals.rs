@@ -5,11 +5,32 @@ use std::sync::Arc;
 
 use mod_api::{BlockEntityDrawContext, PipelineQuad, WorldDepth, WorldDrawContext, WorldQuad};
 
-use super::bedrock_geo::{BakedGeoModel, rotate_bedrock_zyx_horizon, to_horizon_pos};
+use super::bedrock_geo::{BakedGeoModel, to_horizon_pos};
 use super::display_data::ShellDisplay;
 
 pub const MAX_SHELLS: usize = 128;
 pub const MAX_HAND_SHELLS: usize = 64;
+/// `HitBlockEffectHandler.java:23`: max squared hearing distance (`64^2 = 4096.0`) for impact step sound.
+pub const HIT_BLOCK_STEP_SOUND_MAX_DIST_SQ: f64 = 4096.0;
+/// `HitBlockEffectHandler.java:50`: volume multiplier for block impact step sounds.
+pub const HIT_BLOCK_STEP_SOUND_VOLUME_MULT: f32 = 0.6;
+
+/// `HitSurfaceParticleSpawner.java:37-44`: exact default particle burst parameters.
+pub const MAX_BLOCK_PARTICLE_COUNT: usize = 32;
+pub const MAX_DISPLAY_PARTICLE_COUNT_PER_HIT: usize = 64;
+pub const DEFAULT_HIT_SURFACE_OFFSET: f32 = 0.03;
+pub const DEFAULT_HIT_RANDOM_OFFSET: f32 = 0.01;
+pub const DEFAULT_BLOCK_PARTICLE_COUNT: usize = 3;
+pub const DEFAULT_BLOCK_NORMAL_SPEED: f32 = 0.14;
+pub const DEFAULT_BLOCK_RANDOM_SPEED: f32 = 0.015;
+pub const DEFAULT_BLOCK_SPREAD_ANGLE_DEG: f32 = 30.0;
+
+/// `BulletHoleParticle.java:91`: surface offset range `0.005..=0.010`.
+#[inline]
+pub fn bullet_hole_surface_offset(seed: u8) -> f64 {
+    0.005 + (seed as f64 / 64.0) * 0.005
+}
+
 pub const MAX_BULLET_HOLES: usize = 128;
 
 #[derive(Clone, Copy, Debug)]
@@ -88,10 +109,16 @@ impl ShellPool {
     }
 
     pub fn quads(&self) -> Vec<WorldQuad> {
+        let mut quads = Vec::new();
+        self.fill_quads(&mut quads);
+        quads
+    }
+
+    pub fn fill_quads(&self, quads: &mut Vec<WorldQuad>) {
         if self.shells.is_empty() {
-            return Vec::new();
+            return;
         }
-        let mut quads = Vec::with_capacity(self.shells.len() * 12);
+        quads.reserve(self.shells.len() * 12);
         // Half sizes of a small casing: thin across, longer along its axis.
         let (hw, hl) = (0.005f64, 0.014f64);
         for s in &self.shells {
@@ -122,7 +149,6 @@ impl ShellPool {
                 quads.push(WorldQuad::new([c[3], c[2], c[1], c[0]], col, WorldDepth::Tested));
             }
         }
-        quads
     }
 }
 
@@ -155,60 +181,6 @@ pub struct HandEjectedShell {
 pub struct HandShellPool {
     pub shells: VecDeque<HandEjectedShell>,
     rng_state: u64,
-}
-
-fn collect_baked_bounds(
-    model: &BakedGeoModel,
-    bone_idx: usize,
-    ancestors: &mut Vec<([f32; 3], [f32; 3])>,
-    min_p: &mut [f32; 3],
-    max_p: &mut [f32; 3],
-    any: &mut bool,
-) {
-    let bone = &model.bones[bone_idx];
-    let has_rot = bone.bind_rotation[0].abs() > 1e-4
-        || bone.bind_rotation[1].abs() > 1e-4
-        || bone.bind_rotation[2].abs() > 1e-4;
-    if has_rot {
-        ancestors.push((to_horizon_pos(bone.pivot), bone.bind_rotation));
-    }
-    for face in &bone.faces {
-        for &corner in &face.corners {
-            let mut p = corner;
-            for &(piv, rot) in ancestors.iter().rev() {
-                p = rotate_bedrock_zyx_horizon(p, piv, rot);
-            }
-            for i in 0..3 {
-                min_p[i] = min_p[i].min(p[i]);
-                max_p[i] = max_p[i].max(p[i]);
-            }
-            *any = true;
-        }
-    }
-    for &child in &bone.children {
-        collect_baked_bounds(model, child, ancestors, min_p, max_p, any);
-    }
-    if has_rot {
-        ancestors.pop();
-    }
-}
-
-fn baked_shell_center(model: &BakedGeoModel) -> Option<[f32; 3]> {
-    let mut min_p = [f32::INFINITY; 3];
-    let mut max_p = [f32::NEG_INFINITY; 3];
-    let mut any = false;
-    let mut ancestors = Vec::new();
-    for &root in &model.root_bones {
-        collect_baked_bounds(model, root, &mut ancestors, &mut min_p, &mut max_p, &mut any);
-    }
-    if !any {
-        return None;
-    }
-    Some([
-        (min_p[0] + max_p[0]) * 0.5,
-        (min_p[1] + max_p[1]) * 0.5,
-        (min_p[2] + max_p[2]) * 0.5,
-    ])
 }
 
 fn draw_baked_shell_bone(
@@ -418,7 +390,7 @@ impl HandShellPool {
             let sprite = s.sprite.as_deref().unwrap_or("block/white_concrete");
             let textured = s.sprite.is_some();
             if let Some(baked) = s.model.as_deref()
-                && let Some(center) = baked_shell_center(baked)
+                && let Some(center) = baked.center
             {
                 draw.translate([-center[0], -center[1], -center[2]]);
                 for &root in &baked.root_bones {
@@ -460,7 +432,7 @@ impl BulletHolePool {
         }
         let r = 0.065;
         let seed = (self.seq % 64) as u8;
-        let eps = 0.004 + (seed as f64) * 0.00018;
+        let eps = bullet_hole_surface_offset(seed);
         self.seq = self.seq.wrapping_add(1);
         let normal: [f64; 3] = match direction {
             0 => [0.0, -1.0, 0.0],
@@ -536,10 +508,16 @@ impl BulletHolePool {
 
     /// Emits exactly one [`PipelineQuad`] per bullet hole for `tacz:bullet_hole` WGSL shader.
     pub fn pipeline_quads(&self) -> Vec<PipelineQuad> {
+        let mut out = Vec::new();
+        self.fill_pipeline_quads(&mut out);
+        out
+    }
+
+    pub fn fill_pipeline_quads(&self, out: &mut Vec<PipelineQuad>) {
         if self.holes.is_empty() {
-            return Vec::new();
+            return;
         }
-        let mut out = Vec::with_capacity(self.holes.len());
+        out.reserve(self.holes.len());
         for h in &self.holes {
             let seed = h.seed as f32;
             let uv = [
@@ -566,16 +544,21 @@ impl BulletHolePool {
             let argb = (a << 24) | (er << 16) | (eg << 8) | eb;
             out.push(PipelineQuad::new(h.corners, uv, argb));
         }
-        out
     }
 
     pub fn quads(&self) -> Vec<WorldQuad> {
+        let mut quads = Vec::new();
+        self.fill_quads(&mut quads);
+        quads
+    }
+
+    pub fn fill_quads(&self, quads: &mut Vec<WorldQuad>) {
         if self.holes.is_empty() {
-            return Vec::new();
+            return;
         }
         // Single winding per quad: WorldQuad is two-sided, so duplicating reversed windings would
         // double-blend alpha and cause z-fighting.
-        let mut quads: Vec<WorldQuad> = Vec::with_capacity(self.holes.len() * 2);
+        quads.reserve(self.holes.len() * 2);
         for h in &self.holes {
             // 1:1 with BulletHoleParticle: hot glow fades over 30 ticks (1.5s) into dark scorch,
             // then alpha fades out smoothly over the final 0.5s.
@@ -637,7 +620,6 @@ impl BulletHolePool {
                 quads.push(WorldQuad::new(inner, core_argb, WorldDepth::Tested));
             }
         }
-        quads
     }
 }
 
@@ -922,7 +904,16 @@ impl DustPool {
     /// Camera-facing blobs of small squares (the vanilla cloud sprite is a pixelated blob).
     /// `right` and `up` are the camera's world-space axes.
     pub fn quads(&self, right: [f64; 3], up: [f64; 3]) -> Vec<WorldQuad> {
-        let mut out = Vec::with_capacity(self.puffs.len() * 9);
+        let mut out = Vec::new();
+        self.fill_quads(right, up, &mut out);
+        out
+    }
+
+    pub fn fill_quads(&self, right: [f64; 3], up: [f64; 3], out: &mut Vec<WorldQuad>) {
+        if self.puffs.is_empty() {
+            return;
+        }
+        out.reserve(self.puffs.len() * 9);
         for p in &self.puffs {
             let t = (p.age / p.life).clamp(0.0, 1.0);
             let alpha = ((1.0 - t * t) * 0.85 * 255.0) as u32;
@@ -952,7 +943,6 @@ impl DustPool {
                 }
             }
         }
-        out
     }
 }
 

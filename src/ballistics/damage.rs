@@ -18,8 +18,25 @@ pub const DAMAGE_TYPE_BULLET_VOID: &str = "tacz:bullet_void";
 /// Void-bypassing and armor-piercing kinetic bullet damage type.
 pub const DAMAGE_TYPE_BULLET_VOID_IGNORE_ARMOR: &str = "tacz:bullet_void_ignore_armor";
 
+/// Entity-type tags controlling special bullet damage routing (`EntityKineticBullet.java:96-100`).
+pub const TAG_USE_MAGIC_DAMAGE_ON: &str = "tacz:use_magic_damage_on";
+pub const TAG_USE_VOID_DAMAGE_ON: &str = "tacz:use_void_damage_on";
+pub const TAG_PRETEND_MELEE_DAMAGE_ON: &str = "tacz:pretend_melee_damage_on";
+
 /// Default fire duration (in seconds) applied when `ignite.ignite_entity` is active.
 pub const DEFAULT_IGNITE_SECONDS: u32 = 2;
+
+/// Maximum mob anger radius from gunfire sound (`GunSoundAngerEvent.java:63-65`).
+pub const GUN_SOUND_ANGER_MAX_RADIUS: i32 = 64;
+
+/// Computes capped gunfire sound anger radius matching `GunSoundAngerEvent.getCappedRadius`.
+#[inline]
+pub fn gun_sound_anger_radius(base_radius: i32, fire_multiplier: f32) -> i32 {
+    if base_radius <= 0 || fire_multiplier <= 0.0 {
+        return 0;
+    }
+    ((base_radius as f32 * fire_multiplier).round() as i32).clamp(0, GUN_SOUND_ANGER_MAX_RADIUS)
+}
 
 /// Minimum non-zero damage threshold required to emit a `hurt` phase call.
 const MIN_HURT_EPSILON: f32 = 1e-6;
@@ -76,11 +93,13 @@ pub fn lookup_stepped_distance_damage(
     }
 
     let dist = (travel_distance.max(0.0)) as f32;
-    for (idx, pair) in damage_adjust.iter().enumerate() {
+    let first_dist = damage_adjust[0].distance;
+    for pair in damage_adjust {
         if pair.distance == DistanceBound::Infinite {
             return pair.damage.max(0.0);
         }
-        let threshold = if idx == 0 {
+        // Match `EntityKineticBullet.java:542`: compare against the first entry's distance.
+        let threshold = if pair.distance == first_dist {
             effective_range_override.unwrap_or_else(|| pair.distance.as_f32())
         } else {
             pair.distance.as_f32()

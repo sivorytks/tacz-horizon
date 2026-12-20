@@ -17,6 +17,14 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
+    // Occlude bullet holes hidden behind closer opaque geometry (`RenderPipeline::reads_scene_depth`).
+    let frag_dist = distance(input.position, frame.eye);
+    let scene_dist = pipeline_scene_distance(input);
+    let vis = 1.0 - smoothstep(0.06, 0.18, frag_dist - scene_dist);
+    if (vis <= 0.005) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+
     let heat = clamp(max(input.color.r, max(input.color.g, input.color.b)), 0.0, 1.0);
 
     var rgb = vec3<f32>(0.0, 0.0, 0.0);
@@ -40,5 +48,5 @@ fn pipeline_fragment(input: PipelineInput) -> vec4<f32> {
         base_a = halo_falloff * 0.45;
     }
 
-    return vec4<f32>(rgb, clamp(base_a * input.color.a, 0.0, 1.0));
+    return vec4<f32>(rgb, clamp(base_a * input.color.a * vis, 0.0, 1.0));
 }

@@ -96,7 +96,7 @@ mod tests {
             inaccuracy: Default::default(),
             knockback: 0.0,
             pierce: 1,
-            recoil_push: 1.0,
+            recoil_push: None,
             recoil_pitch_multiplier: 1.0,
             recoil_yaw_multiplier: 1.0,
             rpm: 600,

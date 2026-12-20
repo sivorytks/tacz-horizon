@@ -24,6 +24,9 @@ pub struct AttachmentStack {
     pub laser_color: Option<u32>,
     #[serde(default)]
     pub is_virtual: bool,
+    /// Optional scope riser/adapter ID (TaCZ 1.2.0 `ClientMessageSetSlotAdapter`).
+    #[serde(default)]
+    pub adapter_id: Option<String>,
 }
 
 impl AttachmentStack {
@@ -34,6 +37,7 @@ impl AttachmentStack {
             zoom_number: 0,
             laser_color: None,
             is_virtual: false,
+            adapter_id: None,
         }
     }
 }
@@ -58,6 +62,8 @@ pub struct GunItemState {
     #[serde(default)]
     pub attachment_lock: bool,
     #[serde(default)]
+    pub hide_tooltip_part: u32,
+    #[serde(default)]
     pub laser_color: Option<u32>,
     #[serde(default)]
     pub heat_amount: f32,
@@ -77,6 +83,14 @@ impl GunItemState {
             .unwrap_or(FireMode::Semi);
         let has_bullet_in_barrel = matches!(gun_data.bolt, BoltType::ClosedBolt | BoltType::ManualAction)
             && gun_data.ammo_amount > 0;
+        let mut attachments = BTreeMap::new();
+        for (&slot, entry) in &gun_data.builtin_attachments {
+            if let Some(def_id) = entry.default_attachment_id() {
+                let mut att = AttachmentStack::new(def_id.clone());
+                att.is_virtual = true;
+                attachments.insert(slot, att);
+            }
+        }
         Self {
             gun_id,
             display_id: None,
@@ -85,8 +99,9 @@ impl GunItemState {
             has_bullet_in_barrel,
             dummy_ammo: 0,
             max_dummy_ammo: 0,
-            attachments: BTreeMap::new(),
+            attachments,
             attachment_lock: false,
+            hide_tooltip_part: 0,
             laser_color: None,
             heat_amount: 0.0,
             overheated: false,
@@ -167,6 +182,50 @@ impl GunItemState {
         ResourceId::parse(&raw.to_string_lossy()).ok()
     }
 
+    /// Reads original TaCZ attachment tags (`AttachmentSCOPE`, `AttachmentMUZZLE`,
+    /// `AttachmentSTOCK`, `AttachmentGRIP`, `AttachmentMAG` / `AttachmentEXTENDED_MAG`,
+    /// `AttachmentLASER`) from `minecraft:custom_data`.
+    pub fn read_requested_attachments(stack: &ItemStack) -> BTreeMap<AttachmentType, AttachmentStack> {
+        let Some(patch) = stack.components().map(|c| c.as_nbt()) else {
+            return BTreeMap::new();
+        };
+        let Some(Tag::Compound(custom)) = patch.get(&"minecraft:custom_data".into()) else {
+            return BTreeMap::new();
+        };
+        Self::read_requested_attachments_from_custom(custom)
+    }
+
+    /// Parses original TaCZ `Attachment*` entries from a `minecraft:custom_data` compound.
+    /// Supports MC 1.21.1 ItemStack compounds (`components."minecraft:custom_data"`),
+    /// MC 1.20.1 legacy ItemStack compounds (`tag`), direct `{AttachmentId:"..."}` compounds,
+    /// and shorthand `"namespace:path"` strings.
+    pub fn read_requested_attachments_from_custom(
+        custom: &Compound,
+    ) -> BTreeMap<AttachmentType, AttachmentStack> {
+        const KEYS: &[(&str, AttachmentType)] = &[
+            ("AttachmentSCOPE", AttachmentType::Scope),
+            ("AttachmentMUZZLE", AttachmentType::Muzzle),
+            ("AttachmentSTOCK", AttachmentType::Stock),
+            ("AttachmentGRIP", AttachmentType::Grip),
+            ("AttachmentEXTENDED_MAG", AttachmentType::ExtendedMag),
+            ("AttachmentMAG", AttachmentType::ExtendedMag),
+            ("AttachmentLASER", AttachmentType::Laser),
+        ];
+        let mut out = BTreeMap::new();
+        for &(key, slot) in KEYS {
+            if out.contains_key(&slot) {
+                continue;
+            }
+            let Some(tag) = custom.get(&key.into()) else {
+                continue;
+            };
+            if let Some(att) = parse_attachment_tag(tag) {
+                out.insert(slot, att);
+            }
+        }
+        out
+    }
+
     /// Persists [`GunItemState`] into `minecraft:custom_data` on `stack` and updates its display label.
     pub fn write_to_stack(&self, host: Option<&dyn Host>, stack: &mut ItemStack, _max_ammo: u32) {
         let Ok(json) = self.to_component_json() else {
@@ -195,6 +254,68 @@ impl GunItemState {
             ));
             let _ = stack.set_display(h, Some(&title), &[]);
         }
+    }
+}
+
+fn tag_as_i64(tag: &Tag) -> Option<i64> {
+    match tag {
+        Tag::Byte(v) => Some(*v as i64),
+        Tag::Short(v) => Some(*v as i64),
+        Tag::Int(v) => Some(*v as i64),
+        Tag::Long(v) => Some(*v),
+        _ => None,
+    }
+}
+
+fn parse_attachment_tag(tag: &Tag) -> Option<AttachmentStack> {
+    match tag {
+        Tag::String(raw) => {
+            let id = ResourceId::parse(&raw.to_string_lossy()).ok()?;
+            Some(AttachmentStack::new(id))
+        }
+        Tag::Compound(att) => {
+            let data = att
+                .get(&"components".into())
+                .and_then(|c| match c {
+                    Tag::Compound(comps) => comps.get(&"minecraft:custom_data".into()),
+                    _ => None,
+                })
+                .and_then(|c| match c {
+                    Tag::Compound(cd) => Some(cd),
+                    _ => None,
+                })
+                .or_else(|| match att.get(&"tag".into()) {
+                    Some(Tag::Compound(t)) => Some(t),
+                    _ => None,
+                })
+                .unwrap_or(att);
+            let Tag::String(raw_id) = data.get(&"AttachmentId".into())? else {
+                return None;
+            };
+            let attachment_id = ResourceId::parse(&raw_id.to_string_lossy()).ok()?;
+            let display_id = data.get(&"DisplayId".into()).and_then(|v| match v {
+                Tag::String(s) => ResourceId::parse(&s.to_string_lossy()).ok(),
+                _ => None,
+            });
+            let zoom_number = data
+                .get(&"ZoomNumber".into())
+                .and_then(tag_as_i64)
+                .map(|n| n.clamp(0, u8::MAX as i64) as u8)
+                .unwrap_or(0);
+            let laser_color = data
+                .get(&"LaserColor".into())
+                .and_then(tag_as_i64)
+                .map(|c| (c as u32) & 0xFF_FFFF);
+            Some(AttachmentStack {
+                attachment_id,
+                display_id,
+                zoom_number,
+                laser_color,
+                is_virtual: false,
+                adapter_id: None,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -284,6 +405,108 @@ pub fn write_ammo_id_to_stack(host: Option<&dyn Host>, stack: &mut ItemStack, am
     }
 }
 
+/// Outcome of converting a legacy TaCZ 1.0/1.1 item NBT compound to the 1.21.1 format.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LegacyConvertResult {
+    /// Converted a legacy firearm compound into a [`GunItemState`].
+    Gun(GunItemState),
+    /// Normalized a legacy ammo compound (`AmmoId`).
+    Ammo(ResourceId),
+    /// Already in current format or not a legacy TaCZ compound.
+    Unchanged,
+}
+
+/// Reads legacy TaCZ 1.0/1.1 NBT keys (`GunId`, `GunCurrentAmmoCount`, `HasBulletInBarrel`,
+/// `GunFireMode`, `AttachmentLock`, `DummyAmmo`, `MaxDummyAmmo`, `HideTooltipPart`, `AmmoId`)
+/// from a `minecraft:custom_data` compound and converts them into the current Horizon format.
+pub fn convert_legacy_custom_data(custom: &Compound) -> LegacyConvertResult {
+    if custom.get(&"tacz_gun_state".into()).is_some() {
+        return LegacyConvertResult::Unchanged;
+    }
+    if let Some(Tag::String(raw_id)) = custom.get(&"GunId".into())
+        && let Ok(gun_id) = ResourceId::parse(&raw_id.to_string_lossy())
+    {
+        let fire_mode = match custom.get(&"GunFireMode".into()) {
+            Some(Tag::String(s)) => match s.to_string_lossy().to_ascii_lowercase().as_str() {
+                "auto" => FireMode::Auto,
+                "burst" => FireMode::Burst,
+                _ => FireMode::Semi,
+            },
+            _ => FireMode::Semi,
+        };
+        let ammo_count = match custom.get(&"GunCurrentAmmoCount".into()) {
+            Some(Tag::Int(n)) => (*n).max(0) as u32,
+            _ => 0,
+        };
+        let has_bullet_in_barrel = matches!(
+            custom.get(&"HasBulletInBarrel".into()),
+            Some(Tag::Byte(1))
+        );
+        let dummy_ammo = match custom.get(&"DummyAmmo".into()) {
+            Some(Tag::Int(n)) => (*n).max(0) as u32,
+            _ => 0,
+        };
+        let max_dummy_ammo = match custom.get(&"MaxDummyAmmo".into()) {
+            Some(Tag::Int(n)) => (*n).max(0) as u32,
+            _ => dummy_ammo,
+        };
+        let attachment_lock = matches!(
+            custom.get(&"AttachmentLock".into()),
+            Some(Tag::Byte(1))
+        );
+        let hide_tooltip_part = match custom.get(&"HideTooltipPart".into()) {
+            Some(Tag::Int(n)) => (*n).max(0) as u32,
+            _ => 0,
+        };
+        return LegacyConvertResult::Gun(GunItemState {
+            gun_id,
+            display_id: None,
+            fire_mode,
+            ammo_count,
+            has_bullet_in_barrel,
+            dummy_ammo,
+            max_dummy_ammo,
+            attachments: BTreeMap::new(),
+            attachment_lock,
+            hide_tooltip_part,
+            laser_color: None,
+            heat_amount: 0.0,
+            overheated: false,
+            level_exp: 0,
+        });
+    }
+    if let Some(Tag::String(raw_ammo)) = custom.get(&"AmmoId".into())
+        && let Ok(ammo_id) = ResourceId::parse(&raw_ammo.to_string_lossy())
+        && custom.get(&"ammo_id".into()).is_none()
+    {
+        return LegacyConvertResult::Ammo(ammo_id);
+    }
+    LegacyConvertResult::Unchanged
+}
+
+/// Converts a legacy TaCZ item stack in place if it carries legacy NBT keys.
+/// Returns `Some(description)` if modified.
+pub fn convert_legacy_stack(host: Option<&dyn Host>, stack: &mut ItemStack) -> Option<String> {
+    let custom = stack.components().and_then(|c| match c.as_nbt().get(&"minecraft:custom_data".into()) {
+        Some(Tag::Compound(existing)) => Some(existing.clone()),
+        _ => None,
+    })?;
+    match convert_legacy_custom_data(&custom) {
+        LegacyConvertResult::Gun(state) => {
+            let id = state.gun_id.to_string();
+            let ammo = state.ammo_count;
+            state.write_to_stack(host, stack, ammo);
+            Some(format!("gun {id} (ammo={ammo})"))
+        }
+        LegacyConvertResult::Ammo(ammo_id) => {
+            let id = ammo_id.to_string();
+            write_ammo_id_to_stack(host, stack, &ammo_id);
+            Some(format!("ammo {id}"))
+        }
+        LegacyConvertResult::Unchanged => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +540,7 @@ mod tests {
                 zoom_number: 1,
                 laser_color: None,
                 is_virtual: false,
+                adapter_id: None,
             },
         );
         state.heat_amount = 12.5;
@@ -333,5 +557,139 @@ mod tests {
                 .to_string(),
             "tacz:sight_coyote"
         );
+    }
+
+    #[test]
+    fn converts_legacy_gun_and_ammo_nbt_compounds() {
+        let mut gun_nbt = Compound::new();
+        gun_nbt.insert("GunId".into(), Tag::String("tacz:m4a1".into()));
+        gun_nbt.insert("GunFireMode".into(), Tag::String("BURST".into()));
+        gun_nbt.insert("GunCurrentAmmoCount".into(), Tag::Int(18));
+        gun_nbt.insert("HasBulletInBarrel".into(), Tag::Byte(1));
+        gun_nbt.insert("DummyAmmo".into(), Tag::Int(60));
+        gun_nbt.insert("AttachmentLock".into(), Tag::Byte(1));
+        gun_nbt.insert("HideTooltipPart".into(), Tag::Int(3));
+
+        match convert_legacy_custom_data(&gun_nbt) {
+            LegacyConvertResult::Gun(st) => {
+                assert_eq!(st.gun_id.to_string(), "tacz:m4a1");
+                assert_eq!(st.fire_mode, FireMode::Burst);
+                assert_eq!(st.ammo_count, 18);
+                assert!(st.has_bullet_in_barrel);
+                assert_eq!(st.dummy_ammo, 60);
+                assert_eq!(st.max_dummy_ammo, 60);
+                assert!(st.attachment_lock);
+                assert_eq!(st.hide_tooltip_part, 3);
+            }
+            other => panic!("expected Gun conversion, got {other:?}"),
+        }
+
+        // Already-migrated compound should remain unchanged.
+        gun_nbt.insert("tacz_gun_state".into(), Tag::String("{}".into()));
+        assert_eq!(convert_legacy_custom_data(&gun_nbt), LegacyConvertResult::Unchanged);
+
+        let mut ammo_nbt = Compound::new();
+        ammo_nbt.insert("AmmoId".into(), Tag::String("tacz:556x45".into()));
+        assert_eq!(
+            convert_legacy_custom_data(&ammo_nbt),
+            LegacyConvertResult::Ammo(ResourceId::parse("tacz:556x45").unwrap())
+        );
+    }
+
+    #[test]
+    fn reads_original_tacz_attachment_tags_from_custom_data() {
+        let mut scope_cd = Compound::new();
+        scope_cd.insert("AttachmentId".into(), Tag::String("tacz:scope_mk5hd".into()));
+        scope_cd.insert("ZoomNumber".into(), Tag::Int(1));
+        let mut scope_comps = Compound::new();
+        scope_comps.insert("minecraft:custom_data".into(), Tag::Compound(scope_cd));
+        let mut scope_item = Compound::new();
+        scope_item.insert("id".into(), Tag::String("tacz:attachment".into()));
+        scope_item.insert("count".into(), Tag::Int(1));
+        scope_item.insert("components".into(), Tag::Compound(scope_comps));
+
+        let mut muzzle_tag = Compound::new();
+        muzzle_tag.insert("AttachmentId".into(), Tag::String("tacz:muzzle_silence_ptilopsis".into()));
+        let mut muzzle_item = Compound::new();
+        muzzle_item.insert("tag".into(), Tag::Compound(muzzle_tag));
+
+        let mut laser_cd = Compound::new();
+        laser_cd.insert("AttachmentId".into(), Tag::String("tacz:laser_compact".into()));
+        laser_cd.insert("LaserColor".into(), Tag::Int(0x00FF00));
+
+        let mut custom = Compound::new();
+        custom.insert("GunId".into(), Tag::String("tacz:m107".into()));
+        custom.insert("AttachmentSCOPE".into(), Tag::Compound(scope_item));
+        custom.insert("AttachmentMUZZLE".into(), Tag::Compound(muzzle_item));
+        custom.insert("AttachmentSTOCK".into(), Tag::String("tacz:stock_militech_b5".into()));
+        custom.insert("AttachmentGRIP".into(), Tag::String("tacz:grip_rk1_b25u".into()));
+        custom.insert("AttachmentMAG".into(), Tag::String("tacz:sniper_extended_mag_3".into()));
+        custom.insert("AttachmentLASER".into(), Tag::Compound(laser_cd));
+
+        let parsed = GunItemState::read_requested_attachments_from_custom(&custom);
+        assert_eq!(parsed.len(), 6);
+        let scope = parsed.get(&AttachmentType::Scope).unwrap();
+        assert_eq!(scope.attachment_id.to_string(), "tacz:scope_mk5hd");
+        assert_eq!(scope.zoom_number, 1);
+        assert_eq!(
+            parsed.get(&AttachmentType::Muzzle).unwrap().attachment_id.to_string(),
+            "tacz:muzzle_silence_ptilopsis"
+        );
+        assert_eq!(
+            parsed.get(&AttachmentType::Stock).unwrap().attachment_id.to_string(),
+            "tacz:stock_militech_b5"
+        );
+        assert_eq!(
+            parsed.get(&AttachmentType::Grip).unwrap().attachment_id.to_string(),
+            "tacz:grip_rk1_b25u"
+        );
+        assert_eq!(
+            parsed.get(&AttachmentType::ExtendedMag).unwrap().attachment_id.to_string(),
+            "tacz:sniper_extended_mag_3"
+        );
+        let laser = parsed.get(&AttachmentType::Laser).unwrap();
+        assert_eq!(laser.attachment_id.to_string(), "tacz:laser_compact");
+        assert_eq!(laser.laser_color, Some(0x00FF00));
+    }
+
+    #[test]
+    fn new_for_gun_mounts_builtin_defaults_and_exclusive_overrides_stats() {
+        use crate::gun_fsm::attachment_cache::AttachmentCacheProperty;
+        use crate::gunpack::jsonc::from_jsonc_str;
+        use crate::gunpack::store::GunPackStore;
+
+        let json = r#"{
+            "ammo": "tacz:556x45",
+            "ammo_amount": 30,
+            "bolt": "closed_bolt",
+            "rpm": 700,
+            "bullet": { "damage": 10.0, "speed": 200.0 },
+            "allow_attachment_types": ["scope", "stock"],
+            "builtin_attachments": {
+                "scope": {
+                    "attachments": ["tacz:scope_aug_default", "tacz:oem_sight_aug"],
+                    "display_attachment": "tacz:scope_aug_default"
+                },
+                "stock": "tacz:oem_stock_tactical"
+            },
+            "exclusive_attachments": {
+                "tacz:oem_stock_tactical": {
+                    "damage": { "addend": 5.0 }
+                }
+            }
+        }"#;
+        let gd: GunData = from_jsonc_str(json).unwrap();
+        let state = GunItemState::new_for_gun(ResourceId::parse("tacz:aug").unwrap(), &gd);
+
+        let scope = state.attachment(AttachmentType::Scope).unwrap();
+        assert_eq!(scope.attachment_id.to_string(), "tacz:scope_aug_default");
+        assert!(scope.is_virtual);
+        let stock = state.attachment(AttachmentType::Stock).unwrap();
+        assert_eq!(stock.attachment_id.to_string(), "tacz:oem_stock_tactical");
+        assert!(stock.is_virtual);
+
+        let store = GunPackStore::default();
+        let cache = AttachmentCacheProperty::recompute(&gd, &state, &store, None).unwrap();
+        assert!((cache.damage - 15.0).abs() < 1e-4);
     }
 }

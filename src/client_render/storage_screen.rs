@@ -13,6 +13,8 @@ use crate::gunpack::store::GunPackStore;
 use crate::storage::{Contents, Keys, MAX_TYPES, STORAGES, parse, stack_size};
 
 static OPEN: Mutex<Option<[i32; 3]>> = Mutex::new(None);
+/// Last S2C-synced contents for an ammo storage block (`ID_S2C_AMMO_STORAGE_CONTENTS`).
+static SYNCED_CONTENTS: Mutex<Option<([i32; 3], Contents)>> = Mutex::new(None);
 /// The screen size of the last frame, which clicks are measured against.
 static SIZE: Mutex<[f32; 2]> = Mutex::new([0.0; 2]);
 
@@ -20,6 +22,24 @@ pub fn close() {
     if let Ok(mut open) = OPEN.lock() {
         *open = None;
     }
+    if let Ok(mut synced) = SYNCED_CONTENTS.lock() {
+        *synced = None;
+    }
+}
+
+/// Applies an incoming `ServerMessageAmmoStorageContents` snapshot from the server.
+pub fn apply_synced_contents(pos: [i32; 3], contents: Contents) {
+    if let Ok(mut synced) = SYNCED_CONTENTS.lock() {
+        *synced = Some((pos, contents));
+    }
+}
+
+/// Returns the cached S2C snapshot for `at` if available (for client display and tests).
+pub fn synced_contents(at: [i32; 3]) -> Option<Contents> {
+    SYNCED_CONTENTS
+        .lock()
+        .ok()
+        .and_then(|s| s.as_ref().filter(|(p, _)| *p == at).map(|(_, c)| c.clone()))
 }
 
 fn pos() -> Option<[i32; 3]> {
@@ -49,6 +69,9 @@ fn contents(host: &dyn ClientHost) -> Option<(usize, Contents)> {
     let level = host.local_player()?.entity().level(host)?;
     let state = level.block_state(host, at)?;
     let (tier, _) = parse(&host.block_state_string(state)?)?;
+    if let Some(synced) = synced_contents(at) {
+        return Some((tier, synced));
+    }
     let entity = host.block_entity(level, at)?;
     Some((tier, Contents::read(&entity.data(host)?)))
 }
@@ -66,9 +89,31 @@ fn carried(host: &dyn ClientHost, keys: &Keys) -> Vec<(usize, ResourceId, u32)> 
 }
 
 const WIDTH: f32 = 176.0;
-const HEIGHT: f32 = 186.0;
-const STORED_TOP: f32 = 30.0;
-const CARRIED_TOP: f32 = 102.0;
+const HEIGHT: f32 = 194.0;
+const STORED_TOP: f32 = 39.0;
+const CARRIED_TOP: f32 = 110.0;
+
+/// Compact item count matching `AmmoStorageScreen.java:163-177` (`1.2k`, `3.5m`, `1b`).
+pub fn format_compact_count(count: u64) -> String {
+    let format_unit = |unit: u64, suffix: &str| {
+        let whole = count / unit;
+        let tenths = (count % unit) / (unit / 10);
+        if tenths != 0 && whole < 10 {
+            format!("{whole}.{tenths}{suffix}")
+        } else {
+            format!("{whole}{suffix}")
+        }
+    };
+    if count >= 1_000_000_000 {
+        format_unit(1_000_000_000, "b")
+    } else if count >= 1_000_000 {
+        format_unit(1_000_000, "m")
+    } else if count >= 1_000 {
+        format_unit(1_000, "k")
+    } else {
+        count.to_string()
+    }
+}
 
 fn origin(size: [f32; 2]) -> [f32; 2] {
     [((size[0] - WIDTH) * 0.5).floor(), ((size[1] - HEIGHT) * 0.5).floor()]
@@ -95,10 +140,34 @@ pub fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext, mouse: [f32; 2], 
     let key = format!("block.{}", STORAGES[tier].0.replace(':', "."));
     let title = host.translate(&key).unwrap_or_else(|| "Ammo Storage".to_owned());
     draw.text(&title, [o[0] + 8.0, o[1] + 6.0], 0xFF40_4040, false);
-    let used = format!("{}/{}", stored.used_stacks(stack_size(store)), STORAGES[tier].1);
+    let used_stacks = stored.used_stacks(stack_size(store));
+    let cap_stacks = STORAGES[tier].1;
+    let used = format!("{used_stacks}/{cap_stacks}");
     let w = draw.text_width(&used);
     draw.text(&used, [o[0] + WIDTH - 8.0 - w, o[1] + 18.0], 0xFF40_4040, false);
-    draw.text(&format!("{}/{MAX_TYPES}", stored.0.len()), [o[0] + 8.0, o[1] + 18.0], 0xFF40_4040, false);
+    // Match `AmmoStorageScreen.java:149`: highlight red when all 27 types are occupied.
+    let types_color = if stored.0.len() >= MAX_TYPES {
+        0xFFAA_2F30
+    } else {
+        0xFF40_4040
+    };
+    draw.text(&format!("{}/{MAX_TYPES}", stored.0.len()), [o[0] + 8.0, o[1] + 18.0], types_color, false);
+    // Match `AmmoStorageScreen.java:152-160`: capacity progress bar (green / amber / red).
+    let fill_ratio = if cap_stacks == 0 {
+        0.0
+    } else {
+        (used_stacks as f32 / cap_stacks as f32).clamp(0.0, 1.0)
+    };
+    let bar_color = if fill_ratio >= 1.0 {
+        0xFFC4_5A58
+    } else if fill_ratio >= 0.75 {
+        0xFFD7_A744
+    } else {
+        0xFF65_AA4C
+    };
+    draw.fill([o[0] + 8.0, o[1] + 30.0, 160.0, 6.0], 0xFF37_3737);
+    draw.fill([o[0] + 9.0, o[1] + 31.0, 158.0, 4.0], 0xFF77_7777);
+    draw.fill([o[0] + 9.0, o[1] + 31.0, (158.0 * fill_ratio).round(), 4.0], bar_color);
 
     for (top, len) in [(STORED_TOP, MAX_TYPES), (CARRIED_TOP, 36)] {
         for r in (0..len).map(|n| cell(size, top, n)) {
@@ -121,7 +190,7 @@ pub fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext, mouse: [f32; 2], 
                 }
             }
         }
-        let label = if count >= 10_000 { format!("{}k", count / 1000) } else { count.to_string() };
+        let label = format_compact_count(count as u64);
         let w = draw.text_width(&label);
         draw.text(&label, [r[0] + 17.0 - w, r[1] + 10.0], 0xFFFF_FFFF, true);
         if inside(r, mouse) {
@@ -148,4 +217,18 @@ pub fn click(host: &dyn ClientHost, mouse: [f32; 2], keys: &Keys) -> Option<([i3
         .enumerate()
         .find(|(n, _)| inside(cell(size, CARRIED_TOP, *n), mouse))
         .map(|(_, (slot, ..))| (at, crate::storage::OP_DEPOSIT, *slot, String::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_count_matches_ammo_storage_screen_java() {
+        assert_eq!(format_compact_count(999), "999");
+        assert_eq!(format_compact_count(1_250), "1.2k");
+        assert_eq!(format_compact_count(12_500), "12k");
+        assert_eq!(format_compact_count(3_500_000), "3.5m");
+        assert_eq!(format_compact_count(1_000_000_000), "1b");
+    }
 }

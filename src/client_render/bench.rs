@@ -6,7 +6,7 @@ use mod_api::{
     BlockEntityUpdateTagEvent, Compound, OnBlockPlacedByEvent, ServerHost,
     Text, TooltipEvent,
     BlockEntityDrawContext, BlockEntityPart, BlockEntityRenderBoundingBoxEvent, BlockPart, BlockEntitySubmitEvent, ClientHost,
-    DynamicTextureError, Identifier, ItemBarEvent, ItemDecorationsEvent, ItemPart,
+    DynamicTextureError, Identifier, ItemBarEvent, ItemDecorationsEvent, ItemPart, PackType,
 };
 
 use super::ClientRenderState;
@@ -17,22 +17,22 @@ use crate::runtime::TaczRuntime;
 use crate::storage::STORAGES;
 use crate::workbench::{BENCHES, parse};
 
-const ICON: usize = 64;
+pub(super) const ICON: usize = 32;
 
 /// Corners, `uv`, whether the face glows, which of the model's textures, and its `0xRRGGBB` tint.
-type Quad = ([[f32; 3]; 4], [f32; 4], bool, usize, u32);
+pub(super) type Quad = ([[f32; 3]; 4], [f32; 4], bool, usize, u32);
 /// TaCZ's colour of an undyed ammo box (`AmmoBoxItem.getTagColor`).
 const OLIVE: u32 = 0x727D6B;
-type Texture = (Vec<u8>, usize, usize);
+pub(super) type Texture = (Vec<u8>, usize, usize);
 
 pub struct Bench {
-    sprites: Vec<String>,
+    pub(super) sprites: Vec<String>,
     /// Corners in blocks about the block's floor centre.
-    quads: Vec<Quad>,
+    pub(super) quads: Vec<Quad>,
 }
 
 /// The inventory picture: an orthographic look from above and to the side, painted far to near.
-fn icon(quads: &[Quad], textures: &[Texture], yaw: f32) -> Vec<u8> {
+pub(super) fn icon(quads: &[Quad], textures: &[Texture], yaw: f32) -> Vec<u8> {
     let (yaw, pitch) = (yaw.to_radians(), 25.0_f32.to_radians());
     let turn = |p: [f32; 3]| {
         let x = p[0] * yaw.cos() + p[2] * yaw.sin();
@@ -106,7 +106,7 @@ fn icon(quads: &[Quad], textures: &[Texture], yaw: f32) -> Vec<u8> {
     out
 }
 
-fn upload(host: &mut dyn ClientHost, sprite: &str, w: u32, h: u32, rgba: &[u8]) -> bool {
+pub(super) fn upload(host: &mut dyn ClientHost, sprite: &str, w: u32, h: u32, rgba: &[u8]) -> bool {
     let Ok(id) = Identifier::parse(sprite) else { return false };
     matches!(host.create_dynamic_texture(&id, w, h, rgba), Ok(()) | Err(DynamicTextureError::NameTaken))
 }
@@ -160,7 +160,7 @@ fn face_corners(dir: &str, a: [f32; 3], b: [f32; 3]) -> Option<[[f32; 3]; 4]> {
     })
 }
 
-fn element_quads(model: &serde_json::Value, textures: &mut Vec<String>) -> Vec<Quad> {
+pub(super) fn element_quads(model: &serde_json::Value, textures: &mut Vec<String>) -> Vec<Quad> {
     let numbers = |v: &serde_json::Value| -> [f32; 3] {
         std::array::from_fn(|k| v[k].as_f64().unwrap_or(0.0) as f32)
     };
@@ -202,16 +202,28 @@ fn element_quads(model: &serde_json::Value, textures: &mut Vec<String>) -> Vec<Q
     out
 }
 
-/// A vanilla block model from the gunpack folder, when the player has put TaCZ's there, with its
-/// inventory picture uploaded as `picture`.
+/// A vanilla block model from the gunpack folder (or bundled mod `ClientResources` fallback),
+/// with its inventory picture uploaded as `picture`.
 fn load_elements(host: &mut dyn ClientHost, cr: &mut ClientRenderState, rel: &str, picture: &str, yaw: f32) -> Option<Bench> {
     let dir = host.instance_dir().join("tacz");
-    let read = |rel: &str| {
-        let rel = format!("assets/tacz/models/{rel}.json");
-        std::fs::read_dir(&dir).ok()?.flatten().find_map(|pack| {
-            let text = std::fs::read_to_string(pack.path().join(&rel)).ok()?;
-            serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')).ok()
-        })
+    let read = |model_rel: &str| {
+        let pack_rel = format!("assets/tacz/models/{model_rel}.json");
+        if let Some(bytes) = crate::gunpack::loader::read_pack_resource(&dir, &pack_rel)
+            && let Ok(text) = std::str::from_utf8(&bytes)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+        {
+            return Some(val);
+        }
+        // Bundled ammo_storage element models live under `models/bench/` so they do not override
+        // the hidden-GUI `models/block/ammo_storage*.json` item models.
+        let mod_rel = model_rel
+            .strip_prefix("block/ammo_storage")
+            .map(|suffix| format!("tacz:models/bench/ammo_storage{suffix}.json"))
+            .unwrap_or_else(|| format!("tacz:models/{model_rel}.json"));
+        let ident = Identifier::parse(&mod_rel).ok()?;
+        let bytes = host.resource(PackType::ClientResources, &ident)?;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')).ok()
     };
     let mut model = read(rel)?;
     // The gold and diamond storages only swap the texture of their parent's shape.
@@ -225,7 +237,18 @@ fn load_elements(host: &mut dyn ClientHost, cr: &mut ClientRenderState, rel: &st
     let mut textures = Vec::new();
     let mut sprites = Vec::new();
     for name in &names {
-        let tex = cr.assets.get_texture(&ResourceId::parse(name).ok()?)?;
+        let res_id = ResourceId::parse(name).ok()?;
+        let mut tex = if let Some(found) = cr.assets.get_texture(&res_id).cloned() {
+            found
+        } else {
+            let mod_tex_id = format!("tacz:textures/{}.png", res_id.path().trim_start_matches('/'));
+            let ident = Identifier::parse(&mod_tex_id).ok()?;
+            let bytes = host.resource(PackType::ClientResources, &ident)?;
+            super::display_data::DecodedTexture::decode_png(&bytes).ok()?
+        };
+        while tex.width > 256 || tex.height > 256 {
+            tex = super::downscale_rgba_2x(&tex);
+        }
         let sprite = format!("tacz:box/{}", name.trim_start_matches("tacz:"));
         if !upload(host, &sprite, tex.width, tex.height, &tex.rgba) {
             return None;
@@ -260,7 +283,7 @@ pub fn prepare(host: &mut dyn ClientHost, cr: &mut ClientRenderState) {
         .collect();
 }
 
-fn quads(draw: &mut dyn BlockEntityDrawContext, model: &Bench) {
+pub(super) fn quads(draw: &mut dyn BlockEntityDrawContext, model: &Bench) {
     let light = draw.light();
     for (corners, uv, glows, which, tint) in &model.quads {
         if *glows {
@@ -274,7 +297,7 @@ fn quads(draw: &mut dyn BlockEntityDrawContext, model: &Bench) {
 }
 
 /// Draws `model` in a first-person hand: vanilla's arm placement, then `pose`.
-fn held(
+pub(super) fn held(
     model: &Bench,
     left: bool,
     equip: f32,
