@@ -258,6 +258,51 @@ pub struct GunDisplay {
     pub sounds: HashMap<String, SoundEntry>,
 }
 
+/// Rangefinder display configuration (`Rangefinder.java:7-42`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RangefinderConfig {
+    #[serde(default = "default_rangefinder_max_distance")]
+    pub max_distance: f32,
+    #[serde(default = "default_rangefinder_refresh_tick")]
+    pub refresh_tick: i32,
+    #[serde(default)]
+    pub show_impact_prediction: bool,
+    #[serde(default)]
+    pub impact_prediction_color: Option<String>,
+    #[serde(default = "default_one_f32")]
+    pub impact_prediction_scale: f32,
+}
+
+fn default_rangefinder_max_distance() -> f32 {
+    512.0
+}
+
+fn default_rangefinder_refresh_tick() -> i32 {
+    2
+}
+
+impl RangefinderConfig {
+    pub fn effective_max_distance(&self) -> f32 {
+        if self.max_distance < 0.0 { 512.0 } else { self.max_distance }
+    }
+
+    pub fn effective_refresh_tick(&self) -> i32 {
+        if self.refresh_tick <= 0 { 2 } else { self.refresh_tick }
+    }
+
+    pub fn effective_scale(&self) -> f32 {
+        if self.impact_prediction_scale <= 0.0 { 1.0 } else { self.impact_prediction_scale }
+    }
+
+    pub fn color_argb(&self) -> u32 {
+        let Some(raw) = self.impact_prediction_color.as_deref() else {
+            return 0xFFFFFFFF;
+        };
+        let hex = raw.trim().trim_start_matches('#').trim_start_matches("0x").trim_start_matches("0X");
+        0xFF00_0000 | (u32::from_str_radix(hex, 16).unwrap_or(0xFFFFFF) & 0xFFFFFF)
+    }
+}
+
 /// In-world model text overlay (`GunDisplay.text_show`), e.g. digital ammo counter on
 /// `ak47`, `rpk`, `type_81`, and `minigun`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -274,6 +319,8 @@ pub struct TextShowEntry {
     pub light: Option<u8>,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub rangefinder: Option<RangefinderConfig>,
 }
 
 impl TextShowEntry {
@@ -284,6 +331,29 @@ impl TextShowEntry {
         };
         let hex = raw.trim().trim_start_matches('#').trim_start_matches("0x").trim_start_matches("0X");
         u32::from_str_radix(hex, 16).unwrap_or(0xFFFFFF) & 0xFFFFFF
+    }
+
+    /// Formats the overlay string matching TaCZ `PapiManager.getTextShow` placeholders.
+    pub fn format_label(&self, ammo_count: u32, rangefinder_text: Option<&str>) -> String {
+        let ammo_str = format!("{ammo_count:02}");
+        if let Some(rf) = rangefinder_text
+            && self.rangefinder.is_some()
+        {
+            if let Some(tpl) = self.text.as_deref()
+                && tpl.contains("%rangefinder%")
+            {
+                return tpl
+                    .replace("%rangefinder%", rf)
+                    .replace("%ammo_count%", &ammo_str);
+            }
+            return rf.to_owned();
+        }
+        match self.text.as_deref() {
+            Some(tpl) if !tpl.is_empty() && !tpl.starts_with("text_show.") => tpl
+                .replace("%ammo_count%", &ammo_str)
+                .replace("%rangefinder%", rangefinder_text.unwrap_or("---")),
+            _ => ammo_str,
+        }
     }
 }
 

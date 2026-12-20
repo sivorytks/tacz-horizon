@@ -475,33 +475,36 @@ fn draw_bone_recursive(
         if let Some(map) = text_show
             && let Some(entry) = map.get(&bone.name)
         {
-            let label = format!("{ammo_count:02}");
-            let text_val = mod_api::Text::literal(label);
-            let s = (entry.scale.max(0.1)) / 64.0;
-            let glowing = entry.light.unwrap_or(0) >= 15;
-            let prev_l = if let Some(light_lv) = entry.light
-                && !glowing
-            {
-                let cur = draw.draw.light();
-                let b16 = (u32::from(light_lv.min(15)) * 16) << 8;
-                draw.draw.set_light((cur & 0x00FF) | b16);
-                Some(cur)
-            } else {
-                None
-            };
-            draw.push();
-            draw.translate(pivot_blk);
-            draw.scale([s, -s, s]);
-            let w = draw.draw.text_width(&text_val).unwrap_or(0.0);
-            let ax = match entry.align.as_deref() {
-                Some("right") => -w,
-                Some("left") => 0.0,
-                _ => -w * 0.5,
-            };
-            let _ = draw.draw.text(&text_val, [ax, -4.0], entry.color_rgb(), glowing, None);
-            draw.pop();
-            if let Some(cur) = prev_l {
-                draw.draw.set_light(cur);
+            let label = entry.format_label(ammo_count, None);
+            if !label.trim().is_empty() {
+                let text_val = mod_api::Text::literal(label);
+                let s = (entry.scale.max(0.1)) / 64.0;
+                let glowing = entry.light.unwrap_or(0) >= 15;
+                let prev_l = if let Some(light_lv) = entry.light
+                    && !glowing
+                {
+                    let cur = draw.draw.light();
+                    let b16 = (u32::from(light_lv.min(15)) * 16) << 8;
+                    draw.draw.set_light((cur & 0x00FF) | b16);
+                    Some(cur)
+                } else {
+                    None
+                };
+                draw.push();
+                draw.translate(pivot_blk);
+                draw.scale([s, -s, s]);
+                let w = draw.draw.text_width(&text_val).unwrap_or(0.0);
+                // Match `TextShowRender.java:64-68, 73` (`y = -9 / 2.0 = -4.5`, CENTER/RIGHT/LEFT align).
+                let ax = match entry.align.as_deref() {
+                    Some("right") => -w,
+                    Some("left") => 0.0,
+                    _ => -w * 0.5,
+                };
+                let _ = draw.draw.text(&text_val, [ax, -4.5], entry.color_rgb(), entry.shadow || glowing, None);
+                draw.pop();
+                if let Some(cur) = prev_l {
+                    draw.draw.set_light(cur);
+                }
             }
         }
         if is_additional_mag

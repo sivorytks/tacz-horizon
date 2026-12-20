@@ -1377,16 +1377,23 @@ impl DamageTargetBackend for Damage<'_, '_> {
             return true;
         }
         let shooter = self.0.owner;
-        let mut ok = e.hurt(&mut **h, damage_type, amount, None, shooter).unwrap_or(false);
+        let type_id = e.kind(&**h).map(|k| k.id(&**h)).unwrap_or_default();
+        let tags = e.tags(&**h).unwrap_or_default();
+        let (effective_type, pretend_melee) =
+            crate::ballistics::damage::resolve_entity_damage_routing(&type_id, &tags, damage_type);
+        let direct = if pretend_melee { shooter } else { None };
+        let mut ok = e.hurt(&mut **h, effective_type, amount, direct, shooter).unwrap_or(false);
         if !ok {
-            let fallback = if damage_type.contains("ignore_armor") {
+            let fallback = if effective_type.contains("ignore_armor")
+                || effective_type == "minecraft:indirect_magic"
+            {
                 "minecraft:indirect_magic"
             } else {
                 "minecraft:arrow"
             };
             let _ = e.set_damage_cooldown_time(&mut **h, 0);
             let _ = e.set_invulnerable_time(&mut **h, 0);
-            ok = e.hurt(&mut **h, fallback, amount, None, shooter).unwrap_or(false);
+            ok = e.hurt(&mut **h, fallback, amount, direct, shooter).unwrap_or(false);
         }
         ok
     }

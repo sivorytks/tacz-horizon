@@ -23,6 +23,48 @@ pub const TAG_USE_MAGIC_DAMAGE_ON: &str = "tacz:use_magic_damage_on";
 pub const TAG_USE_VOID_DAMAGE_ON: &str = "tacz:use_void_damage_on";
 pub const TAG_PRETEND_MELEE_DAMAGE_ON: &str = "tacz:pretend_melee_damage_on";
 
+/// Built-in entity types from TaCZ's `data/tacz/tags/entity_type/use_magic_damage_on.json`
+/// (`minecraft:enderman` takes indirect magic damage so bullets bypass projectile immunity).
+pub const DEFAULT_USE_MAGIC_DAMAGE_TYPES: &[&str] = &["minecraft:enderman"];
+
+fn has_damage_tag(entity_tags: &[String], tag: &str) -> bool {
+    let bare = tag.strip_prefix("tacz:").unwrap_or(tag);
+    entity_tags.iter().any(|t| {
+        let s = t.strip_prefix('#').unwrap_or(t.as_str());
+        s == tag || s == bare
+    })
+}
+
+/// Resolves effective bullet damage type and whether to pretend melee attribution
+/// (`EntityKineticBullet.java:572-588`).
+pub fn resolve_entity_damage_routing(
+    entity_type_id: &str,
+    entity_tags: &[String],
+    damage_type: &str,
+) -> (&'static str, bool) {
+    let pretend_melee = has_damage_tag(entity_tags, TAG_PRETEND_MELEE_DAMAGE_ON);
+    let effective_type = if has_damage_tag(entity_tags, TAG_USE_MAGIC_DAMAGE_ON)
+        || DEFAULT_USE_MAGIC_DAMAGE_TYPES.contains(&entity_type_id)
+    {
+        "minecraft:indirect_magic"
+    } else if has_damage_tag(entity_tags, TAG_USE_VOID_DAMAGE_ON) {
+        if damage_type.contains("ignore_armor") {
+            DAMAGE_TYPE_BULLET_VOID_IGNORE_ARMOR
+        } else {
+            DAMAGE_TYPE_BULLET_VOID
+        }
+    } else if damage_type == DAMAGE_TYPE_BULLET_IGNORE_ARMOR {
+        DAMAGE_TYPE_BULLET_IGNORE_ARMOR
+    } else if damage_type == DAMAGE_TYPE_BULLET_VOID_IGNORE_ARMOR {
+        DAMAGE_TYPE_BULLET_VOID_IGNORE_ARMOR
+    } else if damage_type == DAMAGE_TYPE_BULLET_VOID {
+        DAMAGE_TYPE_BULLET_VOID
+    } else {
+        DAMAGE_TYPE_BULLET
+    };
+    (effective_type, pretend_melee)
+}
+
 /// Default fire duration (in seconds) applied when `ignite.ignite_entity` is active.
 pub const DEFAULT_IGNITE_SECONDS: u32 = 2;
 
@@ -548,5 +590,35 @@ mod tests {
         let r2 = apply_two_phase_bullet_damage(&mut backend, 99, &split, 0.35, false, Some(2), Some(7));
         assert!(r2.target_killed);
         assert!(backend.health.abs() < 1e-5);
+    }
+
+    #[test]
+    fn entity_damage_routing_matches_tacz_tags_and_enderman_default() {
+        // Default `data/tacz/tags/entity_type/use_magic_damage_on.json` routes Endermen to indirect_magic.
+        assert_eq!(
+            resolve_entity_damage_routing("minecraft:enderman", &[], DAMAGE_TYPE_BULLET),
+            ("minecraft:indirect_magic", false)
+        );
+        // Custom scoreboard/entity tags override damage type and melee attribution.
+        assert_eq!(
+            resolve_entity_damage_routing(
+                "minecraft:zombie",
+                &[TAG_USE_MAGIC_DAMAGE_ON.to_owned(), TAG_PRETEND_MELEE_DAMAGE_ON.to_owned()],
+                DAMAGE_TYPE_BULLET,
+            ),
+            ("minecraft:indirect_magic", true)
+        );
+        assert_eq!(
+            resolve_entity_damage_routing(
+                "minecraft:warden",
+                &[TAG_USE_VOID_DAMAGE_ON.to_owned()],
+                DAMAGE_TYPE_BULLET_IGNORE_ARMOR,
+            ),
+            (DAMAGE_TYPE_BULLET_VOID_IGNORE_ARMOR, false)
+        );
+        assert_eq!(
+            resolve_entity_damage_routing("minecraft:skeleton", &[], DAMAGE_TYPE_BULLET),
+            (DAMAGE_TYPE_BULLET, false)
+        );
     }
 }

@@ -23,6 +23,7 @@ pub mod mounted;
 pub mod particles;
 pub mod pip_scope;
 pub mod props;
+pub mod rangefinder;
 pub mod recoil;
 pub mod reticle;
 
