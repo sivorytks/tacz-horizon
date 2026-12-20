@@ -1860,8 +1860,8 @@ impl TaczMod {
                                     shost,
                                     gp,
                                     next_id,
-                                    mod_api::BlockUpdateFlags::NEIGHBORS
-                                        | mod_api::BlockUpdateFlags::CLIENTS,
+                                    mod_api::BlockUpdateFlags::CLIENTS
+                                        | mod_api::BlockUpdateFlags::KNOWN_SHAPE,
                                 );
                                 changed = true;
                             }
@@ -1893,7 +1893,8 @@ impl TaczMod {
                             shost,
                             pos,
                             next_id,
-                            mod_api::BlockUpdateFlags::NEIGHBORS | mod_api::BlockUpdateFlags::CLIENTS,
+                            mod_api::BlockUpdateFlags::CLIENTS
+                                | mod_api::BlockUpdateFlags::KNOWN_SHAPE,
                         );
                         return Flow::Cancel;
                     }
@@ -1917,7 +1918,8 @@ impl TaczMod {
                             shost,
                             pos,
                             next_id,
-                            mod_api::BlockUpdateFlags::NEIGHBORS | mod_api::BlockUpdateFlags::CLIENTS,
+                            mod_api::BlockUpdateFlags::CLIENTS
+                                | mod_api::BlockUpdateFlags::KNOWN_SHAPE,
                         );
                         if let Some(be) = shost.block_entity(level, pos) {
                             let mut nbt = mod_api::Compound::new();

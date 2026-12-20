@@ -140,18 +140,19 @@ pub fn draw(host: &dyn ClientHost, draw: &mut dyn DrawContext, mouse: [f32; 2], 
     let key = format!("block.{}", STORAGES[tier].0.replace(':', "."));
     let title = host.translate(&key).unwrap_or_else(|| "Ammo Storage".to_owned());
     draw.text(&title, [o[0] + 8.0, o[1] + 6.0], 0xFF40_4040, false);
+    // Match `AmmoStorageScreen.java:149`: stack usage left, type count right (red when full).
     let used_stacks = stored.used_stacks(stack_size(store));
     let cap_stacks = STORAGES[tier].1;
     let used = format!("{used_stacks}/{cap_stacks}");
-    let w = draw.text_width(&used);
-    draw.text(&used, [o[0] + WIDTH - 8.0 - w, o[1] + 18.0], 0xFF40_4040, false);
-    // Match `AmmoStorageScreen.java:149`: highlight red when all 27 types are occupied.
+    draw.text(&used, [o[0] + 8.0, o[1] + 18.0], 0xFF40_4040, false);
     let types_color = if stored.0.len() >= MAX_TYPES {
         0xFFAA_2F30
     } else {
         0xFF40_4040
     };
-    draw.text(&format!("{}/{MAX_TYPES}", stored.0.len()), [o[0] + 8.0, o[1] + 18.0], types_color, false);
+    let types_str = format!("{}/{MAX_TYPES}", stored.0.len());
+    let tw = draw.text_width(&types_str);
+    draw.text(&types_str, [o[0] + WIDTH - 8.0 - tw, o[1] + 18.0], types_color, false);
     // Match `AmmoStorageScreen.java:152-160`: capacity progress bar (green / amber / red).
     let fill_ratio = if cap_stacks == 0 {
         0.0

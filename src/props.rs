@@ -348,6 +348,25 @@ pub struct TrackedCart {
     pub yaw: f32,
 }
 
+/// Computes redstone power output (`1..=15`) matching `TargetBlock.java:83-105`.
+/// `direction` uses standard face order (`0=down, 1=up, 2=north, 3=south, 4=west, 5=east`).
+pub fn target_redstone_strength(hit: [f64; 3], direction: u8, is_upper: bool) -> i32 {
+    if !is_upper {
+        return 1;
+    }
+    let frac = |v: f64| v - v.floor();
+    let d0 = (frac(hit[0]) - 0.5).abs();
+    let d1 = (frac(hit[1]) - 0.32).abs();
+    let d2 = (frac(hit[2]) - 0.5).abs();
+    let d3 = match direction {
+        0 | 1 => d0.max(d2),
+        2 | 3 => d0.max(d1),
+        _ => d1.max(d2),
+    };
+    let d4 = ((0.25 - d3) / 0.25).clamp(0.0, 1.0);
+    (15.0 * d4).ceil().max(1.0) as i32
+}
+
 /// Single-block directional placement (`target`).
 #[derive(Clone)]
 pub struct FacingPropBlock;
@@ -361,7 +380,10 @@ impl BlockPart for FacingPropBlock {
     ) -> Option<Option<BlockState>> {
         let name = level.state_string(event.state)?;
         let base = name.split('[').next()?;
-        let facing = FACINGS[facing_towards_placer(crate::workbench::placement_yaw(event.context))];
+        // Match `TargetBlock.java:185`: `context.getHorizontalDirection()` (faces away from placer).
+        let facing_idx = ((crate::workbench::placement_yaw(event.context) / 90.0).round() as i32)
+            .rem_euclid(4) as usize;
+        let facing = FACINGS[facing_idx];
         level.block_state_id(&format!("{base}[facing={facing}]")).map(Some)
     }
 }
@@ -555,5 +577,10 @@ mod tests {
         assert!(!TARGET_MINECART_CAN_BE_RIDDEN);
         assert!(target_minecart_is_invulnerable_to(true));
         assert!(!target_minecart_is_invulnerable_to(false));
+
+        // Match `TargetBlock.java:83-105`.
+        assert_eq!(target_redstone_strength([0.5, 0.32, 0.5], 2, false), 1);
+        assert_eq!(target_redstone_strength([0.5, 0.32, 0.5], 2, true), 15);
+        assert_eq!(target_redstone_strength([0.9, 0.9, 0.5], 2, true), 1);
     }
 }
