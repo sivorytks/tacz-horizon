@@ -1,0 +1,167 @@
+# Deep End-to-End Parity Audit Queue (`2026-12-20`)
+
+> **Purpose:** Compaction-proof checkpoint persisted on disk. Even after `/compact` or a fresh conversation, read **this file first** — never rely on chat history alone.
+
+## Repo & Baseline State
+- **Path:** `C:\Users\admin\Desktop\Ports\tacz-horizon`
+- **Branch:** `master` (private GitHub `origin`: `sivorytks/tacz-horizon`)
+- **HEAD:** `329e190` (`feat: route TaCZ damage tags, extend text_show, add rangefinder math`)
+- **Tests at baseline:** `167 passed; 0 failed`, `cargo check --lib` `0 errors, 0 warnings`
+- **Packaged artifact:** `mod-port/tacz.hmod` (`670,473 B`, SHA-256 `a489e4b470f58e62ae1d190556cba8614b54a45c6c8f37d834b36c0691d40ee7`)
+- **Untouched playable instance:** `id-0-1-2-test` (`native-7ec3f5b-2d735c1f024f`)
+- **Other branch:** `origin/port/c666da0` (`54d7752`, preserves `SoundEffects`, `reads_scene_depth`, `dropped_item.rs`)
+- **Decompiled reference:** `target/decompiled_tacz/` (807 `.java` files, gitignored)
+
+## Running / Pending Audit Agents (4 Pipelines)
+When each subagent completes, immediately append its **verified findings** to the corresponding section below and save to disk **before** starting edits.
+
+| # | Pipeline | Subagent ID | Status |
+|---|---|---|---|
+| 1 | Shooter / Reload / Bolt / Aim / Speed / Crawl | `62f9e6af-a6e7-48b2-84a4-32966895c192` | `DONE (25 findings)` |
+| 2 | Animation / Camera / Recoil / Sway / PiP / Model | `90c423b5-1898-4c4f-8043-32b50775b639` | `DONE (26 findings)` |
+| 3 | Ballistics / World / Sound / Particles / Decals | `ca011440-e160-4019-82bb-d68fc2104df6` | `DONE (29 findings)` |
+| 4 | Modifiers / HUD / Crosshair / Refit / Workbench / Storage / Props / Cmds | `cf87df87-069f-4db4-b1de-f0b98b0bde75` | `DONE (26 findings)` |
+
+## Findings Log (append verified items as `[ ]`, mark `[x]` only after code + test + commit)
+
+### Pipeline 1: Shooter / Reload / Bolt / Aim / Speed / Crawl
+*Audited by `62f9e6af-a6e7-48b2-84a4-32966895c192` — 25 verified findings (7 CRITICAL, 8 HIGH, 6 MEDIUM, 4 LOW).*
+
+#### CRITICAL
+- [ ] **P1-C1** `force_aim_exit_on_reload`/`on_bolt` defeated in `aux_actions.rs:40-43,52-54`, `reload_bolt.rs:142-145,270-273` (hard-snaps `aiming_progress=0`), `runtime.rs:1848-1854` (unconditional `cr.is_aiming=false`), AND `lib.rs:672-674` unconditionally overwrites `cr.is_aiming = input.is_aiming` (reverts Refit/reload/switch clears!).
+- [ ] **P1-C2** Burst `min_interval` measured from last burst round (`shoot.rs:322`), BPM clamped to `1200` (`shoot.rs:94,100-106`), `min_interval==0` fallback wrong + `>=5ms` clamp (`shoot.rs:110-116`), `count.max(1)` (`:263`), 20 Hz tick quantization (`runtime.rs:724`).
+- [ ] **P1-C3** Manual-action `bolt_feed_time`/`bolt_action_time` completely ignored (hardcoded `0.45s`/`0.85s` in `reload_bolt.rs:12-14`, `service.rs:96-97`, missing fields in `gun_data.rs`).
+- [ ] **P1-C4** `dummy_ammo`/`max_dummy_ammo` completely dead in gameplay (`runtime.rs:270,286,1146,1548`, `workshop.rs:257`, `reload_bolt.rs`).
+- [ ] **P1-C5** Timestamp `alpha` validation/resync broken (`base_timestamp_ms=0`, ignores `SERVER_SHOOT_NETWORK_CHECK`, hardcodes `tick_ms=50`, never sends `s2c_sync_base_timestamp`, `on_client_sync_base_timestamp` is empty no-op at `runtime.rs:1752`).
+- [ ] **P1-C6** `charge_progress` dropped on server (`runtime.rs:1535`), hardcoded `1.0` on client (`client_hooks.rs:274`), wrong cooldown/preCheck (`client_hooks.rs:251-257`), premature subtract before server accept, `Hold` fires on cooldown (`shoot.rs:376`), `Delay` doesn't decay on cooldown (`shoot.rs:384-395`).
+- [ ] **P1-C7** Heat `lerpRPM` & `lerpInaccuracy` (`min/max_rpm_mod`, `min/max_inaccuracy` at `gun_data.rs:643-649`) completely unused.
+
+#### HIGH
+- [ ] **P1-H1** `unload_ammo` (`workshop.rs:257-272`) missing all state/cooldown/alive/spectator/inventory guards, doesn't unload `has_bullet_in_barrel`, refunds `Fuel`, ignores `dummy_ammo`.
+- [ ] **P1-H2** Crawl missing alive/spectator/passenger/jumping/swimming/onGround/sleeping/fallFlying checks, missing 10-tick cooldown (`input.rs:231-241`), missing `ENABLE_CRAWL_WITHOUT_GUN`, missing pitch clamp `45°/30°` (`client_hooks.rs:1143-1155`).
+- [ ] **P1-H3** Sprinting never suppressed during aim/reload feeding (`runtime.rs:707`, `client_hooks.rs:646`), never cancels reload, `tick_sprint` snaps `sprint_time_s=0` (`aux_actions.rs:78-87`) instead of decaying.
+- [ ] **P1-H4** Melee ignores MUZZLE/STOCK `MeleeData`, drops `gun_data.melee.distance` (`aux_actions.rs:226`), lands 1 tick early (`:216-222`), cancels ADS (`:205-206`), omits LOS/knockback/`ATTACK_DAMAGE`/effects/exhaustion (`runtime.rs:1218-1238`).
+- [ ] **P1-H5** `ReloadType::Fuel` consumes `needed` items instead of `1` (`reload_bolt.rs:197-203`).
+- [ ] **P1-H6** `ReloadType::Inventory` unconditionally wipes `has_bullet_in_barrel=false` (`runtime.rs:1163-1170`).
+- [ ] **P1-H7** `cool_in_inventory` cools guns with `inventory_cooling_per_tick <= 0` (`aux_actions.rs:165-169`); `heat_timestamp` never reset on draw/death (`shooter_state.rs:105-116`, `runtime.rs:639-648`).
+- [ ] **P1-H8** `cancel_reload` cancels `Finishing` too (`reload_bolt.rs:157-164`); `s2c_gun_finish_reload` never sent (`runtime.rs:416-498`).
+
+#### MEDIUM
+- [ ] **P1-M1** `gun_data.rs` serde defaults wrong vs Java (`BoltType::OpenBolt`, `crawl_recoil=0.5`, `hurt_bob=0.05`, `ammo=30`, `rpm=300`, `draw/put_away=0.4`, `aim/sprint=0.2`, `ChargingData`, `BurstData`, `GunMeleeData`, `GunHeatData`, `attachment_cache.rs:314` RPM fallback `300`).
+- [ ] **P1-M2** Client ADS ignores `AdsModifier` (`client_render/mod.rs:991` uses raw `gd.aim_time` only on switch).
+- [ ] **P1-M3** Draw put-away carry-over always `0.0` (`runtime.rs:679,1578`), double draw reset, same-`gun_id` stack swap skipped.
+- [ ] **P1-M4** `try_reload` uses `gun_data.rpm` not `cache.rpm` (`reload_bolt.rs:117`); closed-bolt full mag + empty barrel chambers 1 free round (`:121`); `try_bolt` misses shoot cooldown & inventory/dummy ammo (`:257,:262`); `Finishing` extra tick (`:232`); `shoot.rs` omits `-5ms` grace & `SERVER_SHOOT_COOLDOWN_CHECK` (`:120-137,:249`); overheat checks missing `gun_data.heat.is_some()` (`:238`); no dry-fire on `Overheated` (`runtime.rs:1180`).
+- [ ] **P1-M5** `try_fire_select` blocks during reload/bolt/draw on server (`shoot.rs:406-411`), lacks client lock/charge check, stops gun sound (`runtime.rs:1858`).
+- [ ] **P1-M6** `set_movement_env` 1-tick crawl lag (`client_hooks.rs:652-666`); death/switch missing state resets (`client_hooks.rs:109-112,348,579-608,852`, `runtime.rs:639-648`).
+
+#### LOW
+- [ ] **P1-L1..L4** `LocalPlayerInspect` empty/aim gates (`client_hooks.rs:544-555`); `AUTO_RELOAD` spams every tick (`:188-202`); `anim_fsm.env.reload_state` never emits `2`/`4` (`anim_fsm.rs:537-541`); rounding `.round()` vs truncation & cooldown check order (`reload_bolt.rs:189`, `shoot.rs:69,226-258`, `input.rs:109-114`, `client_hooks.rs:204-216`).
+
+### Pipeline 2: Animation / Camera / Recoil / Sway / PiP / Model
+*Audited by `90c423b5-1898-4c4f-8043-32b50775b639` — 26 verified findings (7 CRITICAL, 7 HIGH, 5 MEDIUM, 7 LOW).*
+
+#### CRITICAL
+- [ ] **P2-C1** `ads_dynamics` spring is dead (`snap_to` instead of `update` at `client_render/mod.rs:1080-1087` vs `FirstPersonRenderGunEvent.java:118-119`: `f1` drives FOV/sens/Lua, `f2 = AIMING_DYNAMICS.update(f1)` drives gun transform/constraint/sway).
+- [ ] **P2-C2** ADS recoil zoom dampening, `camera` bone scaling, and attachment recoil modifiers ignore equipped scopes / `RecoilModifier` (`runtime.rs:1768-1779`, `client_hooks.rs:1407-1432`, `first_person.rs:818` use `d.iron_zoom` only + clamp `[0.25, 1.0]`).
+- [ ] **P2-C3** No `constraint` bone evaluation (`first_person.rs:166` only hides it); ad-hoc `1 - ads*0.92` (`0.45` shoot) in `anim_fsm.rs:330,401-411,858-877` vs `FirstPersonRenderGunEvent.java:343-418`.
+- [ ] **P2-C4** Horizon's own `bob_view` is NOT cancelled on the hand when holding a gun (`FirstPersonRenderGunEvent.java:77-85`) — stacks on top of TaCZ `walk_*`/`run_*`.
+- [ ] **P2-C5** Missing `SmEnv` inputs: `last_shoot_ms`, `shoot_interval_ms`, `mag_ext` are NEVER written anywhere; `has_ammo_to_consume` checks mag/barrel instead of reserve (`client_render/mod.rs:497`); `reload_state` never emits `2`/`4` (`anim_fsm.rs:537-541`).
+- [ ] **P2-C6** `camera` bone applies `position` (Java only binds `ROTATION`!), reverses Euler order (`Rx*Ry*Rz` vs `Qz*Qy*Qx`), ignores `bobView` option (`first_person.rs:816-823,880-901`, `client_hooks.rs:1400-1437`).
+- [ ] **P2-C7** World FOV & gun model FOV lack `WORLD_FOV_DYNAMICS`/`ITEM_MODEL_FOV_DYNAMICS` (`CAMERA_FOV_DYNAMICS_PARAMS` unused) and `AdsFov`; `first_person.rs:875-878` uses non-uniform `[fov_scale, fov_scale, 1.0]` instead of changing hand projection FOV.
+
+#### HIGH
+- [ ] **P2-H1** `prelude.rs:151-165` `setAnimationProgress`/`adjustAnimationProgress` clamp `< 0` to `0` (breaks `put_away` delay when `put_away_time > length`) and un-hold `hold` tracks.
+- [ ] **P2-H2** `prelude.rs` order (`advance` before `state.update`), outgoing `prev_time` advances vs Java `this.running=false` frozen `valueFrom`, `stopAnimation` clears crossfade (`:126-131`), target clip finishing clears in-flight transition (`:274-280`), `getTrack` auto-allocates. *(Note: reconcile with `AnimationController.java:158-174` vs `ObjectAnimationRunner.java:98,105,224` directly before changing `prev_time`!)*
+- [ ] **P2-H3** Blend-track ordering accumulates all `blending=true` after non-blending (`anim_fsm.rs:329,400-443` vs `AnimationController.java:131-133`); `skip_recover` checked per-bone instead of per-channel (`anim_fsm.rs:245,254,377,386`).
+- [ ] **P2-H4** Shoot sway & Y-rotation noise replaced by synthetic kick/pitch exp decay (`recoil.rs:257-291`, `first_person.rs:859-871` vs `FirstPersonRenderGunEvent.java:64-67,279-288`: 300ms `easeOutCubic`, `SHOOT_X_SWAY_NOISE`, `SHOOT_Y_ROTATION_NOISE`).
+- [ ] **P2-H5** Turn sway & jump dip attenuated 96% in ADS (`sway.rs:98,121-128`), `jump_dip` clamped `[-1,1]`, `vel/0.42` clamped `[-1,1]`, applied in camera space before `view_pos` instead of `root`.
+- [ ] **P2-H6** First-person positioning omits `SWITCH_VIEW_DYNAMICS`, `AdsPath`, quaternion SLERP (uses Euler `lerp3`), `REFIT_OPENING_DYNAMICS` / `easeOutCubic` (`gui.rs:184-189` smoothstep), and puts `hip_drop` before refit lerp (`first_person.rs:790-810`).
+- [ ] **P2-H7** `mounted.rs`/`bedrock_geo.rs`: hardcoded 6 `SCOPE_SLOT_ADAPTERS` Y-only, ignores `scope_pos` bind rotation, adds Euler angles in `resolve_view` (`bedrock_geo.rs:588-595`), hardcodes `"scope_view"` in `find_active_lens_shade` (`pip_scope.rs:526-531`), filename heuristic for `isScope` (`mounted.rs:186`).
+
+#### MEDIUM
+- [ ] **P2-M1** Missing Lua methods in `prelude.rs` (`getRealSystemTimestamp`, `isInputJumping`, `isCrouching`, `getChargeProgress`, `getMaxCharge`, `getChargeThreshold`, `getHeatProgress`, `getNbtAccessor`, `addTrackLine`); `adjustClientShootInterval` no-op (breaks Devotion ramp-up); `FIRE_MODE` ordinal mismatch (`AUTO=0,SEMI=1,BURST=2` vs `1,2,3`).
+- [ ] **P2-M2** Part visibility: `bullet_in_barrel` checks `ammo_count`, missing `bullet_chain`, `additional_magazine` gated on reload/inspect instead of animation channel, magazine clone keeps bind rotation, missing `isShowMuzzle`/`carry` hiding (`first_person.rs:197,515-525,909-910`, `mounted.rs:80-127`).
+- [ ] **P2-M3** `animation.rs`: `< kfs[0]` returns `pre` vs `post` (`:343`), Catmull-Rom passes `k1.post` vs `k1.pre` (`:366-368`), missing `spherical_linear`/`spherical_squad`, `animation_length` clamped `.max(0.01)` & misses `sound_effects` timestamps, fallback runner doesn't pause sounds during blend.
+- [ ] **P2-M4** Sensitivity (`camera.rs:65-70`, `client_hooks.rs:1149`): omits `ZOOM_SENSITIVITY_BASE_MULTIPLIER`, uses `ComputeFovEvent` FOV instead of `options.fov()`, omits crawl pitch clamp; `PipCameraRequest` drops recoil & `camera` bone roll/yaw/pitch (`client_hooks.rs:1202-1212`); `active_aim_time_s` ignores `AdsModifier`.
+- [ ] **P2-M5** `SecondOrderDynamics` continuous `k2_stable` vs Java discrete `dt=0.05 / 6ms` (`dynamics.rs:55-61`).
+
+#### LOW
+- [ ] **P2-L1..L7** `trigger_put_away` return value (`anim_fsm.rs:527-533,682-696`); `env.bullet_in_barrel` missing `bolt != OPEN_BOLT` (`mod.rs:496`); `isMovingSlowly`; `LOOP` `>=` vs `>`; `process_pending` cap `64`; independent pitch/yaw recoil duration (`recoil.rs:245,280-282`); negative `walk_dist` clamp.
+
+### Pipeline 3: Ballistics / World / Sound / Particles / Decals
+*Audited by `ca011440-e160-4019-82bb-d68fc2104df6` — 29 verified findings (6 CRITICAL, 11 HIGH, 7 MEDIUM, 5 LOW).*
+
+#### CRITICAL
+- [ ] **P3-C1** Bullet knockback no-op: `runtime.rs:1330` empty stub `set_knockback_strength` vs `EntityKineticBullet.java:418-422`.
+- [ ] **P3-C2** `HitboxHelper` lag-comp unwired + wrong math/defaults: `hitbox_helper.rs:6,195-196,248,261,346-374`, `runtime.rs:999-1000` (`ping=0`, `max_save_ms=60_000` vs `1000`, `hitbox_offset=0` vs `3.0`, omits `1.0*vec3` expand, wrong `+0.0625` non-player, shifts `entity_pos` breaking headshot origin vs `EntityUtil.java:91`).
+- [ ] **P3-C3** Explosion destroys blocks BEFORE entity occlusion + resets i-frames on all blast victims: `explosion.rs:218-226,253` & `runtime.rs:1498-1499` vs `ProjectileExplosion.java:163-236`.
+- [ ] **P3-C4** Incendiary ammo: `ignite_entity` burns `2 * 20 = 40 ticks` (20× too long! Java default is `2 ticks` + `LAVA` particle); `ignite_block` completely unimplemented (`damage.rs:69`, `runtime.rs:1337` vs `EntityKineticBullet.java:116,405-412,495-518`).
+- [ ] **P3-C5** Sound/VFX packets sent ONLY to shooter (3P silent for other players) + `put_away` sound never played: `runtime.rs:398,483,1026,1048,1119,2026`, `client_hooks.rs:335-355,591-610` vs `SoundPlayManager.java:337-377`, `LocalPlayerDraw.java:67-68`.
+- [ ] **P3-C6** Custom `HeadShotAABB` registry completely unwired (`headshot.rs:43` zero call sites; `runtime.rs:933` `entity_type: None`) vs `EntityUtil.java:92-96`.
+
+#### HIGH
+- [ ] **P3-H1** Block-impact step sound & all 8 `HitSurfaceParticleSpawner` constants dead/unwired (`shells_decals.rs:14-26,859-889`, `runtime.rs:1952-2008` uses `minecraft:cloud`, max 24 vs 64, uniform vs Gaussian, ignores `incendiary`/`HIT_PARTICLE_MAX_DISTANCE`/`HIT_EXTRA_PARTICLE_ENABLE`).
+- [ ] **P3-H2** Bullet spread uses vanilla unnormalized formula; `compute_tacz_spread_velocity` (`bullet.rs:328`) is dead vs `EntityKineticBullet.java:356-360` (note: re-verify `ModernKineticGunItem.java:365-366` before changing default!).
+- [ ] **P3-H3** Silenced fire sound distance hardcoded to `64` (vs `16 * silence_multiplier`), pitch hardcoded `1.0` (no `0.9..1.025`), `sound.rs:186-214` multiplies `volume * entry_vol` instead of replacing & ignores `volume_random_range`/`pitch_random_range` (`runtime.rs:481-492`, `SoundPlayManager.java:175-201`, `SoundData.java:73-89`).
+- [ ] **P3-H4** Distance attenuation linear vs quadratic `(1 - min(1, dist/soundDistance))^2`, concurrency cap global `16` vs per-`(entity, sound)` `hit=1/default=2/high_freq=4` (`sound.rs:14,29-35,137` vs `GunSoundInstance.java:41,53-54`, `SoundConfig.java:16-22`).
+- [ ] **P3-H5** Laser beam: `#RRGGBB` fails (`mounted.rs:246`), length `/16` (16× too short, `mounted.rs:247`), defaults `0.0` vs `25`, missing `width`/`third_person_*`/`can_edit`, fixed `HALF=0.002` crossed quads instead of 4-sided hollow prism + fade + additive, no 3P beam (`first_person.rs:623-637`, `third_person.rs:188-199`).
+- [ ] **P3-H6** Ejected shells (`HandShellPool`) drop 3×3 rotation basis of `s.pose`, cap `64` vs `129`, force `living_time.max(0.3)`, override `[0,0,0]` accel to `[0,-20,0]`, translate by `-baked.center` vs `(0,-1.5,0)` (`shells_decals.rs:12,331-395` vs `ShellRender.java:39-124`).
+- [ ] **P3-H7** `GunSoundAngerEvent` omits neutral mobs (`DEFAULT_GUN_SOUND_NEUTRAL_MOB_ANGER_DISTANCE` dead), checks `!spec.is_silenced` instead of `!hasSilencer`, uses `is_aggressive` vs `Enemy`, skips `isAlliedTo`/`canAttack` (`runtime.rs:561-598`).
+- [ ] **P3-H8** Explosion hardcodes `fire=false`, `radius=1.0`, skips `EXPLOSIVE_AMMO_VISIBLE_DISTANCE` (192), skips non-living entities, hardcodes `immune_to_explosion: false`, deterministic xorshift vs `level.random` (`runtime.rs:1418-1493`, `explosion.rs:167-172`).
+- [ ] **P3-H9** Bullet-entity filter misses spectator, friendly-fire team, ignore list, vehicle-mate exclusion, and `old_pos` lerp (`runtime.rs:525-526,915-944,1000`).
+- [ ] **P3-H10** Tracer ignores `is_tracer`/`tracer_count_interval`, draws straight line every shot (`TRACER_SPEED=160, LEN=3`), no spawn delay/drop/`tracer_size`, `tracer_muzzle_blend` dead (`runtime.rs:536,1843`, `world_effects.rs:16-17,85`).
+- [ ] **P3-H11** Explosive `delay==0` never auto-detonates (`None` vs `max((int)(delay*20), 1)`); `delay>0` checks fuse after raycast and detonates at post-step pos (`bullet.rs:434-440`, `ballistics/mod.rs:216-325`).
+
+#### MEDIUM
+- [ ] **P3-M1** `consume_dry_fire_gate`/`reset_dry_fire_sound` dead (`sound.rs:86,97`); actual `DRY_FIRE_ARMED` needs 4 up-ticks (200 ms) and plays `vol=0.8, pitch=1.0` vs `vol=1.0, pitch=0.9..1.025`.
+- [ ] **P3-M2** Interruptible sound stop mismatches (`bolt`/`put_away` missing, 3D vs relative, `on_s2c_gun_fire` kills reload/draw not just inspect, keyframes vol `0.7` 3D vs `1.0` relative, `clear_held_on_death` calls `stop_interruptible` vs `stop_all`, fallback `animation.rs` doesn't pause sounds during blend, `reload_anim_speed_scale` dead).
+- [ ] **P3-M3** Bullet holes: `0.13` vs `0.10`, fixed `15s` vs `20..30s`, fade last `0.5s` vs `0.98*life`, doesn't skip `tacz:target`, ignores `isBulletHoleEnabled`, persists in air after block break, ignores `gunDisplay.tracerColor`.
+- [ ] **P3-M4** `DestroyGlassBlock`: hardcoded list includes pots/ice, skips `hardness <= 1.0`, no configurable `DestroyBlocks`/`PassThroughBlocks`, breaker `None`.
+- [ ] **P3-M5** `TargetMinecart` plays hit sound twice per bullet at `vol=1, pitch=1` vs once at `vol=8, pitch=0.9..1.0` + no actionbar counter; hit/kill sounds `0.8/0.9` vs `1.0`.
+- [ ] **P3-M6** Muzzle FX uses substring `"silence"/"suppress"` check, procedural quads instead of Snowstorm defs, no 3P muzzle FX.
+- [ ] **P3-M7** Water check runs pre-step with no bubbles; ammo trail runs server-side skipping `count==0`, clamped `1..4`, speed `0`, no lifetime.
+
+#### LOW
+- [ ] **P3-L1..L5** Friction clamped to `1.0` (`bullet.rs:454`); `Infinite` check order (`damage.rs:140`); `damage <= 1e-4` skip (`explosion.rs:251`); `.round()` vs `floor(x+0.5)` (`hitbox_helper.rs:311`); broadphase inflate `4.0` vs `1.0` (`runtime.rs:902-903`).
+
+### Pipeline 4: Modifiers / HUD / Crosshair / Refit / Workbench / Storage / Props / Cmds
+*Audited by `cf87df87-069f-4db4-b1de-f0b98b0bde75` — 26 verified findings (6 CRITICAL, 9 HIGH, 6 MEDIUM, 5 LOW).*
+
+#### CRITICAL
+- [ ] **P4-C1** `RecoilModifier` evaluates against `1.0` instead of keyframe amplitude (`attachment_cache.rs:295-311` vs `RecoilModifier.java:63-101`).
+- [ ] **P4-C2** `ExplosionModifier` drops all non-`explode: true` modifiers & overwrites instead of aggregating (`item_data.rs:241`, `attachment_cache.rs:203-210` vs `ExplosionModifier.java:35-74`).
+- [ ] **P4-C3** Survival players blocked from installing OEM/virtual attachments (`workshop.rs:195-199` vs `ClientMessageInstallVirtualAttachment.java:52-85`).
+- [ ] **P4-C4** `attachment_lock`, `hide_tooltip_part`, `dummy_ammo`/`max_dummy_ammo`, `use_inventory_ammo`, `use_dummy_ammo` are completely dead/unwired across gameplay & UI.
+- [ ] **P4-C5** `TargetBlock` is 1-block prop with reversed facing, no knockdown, no redstone `OUTPUT_POWER`, no damage/distance actionbar readout (`props.rs:351-367`, `runtime.rs:1070-1080` vs `TargetBlock.java:57-195`).
+- [ ] **P4-C6** Display case & pegboard are single-gun NBT blocks — multi-slot/corner helpers in `props.rs` (`PegboardShape`, `display_case_get_slot`, `pegboard_get_slot`, etc.) are dead; `client_hooks.rs:1787-1788` uses flags `3` not `18`; dyeing pegboard doesn't consume dye.
+
+#### HIGH
+- [ ] **P4-H1** `MoveSpeed.of` clamps `-1.0` instead of `0.0` (`attachment_cache.rs:361-382` vs `MoveSpeed.java:47-49`).
+- [ ] **P4-H2** `SilenceModifier` ignores `Modifier` formula and `DEFAULT_GUN_FIRE_SOUND_DISTANCE` (`item_data.rs:157-162`, `attachment_cache.rs:321-329`).
+- [ ] **P4-H3** `WeightModifier` double-counts legacy `weight` when `weight_modifier` is present (`attachment_cache.rs:331-351`).
+- [ ] **P4-H4** Extended mag swap doesn't call `dropAllAmmo` (`workshop.rs:165-171` vs `ClientMessageRefitGun.java:75-77`).
+- [ ] **P4-H5** Refit stats (`gui.rs:1078-1135`): aim accuracy `*0.5`, missing `MAX_EFFECTIVE_RANGE_DISPLAY`, missing `2.147e9` default range, knockback scale `2.0` vs `1.0`, pierce `10.0` vs `5.0`, burst RPM wrong, `sandbox=None` & missing global multipliers.
+- [ ] **P4-H6** `GunHudOverlay` / `HeatBarOverlay` / `KillAmountOverlay` (`hud.rs`, `client_hooks.rs:1926-1978`): missing chambered `+1`, wrong `∞` check, ammo tint on `heat_ratio > 0.05`, missing `overheated` empty icon, `"{pct}%"` vs `"000%"`, wrong `HeatBarOverlay` visuals/animation/blink, `KillAmountOverlay` `1.0x` vs `0.5x`.
+- [ ] **P4-H7** `RenderCrosshairEvent` (`client_hooks.rs:1540-1587`, `crosshair.rs:59-146`): hitmarker skipped when screen open, crosshair not hidden while reloading, `show_crosshair` overrides Lua `hide_crosshair`, boolean `is_aiming` vs `>0.9`, single collapsed hitmarker timestamp instead of 3 independent ones, single scaled sprite vs 4 `8×8` quadrants.
+- [ ] **P4-H8** `/tacz` commands (`net_handlers.rs`): OP 0 vs OP 2 for `download_default`/`reload`/`list_pack`; Creative allowed on `overwrite`/`pegboard_stress`; `overwrite` inverted & dead; `dummy_ammo`/`attachment_lock`/`hide_tooltip_part` missing selector & dead; `convert` converts item vs gunpack; `config` memory-only & `DEFAULT_TABLE_LIMIT`/`SERVER_SHOOT_*_CHECK` dead.
+- [ ] **P4-H9** Dead/unwired code verified: entire `workbench_gui.rs` (incl. `namespace_filter`), `ADVANCED_ID_TOOLTIP_COLOR`/`format_advanced_id_tooltip`, `rgb_to_hsv`/`hsv_to_rgb`, `comparator_signal`, 12 `config.rs` constants/flags, `TARGET_MINECART_*` (`props.rs:23-29`).
+
+#### MEDIUM
+- [ ] **P4-M1** `attachment_cache.rs` extra clamps (`rpm<=1200`, `ammo_speed>=1`, `armor_ignore 0..1`) & pre-multiplier order (`runtime.rs:534,540,542`).
+- [ ] **P4-M2** `RefitTransform` missing `opening==1.0` guard (`gui.rs:1274-1282`), `100ms` clamp, smoothstep vs `easeOutCubic`.
+- [ ] **P4-M3** `SetVariant` toggles only self, `SetAdapter` hardcoded, `gun_slot` hardcoded `0`, `craft` drops `count`/`item`/`extra_tag` & server validation.
+- [ ] **P4-M4** `AmmoStorageScreen` swapped left/right headers, missing right-click/shift-click/tooltips/`0.666x`/sound/actionbar/`block_entity_data` drop (`storage_screen.rs`, `storage.rs`).
+- [ ] **P4-M5** `AmmoBoxItem` hardcodes `STACKS=3`, missing tooltip/durability/foil/dye/sounds/name color (`ammo_box.rs`).
+- [ ] **P4-M6** `TargetMinecart` pitch `1.0`/no actionbar/wiggle/trigger (`runtime.rs:1348-1378`).
+
+#### LOW
+- [ ] **P4-L1..L5** HUD version string/shadow/`res_x` width; `crosshair_type_name` fallback; modifier stat tooltips in `attach_tip.rs`; `/tacz debug` message override; note `ReloadTimeModifier`/`MagExtendModifier`/`AimSpeedModifier` do not exist in TaCZ 1.2.0.
+
+## Fix Batches (1 batch = fix -> unit test -> `0 warnings` -> `pack_hmod.py` -> commit + push)
+1. **Batch A — Aim, Reload, Bolt, Burst, Fuel, Inventory, Heat & ADS Spring (`P1-C1..C3, P1-C7, P1-H5..H7, P1-M1..M4, P2-C1, P2-C5`):** Biggest gameplay & gun-feel bugs (`lib.rs:672-674` overwrite loop, `force_aim_exit_*`, `ads_dynamics.update()`, `bolt_feed_time`/`bolt_action_time`, burst `min_interval`/`bpm`, `ReloadType::Fuel`/`Inventory`, `heat` `lerpRPM`/`lerpInaccuracy`, `SmEnv` `last_shoot_ms`/`shoot_interval_ms`/`mag_ext`).
+2. **Batch B — Ballistics, Explosion, Incendiary, Knockback, HeadShotAABB, Spread & Hitbox (`P3-C1..C4, P3-C6, P3-H2, P3-H7..H11`):** Explosion occlusion ordering & i-frame leak, `ignite_entity` `2 ticks` vs `40` + `ignite_block`, `HeadShotAABB` registry, `delay==0` airburst, `TargetMinecart` explosion immunity & angering neutral mobs.
+3. **Batch C — Animation Engine, Camera Bone, Sway, Shoot Noise, Positioning & Scope (`P2-C2..C4, P2-C6..C7, P2-H1..H7, P2-M1..M3`):** ADS scope zoom recoil/camera dampening, `constraint` bone, `camera` bone rotation-only & Euler order, `prelude.rs` negative time/hold/`stopAnimation`/`adjustClientShootInterval`, `SWITCH_VIEW_DYNAMICS`, `AdsPath`, SLERP positioning, `mounted.rs` bind rotations.
+4. **Batch D — Audio, Shells, Laser, Decals, Tracers & Particles (`P3-C5, P3-H1, P3-H3..H6, P3-M1..M7`):** Broadcast 3P sounds/VFX, `put_away` sound, silenced distance `16*mult`, quadratic attenuation, `SoundData` replace+random range, laser `#RRGGBB` & length & 4-sided beam, shell 3×3 rotation, block step sound & `HitSurfaceParticleSpawner`, bullet hole lifetime/size/target skip.
+5. **Batch E — Modifiers, Refit, HUD, Crosshair & Commands (`P4-C1..C4, P4-H1..H9, P4-M1..M5`):** `RecoilModifier`, `ExplosionModifier`, `MoveSpeed` clamp `0.0`, `SilenceModifier`, `WeightModifier`, OEM survival install, `attachment_lock`/`dummy_ammo`/`hide_tooltip_part`, `extended_mag` `dropAllAmmo`, `GunHudOverlay` + `HeatBarOverlay` + `KillAmountOverlay`, `RenderCrosshairEvent` 3 independent hitmarker timestamps + 4×`8×8` quadrants, `/tacz` OP perms & config flags.
+6. **Batch F — World Props & Storage (`P4-C5..C6, P3-M4..M5, P4-M4..M6`):** `TargetBlock` 2-block/facing/knockdown/redstone, multi-slot display case & pegboard, `AmmoStorage` `comparator_signal`/UX/drop tag, `AmmoBox` polish.
+
