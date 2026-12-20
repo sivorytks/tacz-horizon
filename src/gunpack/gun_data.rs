@@ -39,6 +39,11 @@ fn default_one_u32() -> u32 {
     1
 }
 
+/// `BulletData.java:29`: default incendiary entity burn duration in ticks (`2` ticks, not seconds).
+fn default_ignite_entity_time() -> u32 {
+    2
+}
+
 fn default_friction() -> f32 {
     0.01
 }
@@ -409,6 +414,9 @@ pub struct BulletData {
     pub pierce: u32,
     #[serde(default)]
     pub ignite: Option<IgniteData>,
+    /// `BulletData.java:28-29`: burn duration in ticks applied on entity hit (default `2`).
+    #[serde(default = "default_ignite_entity_time")]
+    pub ignite_entity_time: u32,
     #[serde(default)]
     pub explosion: Option<ExplosionData>,
 }

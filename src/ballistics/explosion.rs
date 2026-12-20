@@ -30,12 +30,20 @@ pub struct ExplosionEntityCandidate {
     pub eye_pos: [f64; 3],
     pub bbox: Aabb,
     pub immune_to_explosion: bool,
+    /// `ProjectileExplosion.java:175`: non-living entities use direct Euclidean distance
+    /// without 15-point occlusion sampling.
+    pub is_living: bool,
 }
 
 /// World interaction backend for [`execute_projectile_explosion`].
 pub trait ExplosionWorldBackend {
     /// Returns `Some(blast_resistance)` if `block_pos` is non-air, or `None` for air.
-    fn block_blast_resistance(&self, block_pos: [i32; 3]) -> Option<f32>;
+    fn block_blast_resistance(&self, block_pos: [i32; 3], radius: f32) -> Option<f32>;
+
+    /// Optional level random float `[0, 1)` matching `level.random.nextFloat()` (`ProjectileExplosion.java:113`).
+    fn next_random_float(&self) -> Option<f32> {
+        None
+    }
 
     /// Returns `true` if a solid block occludes the line of sight `[from, to]`.
     fn has_block_occlusion(&self, from: [f64; 3], to: [f64; 3]) -> bool;
@@ -166,17 +174,20 @@ pub fn collect_affected_blocks(
     // Vanilla scales each ray by `0.7 + random * 0.6`.
     let mut rng = center.iter().fold(0x9E37_79B9_7F4A_7C15_u64, |h, v| (h ^ v.to_bits()).wrapping_mul(0x100_0000_01B3)) | 1;
     for dir in generate_16x16x16_shell_rays() {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        let mut intensity = radius * (0.7 + ((rng >> 40) as f32 / (1u64 << 24) as f32) * 0.6);
+        let rand = world.next_random_float().unwrap_or_else(|| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 40) as f32 / (1u64 << 24) as f32
+        });
+        let mut intensity = radius * (0.7 + rand * 0.6);
         let mut px = center[0];
         let mut py = center[1];
         let mut pz = center[2];
 
         while intensity > 0.0 {
             let block_pos = [px.floor() as i32, py.floor() as i32, pz.floor() as i32];
-            if let Some(resistance) = world.block_blast_resistance(block_pos) {
+            if let Some(resistance) = world.block_blast_resistance(block_pos, radius) {
                 intensity -= (resistance + 0.3) * 0.3;
                 if intensity > 0.0 {
                     visited.insert(block_pos);
@@ -194,19 +205,23 @@ pub fn collect_affected_blocks(
     out
 }
 
-/// Executes TaCZ `ProjectileExplosion` at `center`:
+/// Executes TaCZ `ProjectileExplosion` at `center` (`ProjectileExplosion.java:93-238`,
+/// `ExplodeUtil.java:33-34`):
 ///
-/// 1. If `spec.destroy_block`, marches `16x16x16` shell rays and calls `world.destroy_blocks`.
-/// 2. Queries entities within `radius`, evaluates 15-point occlusion exposure, resets target
-///    i-frames (`reset_damage_cooldown`), applies scaled blast damage, and adds optional knockback.
+/// 1. If `spec.destroy_block`, collects `toBlow` blocks via `16x16x16` shell rays (WITHOUT destroying yet).
+/// 2. Queries entities within `radius + 1`, evaluates occlusion against intact blocks (15-point for living,
+///    direct distance for non-living), resets i-frames **only** for `direct_hit_entity_id`
+///    (`EntityKineticBullet.java:427-437`), applies scaled blast damage, and adds optional knockback.
+/// 3. Finally calls `world.destroy_blocks` (`finalizeExplosion`).
 pub fn execute_projectile_explosion(
     world: &mut dyn ExplosionWorldBackend,
     center: [f64; 3],
     spec: &ExplosionData,
     bullet_id: Option<u64>,
     shooter_id: Option<i64>,
+    direct_hit_entity_id: Option<i64>,
 ) -> ExplosionReport {
-    if !spec.explode || spec.radius <= 0.0 {
+    if !spec.explode || !spec.radius.is_finite() || spec.radius <= 0.0 {
         return ExplosionReport {
             center,
             radius: 0.0,
@@ -215,18 +230,14 @@ pub fn execute_projectile_explosion(
         };
     }
 
-    let destroyed_blocks = if spec.destroy_block {
-        let blocks = collect_affected_blocks(world, center, spec.radius);
-        if !blocks.is_empty() {
-            world.destroy_blocks(center, spec.radius, &blocks);
-        }
-        blocks
+    let blocks_to_destroy = if spec.destroy_block {
+        collect_affected_blocks(world, center, spec.radius)
     } else {
         Vec::new()
     };
 
-    // TaCZ `ProjectileExplosion`: the query box is `radius + 1`, and the damage fraction is
-    // `1 - d / radius` with `d` the nearest of the 15 sample points not hidden behind a block.
+    // TaCZ `ProjectileExplosion`: query box is `radius + 1`, and damage fraction is `1 - d / radius`.
+    // Entity occlusion runs against the INTACT world BEFORE `destroy_blocks` (`finalizeExplosion`).
     let r = spec.radius as f64;
     let q = r + 1.0;
     let query_min = [center[0] - q, center[1] - q, center[2] - q];
@@ -239,8 +250,17 @@ pub fn execute_projectile_explosion(
         if ent.immune_to_explosion {
             continue;
         }
-        let Some(nearest) = nearest_visible_distance(world, center, &ent.bbox) else {
-            continue;
+        let (nearest, target) = if ent.is_living {
+            let Some(d) = nearest_visible_distance(world, center, &ent.bbox) else {
+                continue;
+            };
+            (d, ent.bbox.center())
+        } else {
+            let d = (0..3)
+                .map(|i| (ent.pos[i] - center[i]).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            (d, ent.eye_pos)
         };
         if nearest > r {
             continue;
@@ -249,8 +269,10 @@ pub fn execute_projectile_explosion(
         let damage = (power * fraction) as f32;
 
         if damage > 1e-4 {
-            // Mandatory i-frames reset right before explosion hurt so direct-hit + explosion stack cleanly.
-            world.reset_damage_cooldown(ent.entity_id);
+            // Only the directly impacted entity gets i-frames reset (`EntityKineticBullet.java:428`).
+            if direct_hit_entity_id == Some(ent.entity_id) {
+                world.reset_damage_cooldown(ent.entity_id);
+            }
             if world.hurt_explosion_entity(
                 ent.entity_id,
                 DAMAGE_TYPE_EXPLOSION,
@@ -263,7 +285,6 @@ pub fn execute_projectile_explosion(
         }
 
         if spec.knockback && fraction > 0.0 {
-            let target = ent.bbox.center();
             let k: [f64; 3] = std::array::from_fn(|i| target[i] - center[i]);
             let len = (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]).sqrt();
             if len > 1e-9 {
@@ -273,10 +294,14 @@ pub fn execute_projectile_explosion(
         }
     }
 
+    if !blocks_to_destroy.is_empty() {
+        world.destroy_blocks(center, spec.radius, &blocks_to_destroy);
+    }
+
     ExplosionReport {
         center,
         radius: spec.radius,
-        destroyed_blocks,
+        destroyed_blocks: blocks_to_destroy,
         damaged_entities,
     }
 }
@@ -296,7 +321,7 @@ mod tests {
     }
 
     impl ExplosionWorldBackend for MockExplosionWorld {
-        fn block_blast_resistance(&self, block_pos: [i32; 3]) -> Option<f32> {
+        fn block_blast_resistance(&self, block_pos: [i32; 3], _radius: f32) -> Option<f32> {
             // Solid floor at y <= 63
             if block_pos[1] <= 63 {
                 self.destructible_resistance
@@ -395,6 +420,7 @@ mod tests {
                 eye_pos: [0.0, 65.62, 2.0],
                 bbox: near_box,
                 immune_to_explosion: false,
+                is_living: true,
             }],
             cooldown_resets: Vec::new(),
             hurts: Vec::new(),
@@ -411,7 +437,8 @@ mod tests {
             delay: 0.0,
         };
 
-        let report = execute_projectile_explosion(&mut world, [0.0, 64.9, 0.0], &spec, Some(10), Some(1));
+        let report =
+            execute_projectile_explosion(&mut world, [0.0, 64.9, 0.0], &spec, Some(10), Some(1), Some(77));
         assert_eq!(world.cooldown_resets, vec![77]);
         assert_eq!(report.damaged_entities.len(), 1);
         // Nearest visible sample is the front face centre, 1.7 away: 80 * (1 - 1.7 / 4) = 46.
@@ -420,5 +447,106 @@ mod tests {
         assert!(world.impulses[0].1[2] > 0.0);
         assert!(!report.destroyed_blocks.is_empty());
         assert_eq!(world.destroyed_count, report.destroyed_blocks.len());
+    }
+
+    #[test]
+    fn occlusion_runs_before_block_destruction_and_only_direct_hit_resets_iframes() {
+        struct OrderedMock {
+            wall_destroyed: std::cell::Cell<bool>,
+            events: Vec<String>,
+        }
+        impl ExplosionWorldBackend for OrderedMock {
+            fn block_blast_resistance(&self, pos: [i32; 3], _radius: f32) -> Option<f32> {
+                if pos[2] == 1 { Some(0.1) } else { None }
+            }
+            fn has_block_occlusion(&self, from: [f64; 3], to: [f64; 3]) -> bool {
+                // Wall blocks line of sight until `destroy_blocks` runs!
+                if self.wall_destroyed.get() {
+                    return false;
+                }
+                Aabb::new([-5.0, 60.0, 1.0], [5.0, 70.0, 2.0])
+                    .clip_ray(from, to)
+                    .is_some()
+            }
+            fn entities_in_aabb(&self, _min: [f64; 3], _max: [f64; 3]) -> Vec<ExplosionEntityCandidate> {
+                vec![
+                    ExplosionEntityCandidate {
+                        entity_id: 1,
+                        pos: [0.0, 64.0, 0.5],
+                        eye_pos: [0.0, 65.6, 0.5],
+                        bbox: Aabb::from_feet_and_size([0.0, 64.0, 0.5], 0.6, 1.8),
+                        immune_to_explosion: false,
+                        is_living: true,
+                    },
+                    ExplosionEntityCandidate {
+                        entity_id: 2,
+                        pos: [0.0, 64.0, 0.7],
+                        eye_pos: [0.0, 65.6, 0.7],
+                        bbox: Aabb::from_feet_and_size([0.0, 64.0, 0.7], 0.6, 1.8),
+                        immune_to_explosion: false,
+                        is_living: true,
+                    },
+                    // Behind wall at z=3 -> MUST be shielded because wall isn't destroyed yet!
+                    ExplosionEntityCandidate {
+                        entity_id: 3,
+                        pos: [0.0, 64.0, 3.0],
+                        eye_pos: [0.0, 65.6, 3.0],
+                        bbox: Aabb::from_feet_and_size([0.0, 64.0, 3.0], 0.6, 1.8),
+                        immune_to_explosion: false,
+                        is_living: true,
+                    },
+                    // Non-living entity at z=2.5 uses direct distance without occlusion check.
+                    ExplosionEntityCandidate {
+                        entity_id: 4,
+                        pos: [0.0, 64.9, 2.5],
+                        eye_pos: [0.0, 64.9, 2.5],
+                        bbox: Aabb::from_feet_and_size([0.0, 64.4, 2.5], 0.5, 0.5),
+                        immune_to_explosion: false,
+                        is_living: false,
+                    },
+                ]
+            }
+            fn destroy_blocks(&mut self, _center: [f64; 3], _radius: f32, _blocks: &[[i32; 3]]) {
+                self.wall_destroyed.set(true);
+                self.events.push("destroy".to_owned());
+            }
+            fn reset_damage_cooldown(&mut self, target_id: i64) {
+                self.events.push(format!("reset:{target_id}"));
+            }
+            fn hurt_explosion_entity(
+                &mut self,
+                target_id: i64,
+                _damage_type: &str,
+                _amount: f32,
+                _bullet_id: Option<u64>,
+                _shooter_id: Option<i64>,
+            ) -> bool {
+                self.events.push(format!("hurt:{target_id}"));
+                true
+            }
+            fn add_entity_impulse(&mut self, _target_id: i64, _delta_vel: [f64; 3]) {}
+        }
+
+        let mut world = OrderedMock {
+            wall_destroyed: std::cell::Cell::new(false),
+            events: Vec::new(),
+        };
+        let spec = ExplosionData {
+            explode: true,
+            damage: 50.0,
+            radius: 4.0,
+            knockback: false,
+            destroy_block: true,
+            delay: 0.0,
+        };
+        let report =
+            execute_projectile_explosion(&mut world, [0.0, 64.9, 0.0], &spec, Some(1), Some(9), Some(1));
+        let damaged_ids: Vec<i64> = report.damaged_entities.iter().map(|(id, _)| *id).collect();
+        assert_eq!(damaged_ids, vec![1, 2, 4], "wall must shield living entity 3");
+        assert_eq!(
+            world.events,
+            vec!["reset:1", "hurt:1", "hurt:2", "hurt:4", "destroy"],
+            "only direct hit 1 resets i-frames and blocks break AFTER entity hurts"
+        );
     }
 }

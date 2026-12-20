@@ -49,6 +49,8 @@ pub struct ShooterLaunchContext {
     pub shot_damage_multiplier: f32,
     pub effective_range_override: Option<f32>,
     pub is_tracer: bool,
+    /// Optional per-pellet tracer flags overriding `is_tracer` (`LivingEntityMixin.java:230-233`).
+    pub pellet_tracers: Option<Vec<bool>>,
 }
 
 /// Domain events emitted by [`BallisticsService`] for S2C network packets (`BulletHitBlock`, `GunHurt`, `GunKill`).
@@ -61,6 +63,7 @@ pub enum BulletImpactOutcome {
         block_id: String,
         hit_pos: [f64; 3],
         normal: [f64; 3],
+        ignite_block: bool,
     },
     EntityHurt {
         bullet_id: u64,
@@ -154,6 +157,11 @@ impl BallisticsService {
             let bullet_id = self.next_bullet_id;
             self.next_bullet_id = self.next_bullet_id.saturating_add(1);
 
+            let pellet_is_tracer = launch
+                .pellet_tracers
+                .as_ref()
+                .and_then(|v| v.get(idx).copied())
+                .unwrap_or(launch.is_tracer);
             let mut entity = KineticBulletEntity::from_bullet_data(
                 bullet_id,
                 launch.owner_id,
@@ -163,7 +171,7 @@ impl BallisticsService {
                 spawn_pos,
                 init_vel,
                 bullet_data,
-                launch.is_tracer,
+                pellet_is_tracer,
             );
             entity.base_damage = spec.damage.max(0.0);
             entity.bullet_count = spec.bullet_amount.max(1);
@@ -210,6 +218,26 @@ impl BallisticsService {
             return Vec::new();
         };
 
+        // `EntityKineticBullet.java:294-304`: check explosive timed fuse BEFORE raycasting,
+        // and detonate at the pre-step bullet position.
+        if let Some(delay) = bullet.explosion_delay_ticks.as_mut() {
+            if *delay <= 0 {
+                if let Some(expl_spec) = bullet.explosion.filter(|e| e.explode) {
+                    let expl_report = execute_projectile_explosion(
+                        explosion_world,
+                        bullet.pos,
+                        &expl_spec,
+                        Some(bullet.bullet_id),
+                        bullet.owner_id,
+                        None,
+                    );
+                    return vec![BulletImpactOutcome::Exploded(expl_report)];
+                }
+                return Vec::new();
+            }
+            *delay -= 1;
+        }
+
         let (seg_start, seg_end) = bullet.current_segment();
         let has_explosion = bullet.explosion.is_some_and(|e| e.explode);
 
@@ -254,6 +282,7 @@ impl BallisticsService {
                 &split,
                 bullet.knockback,
                 bullet.ignite.ignite_entity,
+                bullet.ignite_entity_time,
                 Some(bullet.bullet_id),
                 bullet.owner_id,
             );
@@ -293,34 +322,29 @@ impl BallisticsService {
                 block_id: bh.block_id.clone(),
                 hit_pos: bh.hit_pos,
                 normal: bh.normal,
+                ignite_block: bullet.ignite.ignite_block,
             });
         }
 
         bullet.pierce = trace.remaining_pierce;
         let phys = bullet.tick_physics(in_water);
 
-        let should_explode = bullet
-            .explosion
-            .filter(|e| e.explode)
-            .filter(|_| trace.bullet_stopped || phys.fuse_detonated);
-
-        if let Some(expl_spec) = should_explode {
-            let center = if trace.bullet_stopped {
-                trace.final_pos
-            } else {
-                bullet.pos
-            };
+        if trace.bullet_stopped
+            && let Some(expl_spec) = bullet.explosion.filter(|e| e.explode)
+        {
+            let direct_hit_id = trace.entity_hits.first().map(|h| h.entity_id);
             let expl_report = execute_projectile_explosion(
                 explosion_world,
-                center,
+                trace.final_pos,
                 &expl_spec,
                 Some(bullet.bullet_id),
                 bullet.owner_id,
+                direct_hit_id,
             );
             outcomes.push(BulletImpactOutcome::Exploded(expl_report));
         }
 
-        if !trace.bullet_stopped && !phys.expired && !phys.fuse_detonated {
+        if !trace.bullet_stopped && !phys.expired {
             self.bullets.insert(bullet_id, bullet);
         }
 
@@ -364,7 +388,7 @@ mod tests {
 
         fn set_knockback_strength(&mut self, _target_id: i64, _strength: Option<f32>) {}
 
-        fn ignite_entity(&mut self, _target_id: i64, _seconds: u32) {}
+        fn ignite_entity(&mut self, _target_id: i64, _ticks: u32) {}
 
         fn hurt_entity(
             &mut self,
@@ -391,7 +415,7 @@ mod tests {
 
     struct DummyExplosionWorld;
     impl ExplosionWorldBackend for DummyExplosionWorld {
-        fn block_blast_resistance(&self, _block_pos: [i32; 3]) -> Option<f32> {
+        fn block_blast_resistance(&self, _block_pos: [i32; 3], _radius: f32) -> Option<f32> {
             None
         }
         fn has_block_occlusion(&self, _from: [f64; 3], _to: [f64; 3]) -> bool {
@@ -449,6 +473,7 @@ mod tests {
             friction: 0.0,
             pierce: 3,
             ignite: None,
+            ignite_entity_time: 2,
             explosion: None,
         };
 
@@ -466,6 +491,7 @@ mod tests {
             pierce: 3,
             spread: 0.0,
             is_silenced: false,
+            has_silencer: false,
         };
 
         let launch = ShooterLaunchContext {
@@ -482,6 +508,7 @@ mod tests {
             shot_damage_multiplier: 1.0,
             effective_range_override: None,
             is_tracer: true,
+            pellet_tracers: None,
         };
 
         let ids = service.spawn_bullet(
@@ -581,5 +608,108 @@ mod tests {
             o,
             BulletImpactOutcome::HitBlock { block_id, .. } if block_id == "minecraft:stone"
         )));
+    }
+
+    #[test]
+    fn explosive_delay_zero_auto_detonates_before_raycast_and_negative_delay_waits_for_impact() {
+        use crate::gunpack::gun_data::ExplosionData;
+
+        let mut service = BallisticsService::default();
+        let make_data = |delay: f32| BulletData {
+            life: 2.0,
+            bullet_amount: 1,
+            damage: 5.0,
+            tracer_count_interval: 1,
+            extra_damage: None,
+            speed: 200.0,
+            gravity: 0.0,
+            knockback: 0.0,
+            friction: 0.0,
+            pierce: 1,
+            ignite: None,
+            ignite_entity_time: 2,
+            explosion: Some(ExplosionData {
+                explode: true,
+                damage: 40.0,
+                radius: 3.0,
+                knockback: true,
+                destroy_block: false,
+                delay,
+            }),
+        };
+        let spec = BulletSpawnSpec {
+            gun_id: ResourceId::new("tacz", "rpg7").unwrap(),
+            ammo_id: ResourceId::new("tacz", "rpg_rocket").unwrap(),
+            bullet_amount: 1,
+            speed: 200.0,
+            damage: 5.0,
+            knockback: 0.0,
+            armor_ignore: 0.0,
+            head_shot_multiplier: 1.0,
+            pierce: 1,
+            spread: 0.0,
+            damage_adjust: Vec::new(),
+            effective_range: 50.0,
+            is_silenced: false,
+            has_silencer: false,
+        };
+        let launch = ShooterLaunchContext {
+            owner_id: Some(1),
+            root_vehicle_id: None,
+            old_pos: [0.0, 64.0, 0.0],
+            pos: [0.0, 64.0, 0.0],
+            eye_height: 1.62,
+            pitch_deg: 0.0,
+            yaw_deg: 0.0,
+            shooter_vel: [0.0; 3],
+            on_ground: true,
+            spread_samples: vec![[0.0; 3]],
+            shot_damage_multiplier: 1.0,
+            effective_range_override: None,
+            is_tracer: false,
+            pellet_tracers: Some(vec![true]),
+        };
+
+        let bid_zero = service.spawn_bullet(
+            &launch,
+            &spec,
+            ResourceId::new("tacz", "rpg7_display").unwrap(),
+            &make_data(0.0),
+        )[0];
+        let bid_neg = service.spawn_bullet(
+            &launch,
+            &spec,
+            ResourceId::new("tacz", "rpg7_display").unwrap(),
+            &make_data(-1.0),
+        )[0];
+
+        assert_eq!(service.get_bullet(bid_zero).unwrap().explosion_delay_ticks, Some(1));
+        assert!(service.get_bullet(bid_zero).unwrap().is_tracer);
+        assert_eq!(service.get_bullet(bid_neg).unwrap().explosion_delay_ticks, Some(i32::MAX));
+
+        let world = IntegratedWorld {
+            wall_z: None,
+            hp: HashMap::new(),
+            cooldowns: HashMap::new(),
+        };
+        let mut dmg = IntegratedWorld {
+            wall_z: None,
+            hp: HashMap::new(),
+            cooldowns: HashMap::new(),
+        };
+        let mut expl = DummyExplosionWorld;
+
+        // Tick 0: delay decrements 1 -> 0; bullet moves from z=0 to z=10 without exploding yet.
+        let o0 = service.tick_bullet(bid_zero, false, 0, None, &world, &[], &mut dmg, &mut expl);
+        assert!(o0.is_empty());
+        assert_eq!(service.get_bullet(bid_zero).unwrap().pos[2], 10.0);
+
+        // Tick 1: fuse detonates BEFORE raycast at pre-step position z=10.0!
+        let o1 = service.tick_bullet(bid_zero, false, 0, None, &world, &[], &mut dmg, &mut expl);
+        assert!(matches!(
+            o1.as_slice(),
+            [BulletImpactOutcome::Exploded(r)] if (r.center[2] - 10.0).abs() < 1e-9
+        ));
+        assert!(service.get_bullet(bid_zero).is_none());
     }
 }

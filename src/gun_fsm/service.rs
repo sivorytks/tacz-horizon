@@ -38,6 +38,8 @@ pub struct BulletSpawnSpec {
     pub damage_adjust: Vec<crate::gunpack::gun_data::DistanceDamagePair>,
     pub effective_range: f32,
     pub is_silenced: bool,
+    /// `GunSoundAngerEvent.java:53-61`: true whenever any installed attachment defines `SilenceModifier`.
+    pub has_silencer: bool,
 }
 
 /// Domain events emitted by [`GunFsmService`] for the network / ballistics / audio layers.
@@ -418,6 +420,7 @@ fn build_shot_outputs(
         damage_adjust: cache.damage_adjust.clone(),
         effective_range: cache.effective_range,
         is_silenced: cache.use_silence_sound,
+        has_silencer: cache.has_silencer,
     };
 
     vec![

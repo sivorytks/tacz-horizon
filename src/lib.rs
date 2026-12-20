@@ -244,6 +244,7 @@ impl Hooks for TaczMod {
         registry::register_content(r);
         let _ = runtime::EXPLOSION_PARTICLE.set(r.particle_key("minecraft:explosion_emitter"));
         let _ = runtime::BLOCK_PARTICLE.set(r.particle_key("minecraft:block"));
+        let _ = runtime::LAVA_PARTICLE.set(r.particle_key("minecraft:lava"));
         let mut trail_keys = std::collections::HashMap::new();
         for name in [
             "campfire_signal_smoke",

@@ -102,6 +102,7 @@ mod tests {
             rpm: 600,
             silence_distance_addend: 0,
             use_silence_sound: false,
+            has_silencer: false,
             weight,
             movement_speed_base: base,
             movement_speed_aim: aim,

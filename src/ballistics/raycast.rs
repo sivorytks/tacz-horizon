@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use crate::ballistics::headshot::{HeadShotAabbRegistry, is_headshot};
-use crate::ballistics::hitbox_helper::{Aabb, HitboxHelper, HitboxSnapshot, ResolvedHitbox};
+use crate::ballistics::hitbox_helper::{Aabb, HitboxHelper, HitboxSnapshot};
 
 /// Maximum number of pass-through block skips per single tick raycast to prevent pathological loops.
 pub const MAX_IGNORE_BLOCK_STEPS: usize = 64;
@@ -293,34 +293,37 @@ pub fn trace_ballistic_step(
         if params.owner_id == Some(cand.entity_id) {
             continue;
         }
+        if cand
+            .entity_type
+            .as_deref()
+            .is_some_and(crate::ballistics::damage::is_bullet_damage_ignored_id)
+        {
+            continue;
+        }
         if params.shooter_root_vehicle_id.is_some()
             && cand.root_vehicle_id == params.shooter_root_vehicle_id
         {
             continue;
         }
 
-        let resolved = if cand.is_player || cand.root_vehicle_id.is_some() {
-            hitbox_helper.resolve_hitbox(
-                cand.entity_id,
-                HitboxSnapshot {
-                    pos: cand.pos,
-                    bbox: cand.bbox,
-                    velocity: cand.velocity,
-                    is_crouching: cand.is_crouching,
-                    on_vehicle_or_target: cand.root_vehicle_id.is_some(),
-                },
-                if cand.is_player {
-                    params.shooter_ping_ms
-                } else {
-                    0
-                },
-            )
-        } else {
-            ResolvedHitbox {
+        // `EntityUtil.java:85`: call `HitboxHelper.getFixedBoundingBox` for ALL entities.
+        let is_target = cand.entity_type.as_deref() == Some(crate::props::ENTITY_TARGET_MINECART_ID);
+        let resolved = hitbox_helper.resolve_hitbox(
+            cand.entity_id,
+            HitboxSnapshot {
+                pos: cand.pos,
                 bbox: cand.bbox,
-                entity_pos: cand.pos,
-            }
-        };
+                velocity: cand.velocity,
+                is_player: cand.is_player,
+                is_crouching: cand.is_crouching,
+                on_vehicle_or_target: cand.root_vehicle_id.is_some() || is_target,
+            },
+            if cand.is_player {
+                params.shooter_ping_ms
+            } else {
+                0
+            },
+        );
 
         let test_box = if params.hitbox_inflate > 0.0 {
             resolved.bbox.inflate(

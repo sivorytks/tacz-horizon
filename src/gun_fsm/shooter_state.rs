@@ -69,6 +69,8 @@ pub struct ShooterState {
     /// Remaining shots queued in an active burst cycle and next scheduled burst shot timestamp (ms).
     pub burst_remaining: u32,
     pub burst_next_shot_ms: i64,
+    /// Monotonic shot counter matching `ShooterDataHolder.shootCount` (`LivingEntityMixin.java:230-233`).
+    pub shoot_count: u64,
 }
 
 impl Default for ShooterState {
@@ -96,6 +98,7 @@ impl Default for ShooterState {
             is_moving: false,
             burst_remaining: 0,
             burst_next_shot_ms: -1,
+            shoot_count: 0,
         }
     }
 }

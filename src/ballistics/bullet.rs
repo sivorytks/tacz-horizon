@@ -409,6 +409,7 @@ pub struct KineticBulletEntity {
     pub extra_damage: Option<ExtraDamageData>,
     pub knockback: f32,
     pub ignite: IgniteData,
+    pub ignite_entity_time: u32,
     pub explosion: Option<ExplosionData>,
     pub explosion_delay_ticks: Option<i32>,
     pub is_tracer: bool,
@@ -431,11 +432,13 @@ impl KineticBulletEntity {
     ) -> Self {
         let (pitch_deg, yaw_deg) = velocity_to_rotation_deg(initial_vel);
         let explosion = bullet_data.explosion.filter(|e| e.explode);
-        let explosion_delay_ticks = explosion.and_then(|e| {
-            if e.delay > 0.0 {
-                Some(life_seconds_to_ticks(e.delay))
+        // `EntityKineticBullet.java:215-222`: negative delay = impact-only; delay >= 0 -> max((int)(delay*20), 1).
+        let explosion_delay_ticks = explosion.map(|e| {
+            let j = (e.delay * 20.0) as i32;
+            if j < 0 {
+                i32::MAX
             } else {
-                None
+                j.max(1)
             }
         });
 
@@ -462,6 +465,7 @@ impl KineticBulletEntity {
             extra_damage: bullet_data.extra_damage.clone(),
             knockback: bullet_data.knockback.max(0.0),
             ignite: bullet_data.ignite.unwrap_or_default(),
+            ignite_entity_time: bullet_data.ignite_entity_time,
             explosion,
             explosion_delay_ticks,
             is_tracer,
@@ -574,6 +578,7 @@ mod tests {
             friction: 0.01,
             pierce: 2,
             ignite: None,
+            ignite_entity_time: 2,
             explosion: None,
         }
     }

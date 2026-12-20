@@ -59,7 +59,9 @@ impl HeadShotAabbRegistry {
             ));
         }
 
-        let coords_str = &trimmed[open_bracket + 1..close_bracket];
+        let coords_str = trimmed[open_bracket + 1..close_bracket]
+            .trim()
+            .trim_end_matches(',');
         let mut coords = [0.0_f64; 6];
         let parts: Vec<&str> = coords_str.split(',').collect();
         if parts.len() != 6 {
@@ -230,6 +232,17 @@ mod tests {
             feet,
             Some(1.62),
             [0.0, 71.62, 0.0],
+            &reg
+        ));
+
+        // Optional trailing comma allowed by `HeadShotAABBConfigRead.java:15`.
+        reg.parse_and_register("minecraft:zombie [-0.4, 1.4, -0.4, 0.4, 1.9, 0.4,]")
+            .expect("trailing comma rule should parse");
+        assert!(is_headshot(
+            Some("minecraft:zombie"),
+            [0.0, 64.0, 0.0],
+            Some(1.74),
+            [0.0, 65.5, 0.0],
             &reg
         ));
     }

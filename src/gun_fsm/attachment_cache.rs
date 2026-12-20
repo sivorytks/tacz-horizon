@@ -58,9 +58,10 @@ pub struct AttachmentCacheProperty {
     pub recoil_yaw_multiplier: f32,
     /// 14. `Rpm`: effective fire rate in rounds per minute (`>= 1`).
     pub rpm: u32,
-    /// 15. `Silence`: hearing distance delta and silenced audio toggle.
+    /// 15. `Silence`: hearing distance delta, silenced audio toggle, and silencer presence.
     pub silence_distance_addend: i32,
     pub use_silence_sound: bool,
+    pub has_silencer: bool,
     /// 16. `Weight`: total firearm + attachment weight.
     pub weight: f32,
     /// 17. `ExtraMovement`: movement speed modifiers (`base`, `aim`, `reload`).
@@ -322,8 +323,10 @@ impl AttachmentCacheProperty {
         // 15. Silence
         let mut silence_distance_addend = 0_i32;
         let mut use_silence_sound = false;
+        let mut has_silencer = false;
         for a in &equipped {
             if let Some(s) = a.silence {
+                has_silencer = true;
                 silence_distance_addend += s.distance_addend;
                 use_silence_sound |= s.use_silence_sound;
             }
@@ -401,6 +404,7 @@ impl AttachmentCacheProperty {
             rpm,
             silence_distance_addend,
             use_silence_sound,
+            has_silencer,
             weight,
             movement_speed_base,
             movement_speed_aim,

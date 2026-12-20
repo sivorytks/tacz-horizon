@@ -11,7 +11,10 @@ use mod_api::{
     AttributeModifier, AttributeOperation, BlockFace, ClientHost, EntityRef, Hand, Identifier,
     ItemKey, ItemStack, LevelRef, ModifierLifetime, PlayerRef, ServerHost,
 };
-use mod_api::{ClipBlock, ClipFluid, ExplosionInteraction, ExplosionResistance, ParticleOptions, SoundSource};
+use mod_api::{
+    ClipBlock, ClipFluid, ExplosionInteraction, ExplosionResistance, ParticleOptions, RandomSource,
+    SoundSource,
+};
 
 use crate::ballistics::damage::DamageTargetBackend;
 use crate::ballistics::explosion::{ExplosionEntityCandidate, ExplosionWorldBackend};
@@ -113,6 +116,10 @@ pub struct TaczRuntime {
     /// `(selected_slot, gun_id, put_away_time_s)` for draw carry-over and same-`gun_id` swap detection.
     last_held_guns: Mutex<HashMap<PlayerRef, (Option<usize>, ResourceId, f32)>>,
     last_positions: Mutex<HashMap<PlayerRef, [f64; 3]>>,
+    /// Previous-tick world position per entity id for `HitboxHelper` (`pos - posO`).
+    entity_old_pos: Mutex<HashMap<i64, [f64; 3]>>,
+    /// Client-side monotonic shot counter for tracer interval parity (`LivingEntityMixin.java:230-233`).
+    client_shoot_count: AtomicU64,
     rng: AtomicU64,
     pub gun_key: OnceLock<ItemKey>,
     pub ammo_key: OnceLock<ItemKey>,
@@ -515,16 +522,40 @@ impl TaczRuntime {
         let rot = entity.rotation(host).unwrap_or([0.0, 0.0]);
         let eye = entity.eye_height(host).unwrap_or(1.62);
         let vel = entity.velocity(host).unwrap_or([0.0; 3]);
+        let old_pos = self
+            .last_positions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&player).copied())
+            .unwrap_or(pos);
+        let root_vehicle_id = entity.root_vehicle(host).map(|v| v.id() as i64);
+        let count = spec.bullet_amount.max(1);
+        let interval = gun_data.bullet.tracer_count_interval;
+        let pellet_tracers: Vec<bool> = if interval >= 0 {
+            if let Ok(mut shooters) = self.shooters.lock() {
+                let st = shooters.entry(player).or_default();
+                (0..count)
+                    .map(|_| {
+                        st.shoot_count = st.shoot_count.wrapping_add(1);
+                        st.shoot_count % (interval as u64 + 1) == 0
+                    })
+                    .collect()
+            } else {
+                vec![false; count as usize]
+            }
+        } else {
+            vec![false; count as usize]
+        };
         let deviation = crate::ballistics::bullet::INACCURACY_SCALE * spec.spread as f64;
-        let samples = (0..spec.bullet_amount.max(1))
+        let samples = (0..count)
             .map(|_| {
                 std::array::from_fn(|_| deviation * (self.next_rand() - self.next_rand()))
             })
             .collect();
         let launch = ShooterLaunchContext {
             owner_id: Some(OWNER_ENTITY_ID),
-            root_vehicle_id: None,
-            old_pos: pos,
+            root_vehicle_id,
+            old_pos,
             pos,
             eye_height: eye,
             pitch_deg: rot[1],
@@ -534,7 +565,8 @@ impl TaczRuntime {
             spread_samples: samples,
             shot_damage_multiplier: crate::config::DAMAGE_MULTIPLIER.get(),
             effective_range_override: Some(spec.effective_range),
-            is_tracer: false,
+            is_tracer: pellet_tracers.first().copied().unwrap_or(false),
+            pellet_tracers: Some(pellet_tracers),
         };
         let mut spec = spec.clone();
         spec.speed *= crate::config::BULLET_SPEED.get();
@@ -558,20 +590,27 @@ impl TaczRuntime {
                 age_ticks: 0,
             }));
         }
-        // Match `GunSoundAngerEvent.java:27-93`: alert nearby hostile mobs on unsilenced shots.
-        if !spec.is_silenced
+        // Match `GunSoundAngerEvent.java:27-93`: alert nearby neutral and hostile mobs when no silencer is installed.
+        if crate::config::ENABLE_GUN_SOUND_ANGER.get()
+            && !spec.has_silencer
             && !player.is_creative(host).unwrap_or(false)
             && !player.is_spectator(host).unwrap_or(false)
         {
-            let radius = crate::ballistics::damage::gun_sound_anger_radius(
+            let neutral_radius = crate::ballistics::damage::gun_sound_anger_radius(
+                crate::config::DEFAULT_GUN_SOUND_NEUTRAL_MOB_ANGER_DISTANCE,
+                gun_data.fire_sound.fire_multiplier,
+            );
+            let hostile_radius = crate::ballistics::damage::gun_sound_anger_radius(
                 crate::config::DEFAULT_GUN_SOUND_HOSTILE_MOB_ANGER_DISTANCE,
                 gun_data.fire_sound.fire_multiplier,
             );
-            if radius > 0
+            let max_radius = neutral_radius.max(hostile_radius);
+            if max_radius > 0
                 && let Some(shooter_living) = host.living(entity)
             {
-                let r = radius as f64;
-                let r_sq = r * r;
+                let r = max_radius as f64;
+                let neutral_r_sq = (neutral_radius as f64) * (neutral_radius as f64);
+                let hostile_r_sq = (hostile_radius as f64) * (hostile_radius as f64);
                 let min = [pos[0] - r, pos[1] - r, pos[2] - r];
                 let max = [pos[0] + r, pos[1] + r, pos[2] + r];
                 for e in level.entities_in(host, min, max).unwrap_or_default() {
@@ -579,18 +618,24 @@ impl TaczRuntime {
                         continue;
                     }
                     let Some(mob) = host.mob(e) else { continue };
-                    let alive = host.living(e).and_then(|l| l.alive(host)).unwrap_or(false);
-                    if !alive
-                        || mob.target(host).is_some()
-                        || !mob.is_aggressive(host).unwrap_or(false)
-                    {
+                    let living = host.living(e);
+                    let alive = living.and_then(|l| l.alive(host)).unwrap_or(false);
+                    if !alive || mob.target(host).is_some() {
                         continue;
                     }
+                    let type_id = e.kind(host).map(|k| k.id(host)).unwrap_or_default();
+                    let is_tamed = living.and_then(|l| l.is_tamed(host)).unwrap_or(false);
+                    let limit_sq = match crate::ballistics::damage::classify_anger_mob(&type_id, is_tamed) {
+                        crate::ballistics::damage::AngerMobKind::Neutral => neutral_r_sq,
+                        crate::ballistics::damage::AngerMobKind::Hostile => hostile_r_sq,
+                        crate::ballistics::damage::AngerMobKind::Ignore => continue,
+                    };
                     if let Some(ep) = e.position(host) {
                         let dx = ep[0] - pos[0];
                         let dy = ep[1] - pos[1];
                         let dz = ep[2] - pos[2];
-                        if dx * dx + dy * dy + dz * dz <= r_sq {
+                        if dx * dx + dy * dy + dz * dz <= limit_sq {
+                            // `ServerHost` does not expose `setLastHurtByMob`; `set_target` enforces `canAttack`.
                             let _ = mob.set_target(host, Some(shooter_living));
                         }
                     }
@@ -632,6 +677,24 @@ impl TaczRuntime {
                 .living(player.entity())
                 .and_then(|l| l.health(host))
                 .is_some_and(|hp| hp <= 0.0);
+            let pe = player.entity();
+            let p_id = pe.id() as i64;
+            if dead || player.is_spectator(host).unwrap_or(false) {
+                if let Ok(mut b) = self.ballistics.lock() {
+                    b.hitbox_helper.remove_entity(p_id);
+                }
+            } else if let (Some(p_pos), Some(p_bb)) = (pe.position(host), pe.bounding_box(host))
+                && let Ok(mut b) = self.ballistics.lock()
+            {
+                b.hitbox_helper.record_motion(
+                    p_id,
+                    p_pos,
+                    Aabb::new(p_bb[0], p_bb[1]),
+                    true,
+                    pe.is_crouching(host).unwrap_or(false),
+                    pe.is_passenger(host).unwrap_or(false),
+                );
+            }
             let held = if dead { None } else { self.held_gun(host, player) };
             let Some(stack) = held else {
                 let was_crawling = if let Ok(mut shooters) = self.shooters.lock()
@@ -920,8 +983,8 @@ impl TaczRuntime {
                     .fluid_state(host, a.map(|v| v.floor() as i32))
                     .is_some_and(|f| !f.is_empty() && f.fluid == wk)
             });
-            let min = [a[0].min(c[0]) - 4.0, a[1].min(c[1]) - 4.0, a[2].min(c[2]) - 4.0];
-            let max = [a[0].max(c[0]) + 4.0, a[1].max(c[1]) + 4.0, a[2].max(c[2]) + 4.0];
+            let min = [a[0].min(c[0]) - 1.0, a[1].min(c[1]) - 1.0, a[2].min(c[2]) - 1.0];
+            let max = [a[0].max(c[0]) + 1.0, a[1].max(c[1]) + 1.0, a[2].max(c[2]) + 1.0];
 
             let mut ents: Vec<(i64, EntityRef)> = Vec::new();
             let mut cands: Vec<RaycastEntityCandidate> = Vec::new();
@@ -933,8 +996,27 @@ impl TaczRuntime {
                 host.registry_entry("minecraft:entity_type", "minecraft:player")
                     .and_then(|re| re.as_entity_type_key(host))
             });
+            let shooter_root_vehicle_id = b
+                .owner
+                .and_then(|o| o.root_vehicle(host))
+                .map(|v| v.id() as i64);
+            let owner_pos = b.owner.and_then(|o| o.position(host));
             for e in b.level.entities_in(host, min, max).unwrap_or_default() {
+                if e.known_uuid(host)
+                    .and_then(|u| host.player(u))
+                    .and_then(|p| p.is_spectator(host))
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
                 let ekind = e.kind(host);
+                let type_id = ekind.map(|k| k.id(host));
+                if type_id
+                    .as_deref()
+                    .is_some_and(crate::ballistics::damage::is_bullet_damage_ignored_id)
+                {
+                    continue;
+                }
                 let is_target_cart = cart_key.is_some() && ekind == cart_key;
                 let living = host.living(e);
                 if living.is_none() && !is_target_cart {
@@ -943,20 +1025,32 @@ impl TaczRuntime {
                 let Some(bb) = e.bounding_box(host) else {
                     continue;
                 };
+                let real_id = e.id() as i64;
                 let id = if Some(e) == b.owner {
                     OWNER_ENTITY_ID
                 } else {
-                    e.id() as i64
+                    real_id
                 };
+                let e_pos = e.position(host).unwrap_or(bb[0]);
+                // `HitboxHelper.java:82`: velocity is `pos - posO`, NOT raw `deltaMovement`.
+                let pos_delta = self
+                    .entity_old_pos
+                    .lock()
+                    .ok()
+                    .and_then(|mut old| {
+                        old.insert(real_id, e_pos)
+                            .map(|prev| [e_pos[0] - prev[0], e_pos[1] - prev[1], e_pos[2] - prev[2]])
+                    })
+                    .unwrap_or([0.0; 3]);
                 ents.push((id, e));
                 cands.push(RaycastEntityCandidate {
                     entity_id: id,
-                    entity_type: None,
-                    pos: e.position(host).unwrap_or(bb[0]),
+                    entity_type: type_id,
+                    pos: e_pos,
                     bbox: Aabb::new(bb[0], bb[1]),
-                    velocity: e.velocity(host).unwrap_or([0.0; 3]),
+                    velocity: pos_delta,
                     eye_height: e.eye_height(host),
-                    root_vehicle_id: None,
+                    root_vehicle_id: e.root_vehicle(host).map(|v| v.id() as i64),
                     is_player: player_key.is_some() && ekind == player_key,
                     is_crouching: e.is_crouching(host).unwrap_or(false),
                     is_alive: living.and_then(|l| l.health(host)).unwrap_or(1.0) > 0.0,
@@ -981,7 +1075,7 @@ impl TaczRuntime {
                         .map(|tc| {
                             cands.push(RaycastEntityCandidate {
                                 entity_id: tc.id,
-                                entity_type: None,
+                                entity_type: Some(crate::props::ENTITY_TARGET_MINECART_ID.to_owned()),
                                 pos: tc.pos,
                                 bbox: Aabb::new(
                                     [tc.pos[0] - 0.5, tc.pos[1], tc.pos[2] - 0.5],
@@ -1009,6 +1103,7 @@ impl TaczRuntime {
                 level: b.level,
                 ents,
                 owner,
+                owner_pos,
             };
             let mut explosion = Explosion {
                 shared: &shared,
@@ -1018,10 +1113,16 @@ impl TaczRuntime {
                 b.bullet_id,
                 in_water,
                 0,
-                None,
+                shooter_root_vehicle_id,
                 &Clip(&shared),
                 &cands,
-                &mut Damage(&shared, cart_key, &tracked_hits),
+                &mut Damage {
+                    shared: &shared,
+                    cart_key,
+                    tracked_hits: &tracked_hits,
+                    knockback: RefCell::new(None),
+                    knockback_applied: RefCell::new(false),
+                },
                 &mut explosion,
             );
             drop(explosion);
@@ -1086,8 +1187,75 @@ impl TaczRuntime {
                         block_id,
                         hit_pos,
                         normal,
+                        ignite_block,
                         ..
                     } if exploded.is_none() => {
+                        if ignite_block {
+                            if let Some(&key) = LAVA_PARTICLE.get() {
+                                let _ = b.level.send_particles(
+                                    host,
+                                    &ParticleOptions::simple(key),
+                                    None,
+                                    hit_pos,
+                                    [0.0; 3],
+                                    0.0,
+                                    1,
+                                );
+                            }
+                            if crate::config::IGNITE_BLOCK.get() {
+                                let fire_pos = [
+                                    block_pos[0] + normal[0].round() as i32,
+                                    block_pos[1] + normal[1].round() as i32,
+                                    block_pos[2] + normal[2].round() as i32,
+                                ];
+                                let is_air = b
+                                    .level
+                                    .block_state(host, fire_pos)
+                                    .and_then(|st| host.block_state_string(st))
+                                    .is_some_and(|s| {
+                                        let base = crate::ballistics::raycast::strip_block_properties(&s);
+                                        base == "minecraft:air" || base == "minecraft:cave_air" || base == "minecraft:void_air"
+                                    });
+                                let below_non_air = b
+                                    .level
+                                    .block_state(host, [fire_pos[0], fire_pos[1] - 1, fire_pos[2]])
+                                    .and_then(|st| host.block_state_string(st))
+                                    .is_some_and(|s| {
+                                        let base = crate::ballistics::raycast::strip_block_properties(&s);
+                                        base != "minecraft:air" && base != "minecraft:cave_air" && base != "minecraft:fire"
+                                    });
+                                if is_air
+                                    && below_non_air
+                                    && let Some(fire_state) = host.block_state_id("minecraft:fire")
+                                    && matches!(
+                                        b.level.set_block(
+                                            host,
+                                            fire_pos,
+                                            fire_state,
+                                            mod_api::BlockUpdateFlags::NEIGHBORS
+                                                | mod_api::BlockUpdateFlags::CLIENTS,
+                                        ),
+                                        Ok(true)
+                                    )
+                                    && let Some(&key) = LAVA_PARTICLE.get()
+                                {
+                                    let p = [
+                                        hit_pos[0] - 1.0 + self.next_rand() * 2.0,
+                                        hit_pos[1],
+                                        hit_pos[2] - 1.0 + self.next_rand() * 2.0,
+                                    ];
+                                    let _ = b.level.send_particles(
+                                        host,
+                                        &ParticleOptions::simple(key),
+                                        None,
+                                        p,
+                                        [0.0; 3],
+                                        0.0,
+                                        4,
+                                    );
+                                }
+                            }
+                        }
                         if crate::ballistics::raycast::strip_block_properties(&block_id) == "tacz:target" {
                             let pitch = 0.95 + self.next_rand() as f32 * 0.1;
                             let _ = b.level.play_sound(
@@ -1274,6 +1442,7 @@ struct Shared<'a> {
     level: LevelRef,
     ents: Vec<(i64, EntityRef)>,
     owner: Option<EntityRef>,
+    owner_pos: Option<[f64; 3]>,
 }
 
 impl Shared<'_> {
@@ -1345,27 +1514,46 @@ impl BlockClipWorld for Clip<'_, '_> {
     }
 }
 
-struct Damage<'a, 'b>(
-    &'b Shared<'a>,
-    Option<mod_api::EntityTypeKey>,
-    &'b [(i64, [f64; 3])],
-);
+struct Damage<'a, 'b> {
+    shared: &'b Shared<'a>,
+    cart_key: Option<mod_api::EntityTypeKey>,
+    tracked_hits: &'b [(i64, [f64; 3])],
+    knockback: RefCell<Option<(i64, f32)>>,
+    knockback_applied: RefCell<bool>,
+}
 impl DamageTargetBackend for Damage<'_, '_> {
     fn reset_damage_cooldown(&mut self, target_id: i64) {
-        if let Some(e) = self.0.entity(target_id) {
-            let mut h = self.0.host.borrow_mut();
+        if let Some(e) = self.shared.entity(target_id) {
+            let mut h = self.shared.host.borrow_mut();
             let _ = e.set_damage_cooldown_time(&mut **h, 0);
             let _ = e.set_invulnerable_time(&mut **h, 0);
         }
     }
-    fn set_knockback_strength(&mut self, _target_id: i64, _strength: Option<f32>) {}
-    fn ignite_entity(&mut self, target_id: i64, seconds: u32) {
+    fn set_knockback_strength(&mut self, target_id: i64, strength: Option<f32>) {
+        *self.knockback.borrow_mut() = strength.map(|s| (target_id, s));
+        if strength.is_some() {
+            *self.knockback_applied.borrow_mut() = false;
+        }
+    }
+    fn ignite_entity(&mut self, target_id: i64, ticks: u32) {
         if !crate::config::IGNITE_ENTITY.get() {
             return;
         }
-        if let Some(e) = self.0.entity(target_id) {
-            let mut h = self.0.host.borrow_mut();
-            let _ = e.set_remaining_fire_ticks(&mut **h, seconds as i32 * 20);
+        if let Some(e) = self.shared.entity(target_id) {
+            let mut h = self.shared.host.borrow_mut();
+            let _ = e.set_remaining_fire_ticks(&mut **h, ticks as i32);
+            if let (Some(&key), Some(pos)) = (LAVA_PARTICLE.get(), e.position(&**h)) {
+                let eye = e.eye_height(&**h).unwrap_or(1.0);
+                let _ = self.shared.level.send_particles(
+                    &mut **h,
+                    &ParticleOptions::simple(key),
+                    None,
+                    [pos[0], pos[1] + eye, pos[2]],
+                    [0.0; 3],
+                    0.0,
+                    1,
+                );
+            }
         }
     }
     fn hurt_entity(
@@ -1377,10 +1565,10 @@ impl DamageTargetBackend for Damage<'_, '_> {
         _shooter_id: Option<i64>,
     ) -> bool {
         if target_id <= -100
-            && let Some((_, pos)) = self.2.iter().find(|(id, _)| *id == target_id)
+            && let Some((_, pos)) = self.tracked_hits.iter().find(|(id, _)| *id == target_id)
         {
-            let mut h = self.0.host.borrow_mut();
-            let _ = self.0.level.play_sound(
+            let mut h = self.shared.host.borrow_mut();
+            let _ = self.shared.level.play_sound(
                 &mut **h,
                 "tacz:target_block_hit",
                 *pos,
@@ -1390,13 +1578,13 @@ impl DamageTargetBackend for Damage<'_, '_> {
             );
             return true;
         }
-        let Some(e) = self.0.entity(target_id) else {
+        let Some(e) = self.shared.entity(target_id) else {
             return false;
         };
-        let mut h = self.0.host.borrow_mut();
-        if self.1.is_some() && e.kind(&**h) == self.1 {
+        let mut h = self.shared.host.borrow_mut();
+        if self.cart_key.is_some() && e.kind(&**h) == self.cart_key {
             if let Some(pos) = e.position(&**h) {
-                let _ = self.0.level.play_sound(
+                let _ = self.shared.level.play_sound(
                     &mut **h,
                     "tacz:target_block_hit",
                     pos,
@@ -1407,7 +1595,19 @@ impl DamageTargetBackend for Damage<'_, '_> {
             }
             return true;
         }
-        let shooter = self.0.owner;
+        let vel_before = e.velocity(&**h);
+        let on_ground = e.on_ground(&**h).unwrap_or(true);
+        let target_pos = e.position(&**h);
+        let is_player = e
+            .known_uuid(&**h)
+            .and_then(|u| h.player(u))
+            .is_some();
+        let kb_override = self
+            .knockback
+            .borrow()
+            .filter(|(id, _)| *id == target_id)
+            .map(|(_, s)| s);
+        let shooter = self.shared.owner;
         let type_id = e.kind(&**h).map(|k| k.id(&**h)).unwrap_or_default();
         let tags = e.tags(&**h).unwrap_or_default();
         let (effective_type, pretend_melee) =
@@ -1426,13 +1626,48 @@ impl DamageTargetBackend for Damage<'_, '_> {
             let _ = e.set_invulnerable_time(&mut **h, 0);
             ok = e.hurt(&mut **h, fallback, amount, direct, shooter).unwrap_or(false);
         }
+        // Apply `KnockbackChange.java:10-16` override on living entities once per bullet impact
+        // (and suppress vanilla 0.4 knockback on subsequent AP hurt phases or when strength == 0.0).
+        if ok
+            && let Some(strength) = kb_override
+            && let (Some(vb), Some(tpos), Some(opos)) = (vel_before, target_pos, self.shared.owner_pos)
+            && let Some(living) = h.living(e)
+        {
+            let resist = living
+                .attribute_value(&**h, "minecraft:knockback_resistance")
+                .unwrap_or(0.0);
+            let already = *self.knockback_applied.borrow();
+            let desired = if already {
+                vb
+            } else {
+                *self.knockback_applied.borrow_mut() = true;
+                crate::ballistics::damage::compute_living_knockback_velocity(
+                    vb,
+                    on_ground,
+                    resist,
+                    strength,
+                    opos[0] - tpos[0],
+                    opos[2] - tpos[2],
+                )
+            };
+            if is_player {
+                if let Some(va) = e.velocity(&**h) {
+                    let delta = [desired[0] - va[0], desired[1] - va[1], desired[2] - va[2]];
+                    if delta[0].abs() + delta[1].abs() + delta[2].abs() > 1e-6 {
+                        let _ = e.push(&mut **h, delta);
+                    }
+                }
+            } else {
+                let _ = e.set_velocity(&mut **h, desired);
+            }
+        }
         ok
     }
     fn is_entity_dead(&self, target_id: i64) -> bool {
-        let Some(e) = self.0.entity(target_id) else {
+        let Some(e) = self.shared.entity(target_id) else {
             return true;
         };
-        let h = self.0.host.borrow();
+        let h = self.shared.host.borrow();
         h.living(e)
             .and_then(|l| l.health(&**h))
             .is_some_and(|hp| hp <= 0.0)
@@ -1441,11 +1676,22 @@ impl DamageTargetBackend for Damage<'_, '_> {
 
 pub static EXPLOSION_PARTICLE: std::sync::OnceLock<mod_api::ParticleKey> = std::sync::OnceLock::new();
 pub static BLOCK_PARTICLE: std::sync::OnceLock<mod_api::ParticleKey> = std::sync::OnceLock::new();
+pub static LAVA_PARTICLE: std::sync::OnceLock<mod_api::ParticleKey> = std::sync::OnceLock::new();
 pub static TRAIL_PARTICLES: std::sync::OnceLock<HashMap<String, mod_api::ParticleKey>> =
     std::sync::OnceLock::new();
 
-/// Vanilla explosion sound and emitter particle (TaCZ sends `ClientboundExplodePacket`).
+/// Vanilla explosion sound and emitter particle filtered by `EXPLOSIVE_AMMO_VISIBLE_DISTANCE` (192).
 fn explosion_effects(host: &mut dyn ServerHost, level: LevelRef, at: [f64; 3]) {
+    let max_d_sq = crate::config::EXPLOSIVE_AMMO_VISIBLE_DISTANCE
+        * crate::config::EXPLOSIVE_AMMO_VISIBLE_DISTANCE;
+    let any_viewer = host.players().server_players().into_iter().any(|p| {
+        p.entity()
+            .position(host)
+            .is_some_and(|pp| (0..3).map(|i| (pp[i] - at[i]).powi(2)).sum::<f64>() < max_d_sq)
+    });
+    if !any_viewer {
+        return;
+    }
     let _ = level.play_sound(host, "minecraft:entity.generic.explode", at, SoundSource::Blocks, 4.0, 0.7);
     if let Some(&key) = EXPLOSION_PARTICLE.get() {
         let _ = level.send_particles(host, &ParticleOptions::simple(key), None, at, [0.0; 3], 0.0, 1);
@@ -1465,7 +1711,7 @@ impl Explosion<'_, '_> {
 }
 
 impl ExplosionWorldBackend for Explosion<'_, '_> {
-    fn block_blast_resistance(&self, pos: [i32; 3]) -> Option<f32> {
+    fn block_blast_resistance(&self, pos: [i32; 3], radius: f32) -> Option<f32> {
         let mut h = self.shared.host.borrow_mut();
         let center = pos.map(|v| f64::from(v) + 0.5);
         match self.shared.level.explosion_resistance(
@@ -1473,13 +1719,19 @@ impl ExplosionWorldBackend for Explosion<'_, '_> {
             pos,
             self.shared.owner,
             center,
-            1.0,
-            false,
+            radius,
+            crate::config::EXPLOSIVE_AMMO_FIRE.get(),
             ExplosionInteraction::Block,
         ) {
             Some(ExplosionResistance::Resists(r)) => Some(r),
             _ => None,
         }
+    }
+    fn next_random_float(&self) -> Option<f32> {
+        let mut h = self.shared.host.borrow_mut();
+        self.shared
+            .level
+            .with_random(&mut **h, |rng| rng.next_float())
     }
     fn has_block_occlusion(&self, from: [f64; 3], to: [f64; 3]) -> bool {
         Clip(self.shared).clip_block(from, to).is_some()
@@ -1490,19 +1742,24 @@ impl ExplosionWorldBackend for Explosion<'_, '_> {
         found.clear();
         let mut out = Vec::new();
         for e in self.shared.level.entities_in(&mut **h, min, max).unwrap_or_default() {
-            if h.living(e).is_none() {
+            let type_id = e.kind(&**h).map(|k| k.id(&**h)).unwrap_or_default();
+            if crate::ballistics::damage::is_bullet_damage_ignored_id(&type_id) {
                 continue;
             }
             let Some(bb) = e.bounding_box(&**h) else {
                 continue;
             };
             let pos = e.position(&**h).unwrap_or(bb[0]);
+            let is_living = h.living(e).is_some();
+            // `TargetMinecart.java:120-122`: target minecarts are immune to explosions.
+            let immune_to_explosion = type_id == crate::props::ENTITY_TARGET_MINECART_ID;
             out.push(ExplosionEntityCandidate {
                 entity_id: found.len() as i64,
                 pos,
                 eye_pos: [pos[0], pos[1] + e.eye_height(&**h).unwrap_or(0.0), pos[2]],
                 bbox: Aabb::new(bb[0], bb[1]),
-                immune_to_explosion: false,
+                immune_to_explosion,
+                is_living,
             });
             found.push(e);
         }
@@ -1519,7 +1776,7 @@ impl ExplosionWorldBackend for Explosion<'_, '_> {
             self.shared.owner,
             center,
             radius,
-            false,
+            crate::config::EXPLOSIVE_AMMO_FIRE.get(),
             ExplosionInteraction::Block,
         );
     }
@@ -1904,17 +2161,41 @@ impl NetworkPacketDispatcher for TaczRuntime {
                     })
                     .unwrap_or(0xFFCC66);
 
-                let muzzle = match cr.last_muzzle_view {
-                    Some(v) => comb(v[0] as f64, v[1] as f64, -(v[2] as f64)),
-                    None => comb(0.22, -0.14, 0.7),
-                };
-                let start = [origin[0] + muzzle[0], origin[1] + muzzle[1], origin[2] + muzzle[2]];
-                let end = [
-                    origin[0] + fwd[0] * 48.0,
-                    origin[1] + fwd[1] * 48.0,
-                    origin[2] + fwd[2] * 48.0,
-                ];
-                cr.tracers.push(start, end, tracer_rgb);
+                let gun_data_opt = ResourceId::parse(&msg.gun_id)
+                    .ok()
+                    .and_then(|gid| store.get_gun_data(&gid));
+                let should_spawn_tracer = crate::config::BULLET_TRACER.get()
+                    && gun_data_opt.is_some_and(|gd| {
+                        let interval = gd.bullet.tracer_count_interval;
+                        if interval < 0 {
+                            return false;
+                        }
+                        let mut any = false;
+                        for _ in 0..gd.bullet.bullet_amount.max(1) {
+                            let c = self.client_shoot_count.fetch_add(1, Ordering::Relaxed) + 1;
+                            if c % (interval as u64 + 1) == 0 {
+                                any = true;
+                            }
+                        }
+                        any
+                    });
+                if should_spawn_tracer {
+                    let muzzle = match cr.last_muzzle_view {
+                        Some(v) => comb(v[0] as f64, v[1] as f64, -(v[2] as f64)),
+                        None => comb(0.22, -0.14, 0.7),
+                    };
+                    let start = [origin[0] + muzzle[0], origin[1] + muzzle[1], origin[2] + muzzle[2]];
+                    let end = [
+                        origin[0] + fwd[0] * 48.0,
+                        origin[1] + fwd[1] * 48.0,
+                        origin[2] + fwd[2] * 48.0,
+                    ];
+                    let speed_bps = gun_data_opt
+                        .map(|gd| (gd.bullet.speed * crate::config::BULLET_SPEED.get()) as f64)
+                        .unwrap_or(160.0);
+                    let gravity = gun_data_opt.map(|gd| gd.bullet.gravity as f64).unwrap_or(0.0);
+                    cr.tracers.push_tacz(origin, start, end, tracer_rgb, speed_bps, gravity, 1.0, true);
+                }
             }
         }
     }

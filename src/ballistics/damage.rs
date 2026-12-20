@@ -65,8 +65,76 @@ pub fn resolve_entity_damage_routing(
     (effective_type, pretend_melee)
 }
 
-/// Default fire duration (in seconds) applied when `ignite.ignite_entity` is active.
-pub const DEFAULT_IGNITE_SECONDS: u32 = 2;
+/// Default fire duration (in ticks) applied when `ignite.ignite_entity` is active
+/// (`EntityKineticBullet.java:116`, `BulletData.java:29`).
+pub const DEFAULT_IGNITE_TICKS: u32 = 2;
+
+/// Classification of a mob for `GunSoundAngerEvent` (`GunSoundAngerEvent.java:81-93`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AngerMobKind {
+    Ignore,
+    Neutral,
+    Hostile,
+}
+
+/// Classifies an entity type id for `GunSoundAngerEvent` matching TaCZ `NeutralMob` / `Enemy`.
+pub fn classify_anger_mob(entity_type_id: &str, is_tamed: bool) -> AngerMobKind {
+    let path = entity_type_id
+        .strip_prefix("minecraft:")
+        .unwrap_or(entity_type_id);
+    if is_tamed {
+        return AngerMobKind::Ignore;
+    }
+    match path {
+        "wolf" | "iron_golem" | "bee" | "enderman" | "polar_bear" | "llama"
+        | "trader_llama" | "panda" | "zombified_piglin" | "dolphin" | "goat" | "piglin" => {
+            AngerMobKind::Neutral
+        }
+        "zombie" | "zombie_villager" | "husk" | "drowned" | "skeleton" | "stray" | "bogged"
+        | "wither_skeleton" | "creeper" | "spider" | "cave_spider" | "blaze" | "ghast"
+        | "witch" | "pillager" | "vindicator" | "evoker" | "ravager" | "phantom" | "slime"
+        | "magma_cube" | "guardian" | "elder_guardian" | "shulker" | "silverfish" | "endermite"
+        | "hoglin" | "zoglin" | "piglin_brute" | "warden" | "wither" | "ender_dragon"
+        | "breeze" | "vex" | "illusioner" | "giant" => AngerMobKind::Hostile,
+        _ => AngerMobKind::Ignore,
+    }
+}
+
+/// Computes vanilla `LivingEntity.knockback(strength, ratioX, ratioZ)` velocity for TaCZ
+/// `KnockbackChange.java:10-16` override (`ratio = attacker_pos - target_pos`).
+/// When effective `strength <= 0.0`, returns `vel_before` unchanged (suppressing vanilla `0.4`).
+pub fn compute_living_knockback_velocity(
+    vel_before: [f64; 3],
+    on_ground: bool,
+    knockback_resistance: f64,
+    strength: f32,
+    ratio_x: f64,
+    ratio_z: f64,
+) -> [f64; 3] {
+    let eff = (strength.max(0.0) as f64) * (1.0 - knockback_resistance).clamp(0.0, 1.0);
+    if eff <= 0.0 {
+        return vel_before;
+    }
+    let horiz = (ratio_x * ratio_x + ratio_z * ratio_z).sqrt();
+    if horiz <= 1e-8 {
+        return vel_before;
+    }
+    let nx = ratio_x / horiz * eff;
+    let nz = ratio_z / horiz * eff;
+    let vy = if on_ground {
+        (vel_before[1] * 0.5 + eff).min(0.4)
+    } else {
+        vel_before[1]
+    };
+    [vel_before[0] * 0.5 - nx, vy, vel_before[2] * 0.5 - nz]
+}
+
+/// Returns `true` if `entity_type_id` is excluded by `AmmoConfig.BULLET_DAMAGE_IGNORE_LIST`
+/// when `ENABLE_BULLET_DAMAGE_IGNORE_LIST` is enabled (`EntityUtil.java:107-115`).
+pub fn is_bullet_damage_ignored_id(entity_type_id: &str) -> bool {
+    crate::config::ENABLE_BULLET_DAMAGE_IGNORE_LIST.get()
+        && crate::config::DEFAULT_BULLET_DAMAGE_IGNORE_LIST.contains(&entity_type_id)
+}
 
 /// Maximum mob anger radius from gunfire sound (`GunSoundAngerEvent.java:63-65`).
 pub const GUN_SOUND_ANGER_MAX_RADIUS: i32 = 64;
@@ -225,8 +293,8 @@ pub trait DamageTargetBackend {
     /// Sets or clears temporary knockback strength override on `target_id` during bullet hurt.
     fn set_knockback_strength(&mut self, target_id: i64, strength: Option<f32>);
 
-    /// Ignites `target_id` for `seconds` when incendiary ammo hits.
-    fn ignite_entity(&mut self, target_id: i64, seconds: u32);
+    /// Ignites `target_id` for `ticks` ticks when incendiary ammo hits (`EntityKineticBullet.java:406`).
+    fn ignite_entity(&mut self, target_id: i64, ticks: u32);
 
     /// Deals `amount` of `damage_type` to `target_id`, returning `true` if accepted.
     fn hurt_entity(
@@ -262,12 +330,13 @@ pub fn apply_two_phase_bullet_damage(
     split: &TwoPhaseDamageSplit,
     knockback: f32,
     ignite_target: bool,
+    ignite_entity_ticks: u32,
     bullet_id: Option<u64>,
     shooter_id: Option<i64>,
 ) -> AppliedDamageReport {
     backend.set_knockback_strength(target_id, Some(knockback.max(0.0)));
     if ignite_target {
-        backend.ignite_entity(target_id, DEFAULT_IGNITE_SECONDS);
+        backend.ignite_entity(target_id, ignite_entity_ticks);
     }
 
     let mut normal_hurt_applied = false;
@@ -568,7 +637,16 @@ mod tests {
         };
 
         // Shot 1 deals 6.0 normal + 4.0 AP = 10.0 HP despite initial i-frames and Phase-1 i-frames!
-        let r1 = apply_two_phase_bullet_damage(&mut backend, 99, &split, 0.35, true, Some(1), Some(7));
+        let r1 = apply_two_phase_bullet_damage(
+            &mut backend,
+            99,
+            &split,
+            0.35,
+            true,
+            DEFAULT_IGNITE_TICKS,
+            Some(1),
+            Some(7),
+        );
         assert!(r1.any_hurt_applied && r1.normal_hurt_applied && r1.armor_piercing_hurt_applied);
         assert!(!r1.target_killed);
         assert!((backend.health - 10.0).abs() < 1e-5);
@@ -587,7 +665,16 @@ mod tests {
         );
 
         // Immediate follow-up rapid-fire Shot 2 in the very next tick also bypasses i-frames and kills victim!
-        let r2 = apply_two_phase_bullet_damage(&mut backend, 99, &split, 0.35, false, Some(2), Some(7));
+        let r2 = apply_two_phase_bullet_damage(
+            &mut backend,
+            99,
+            &split,
+            0.35,
+            false,
+            DEFAULT_IGNITE_TICKS,
+            Some(2),
+            Some(7),
+        );
         assert!(r2.target_killed);
         assert!(backend.health.abs() < 1e-5);
     }
@@ -620,5 +707,23 @@ mod tests {
             resolve_entity_damage_routing("minecraft:skeleton", &[], DAMAGE_TYPE_BULLET),
             (DAMAGE_TYPE_BULLET, false)
         );
+    }
+
+    #[test]
+    fn knockback_override_and_gun_sound_anger_classification() {
+        // Strength 0.0 cancels vanilla hurt knockback completely.
+        assert_eq!(
+            compute_living_knockback_velocity([0.2, 0.0, -0.1], true, 0.0, 0.0, 1.0, 0.0),
+            [0.2, 0.0, -0.1]
+        );
+        // Positive strength pushes away from attacker (`-ratio`) scaled by `(1 - resistance)`.
+        let pushed = compute_living_knockback_velocity([0.0, 0.0, 0.0], true, 0.5, 1.0, 0.0, -4.0);
+        assert!(pushed[2] > 0.49 && pushed[2] < 0.51);
+        assert!((pushed[1] - 0.4).abs() < 1e-9);
+
+        assert_eq!(classify_anger_mob("minecraft:wolf", false), AngerMobKind::Neutral);
+        assert_eq!(classify_anger_mob("minecraft:wolf", true), AngerMobKind::Ignore);
+        assert_eq!(classify_anger_mob("minecraft:zombie", false), AngerMobKind::Hostile);
+        assert_eq!(classify_anger_mob("minecraft:cow", false), AngerMobKind::Ignore);
     }
 }

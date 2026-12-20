@@ -65,16 +65,29 @@ pub static AUTO_DOWNLOAD_DEFAULT_PACK: Flag = Flag::new("auto_download_default_p
 pub static ENABLE_CRAWL: Flag = Flag::new("enable_crawl", true, GUN);
 pub static DESTROY_GLASS: Flag = Flag::new("destroy_glass", true, AMMO);
 pub static DESTROY_BLOCKS: Flag = Flag::new("explosive_ammo_destroys_blocks", true, AMMO);
+pub static EXPLOSIVE_AMMO_FIRE: Flag = Flag::new("explosive_ammo_fire", false, AMMO);
 pub static EXPLOSION_KNOCKBACK: Flag = Flag::new("explosive_ammo_knock_back", true, AMMO);
 pub static IGNITE_ENTITY: Flag = Flag::new("ignite_entity", true, AMMO);
+pub static IGNITE_BLOCK: Flag = Flag::new("ignite_block", true, AMMO);
+pub static ENABLE_GUN_SOUND_ANGER: Flag = Flag::new("enable_gun_sound_anger", true, GUN);
+pub static ENABLE_BULLET_DAMAGE_IGNORE_LIST: Flag =
+    Flag::new("enable_bullet_damage_ignore_list", false, AMMO);
+pub static IGNORE_TEAM_FRIENDLY_FIRE: Flag =
+    Flag::new("ignore_team_friendly_fire", false, AMMO);
 pub static DEBUG_MODE: Flag = Flag::new("debug_mode", false, GUN);
 pub static OVERWRITE_PACK: Flag = Flag::new("overwrite_pack", false, GUN);
-/// Verified `GunConfig.java` / `SyncConfig.java` default constants from decompiled TaCZ 1.2.0.
+/// Verified `GunConfig.java` / `AmmoConfig.java` / `SyncConfig.java` default constants from TaCZ 1.2.0.
 pub const DEFAULT_GUN_FIRE_SOUND_DISTANCE: i32 = 64;
 pub const DEFAULT_GUN_SILENCE_SOUND_DISTANCE: i32 = 16;
 pub const DEFAULT_GUN_OTHER_SOUND_DISTANCE: i32 = 16;
 pub const DEFAULT_GUN_SOUND_NEUTRAL_MOB_ANGER_DISTANCE: i32 = 24;
 pub const DEFAULT_GUN_SOUND_HOSTILE_MOB_ANGER_DISTANCE: i32 = 32;
+pub const EXPLOSIVE_AMMO_VISIBLE_DISTANCE: f64 = 192.0;
+pub const DEFAULT_BULLET_DAMAGE_IGNORE_LIST: &[&str] = &[
+    "minecraft:painting",
+    "minecraft:item_frame",
+    "minecraft:glow_item_frame",
+];
 pub const DEFAULT_CRAWL_MAX_UP_ANGLE: f32 = 45.0;
 pub const DEFAULT_CRAWL_MAX_DOWN_ANGLE: f32 = 30.0;
 pub const DEFAULT_BULLET_HIT_BLOCK_EFFECT_SEND_DISTANCE: i32 = 128;
@@ -97,12 +110,13 @@ pub static ARMOR_IGNORE_MULTIPLIER: Number =
     Number::new("armor_ignore_base_multiplier", 1.0, 0.0, 5.0, 0.1, GUN);
 pub static BULLET_SPEED: Number = Number::new("global_speed_modifier", 2.0, 0.1, 20.0, 0.1, AMMO);
 
-const FLAGS: [&Flag; 19] = [
+const FLAGS: [&Flag; 24] = [
     &HOLD_TO_AIM, &AUTO_RELOAD, &GUN_HUD, &KILL_AMOUNT_ENABLE, &MUZZLE_SMOKE, &BULLET_TRACER,
     &HIT_PARTICLES, &CREATIVE_CONSUMES_AMMO, &AUTO_DOWNLOAD_DEFAULT_PACK, &ENABLE_CRAWL,
-    &DESTROY_GLASS, &DESTROY_BLOCKS, &EXPLOSION_KNOCKBACK, &IGNITE_ENTITY, &DEBUG_MODE,
-    &OVERWRITE_PACK, &DEFAULT_TABLE_LIMIT, &SERVER_SHOOT_NETWORK_CHECK,
-    &SERVER_SHOOT_COOLDOWN_CHECK,
+    &DESTROY_GLASS, &DESTROY_BLOCKS, &EXPLOSIVE_AMMO_FIRE, &EXPLOSION_KNOCKBACK,
+    &IGNITE_ENTITY, &IGNITE_BLOCK, &ENABLE_GUN_SOUND_ANGER, &ENABLE_BULLET_DAMAGE_IGNORE_LIST,
+    &IGNORE_TEAM_FRIENDLY_FIRE, &DEBUG_MODE, &OVERWRITE_PACK, &DEFAULT_TABLE_LIMIT,
+    &SERVER_SHOOT_NETWORK_CHECK, &SERVER_SHOOT_COOLDOWN_CHECK,
 ];
 const NUMBERS: [&Number; 7] = [
     &HIT_MARKER_START, &CROSSHAIR_TYPE, &KILL_AMOUNT_DURATION_SECOND, &DAMAGE_MULTIPLIER,

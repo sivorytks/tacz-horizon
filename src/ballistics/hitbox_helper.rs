@@ -2,8 +2,11 @@
 
 use std::collections::{HashMap, VecDeque};
 
-/// Default maximum latency history window saved on the server (milliseconds).
-pub const SERVER_HITBOX_LATENCY_MAX_SAVE_MS: i64 = 60_000;
+/// Default maximum latency history window saved on the server (milliseconds) (`OtherConfig.java:34`).
+pub const SERVER_HITBOX_LATENCY_MAX_SAVE_MS: i64 = 1_000;
+
+/// Default server hitbox velocity offset multiplier (`OtherConfig.java:30`).
+pub const DEFAULT_SERVER_HITBOX_OFFSET: f64 = 3.0;
 
 /// Milliseconds per server tick at 20 TPS.
 pub const SERVER_TICK_MS: i64 = 50;
@@ -173,6 +176,7 @@ pub struct HitboxSnapshot {
     pub pos: [f64; 3],
     pub bbox: Aabb,
     pub velocity: [f64; 3],
+    pub is_player: bool,
     pub is_crouching: bool,
     pub on_vehicle_or_target: bool,
 }
@@ -193,7 +197,7 @@ impl Default for HitboxHelperConfig {
         Self {
             latency_fix_enabled: true,
             max_save_ms: SERVER_HITBOX_LATENCY_MAX_SAVE_MS,
-            hitbox_offset: 0.0,
+            hitbox_offset: DEFAULT_SERVER_HITBOX_OFFSET,
         }
     }
 }
@@ -238,10 +242,13 @@ impl HitboxHelper {
         }
     }
 
-    /// Maximum number of tick snapshots retained per entity (`max(1, max_save_ms / 50)`).
+    /// Maximum number of tick snapshots retained per entity
+    /// (`HitboxHelper.java:18`: `floor(max_save_ms / 1000 * 20 + 0.5)`).
     #[inline]
     pub fn max_saved_ticks(&self) -> usize {
-        (self.config.max_save_ms.max(SERVER_TICK_MS) / SERVER_TICK_MS) as usize
+        (((self.config.max_save_ms.max(0) as f64) / 1000.0) * 20.0 + 0.5)
+            .floor()
+            .max(1.0) as usize
     }
 
     /// Appends one tick snapshot for `entity_id`, evicting the oldest entry if at capacity.
@@ -263,6 +270,7 @@ impl HitboxHelper {
         entity_id: i64,
         pos: [f64; 3],
         bbox: Aabb,
+        is_player: bool,
         is_crouching: bool,
         on_vehicle_or_target: bool,
     ) {
@@ -285,6 +293,7 @@ impl HitboxHelper {
                 pos,
                 bbox,
                 velocity,
+                is_player,
                 is_crouching,
                 on_vehicle_or_target,
             },
@@ -301,81 +310,85 @@ impl HitboxHelper {
         self.history.clear();
     }
 
-    /// Converts shooter latency in milliseconds into a tick lookback count clamped to `max_save_ms`.
+    /// Converts shooter latency in milliseconds into a tick lookback count clamped to `max_save_ms`
+    /// (`HitboxHelper.java:84`: `Mth.floor(ping_ms / 1000.0 * 20.0 + 0.5)`).
     #[inline]
     pub fn ping_ms_to_delay_ticks(&self, shooter_ping_ms: i64) -> usize {
         if shooter_ping_ms <= 0 {
             return 0;
         }
         let clamped_ms = shooter_ping_ms.clamp(0, self.config.max_save_ms.max(0));
-        ((clamped_ms as f64) / (SERVER_TICK_MS as f64)).round() as usize
+        (((clamped_ms as f64) / 1000.0) * 20.0 + 0.5).floor() as usize
     }
 
-    /// Computes the lag-compensated [`ResolvedHitbox`] for `entity_id`:
+    /// Computes the lag-compensated [`ResolvedHitbox`] matching `HitboxHelper.java:80-106`
+    /// and `EntityUtil.java:91`:
     ///
-    /// - When `latency_fix_enabled` and `shooter_ping_ms > 0`, selects the historical snapshot from
-    ///   `delay_ticks` ago in the ring buffer (falling back to the oldest recorded entry or `current`).
-    /// - Expands `+Y` by `0.0625` if the target is not crouching.
-    /// - Expands directionally along `velocity * hitbox_offset`.
-    /// - Applies `-5 * velocity` translation when `latency_fix_enabled` is `false`, plus `-2.5 * velocity`
-    ///   translation when `on_vehicle_or_target` is `true`.
+    /// - When `latency_fix_enabled`, `current.is_player`, and `shooter_ping_ms > 0`, selects the
+    ///   historical snapshot from `delay_ticks` ago in the ring buffer.
+    /// - Expands `+Y` by `0.0625` only for non-crouching players.
+    /// - Expands directionally along `1.0 * velocity`.
+    /// - For players, shifts by `hitbox_offset * velocity` (plus `hitbox_offset / 2 * velocity`
+    ///   when riding a vehicle).
+    /// - For vehicles or `ITargetEntity`, shifts by `-2.5 * velocity`.
+    /// - Always shifts by `-5.0 * velocity`.
+    /// - Keeps `entity_pos = current.pos` so headshots match `EntityUtil.java:91`
+    ///   (`hitPos.subtract(entity.position())`).
     pub fn resolve_hitbox(
         &self,
         entity_id: i64,
         current: HitboxSnapshot,
         shooter_ping_ms: i64,
     ) -> ResolvedHitbox {
-        let (base_snap, used_historical) = if self.config.latency_fix_enabled && shooter_ping_ms > 0
+        let base_snap = if self.config.latency_fix_enabled
+            && current.is_player
+            && shooter_ping_ms > 0
         {
             if let Some(ring) = self.history.get(&entity_id).filter(|r| !r.is_empty()) {
                 let delay = self.ping_ms_to_delay_ticks(shooter_ping_ms);
                 let latest_idx = ring.len() - 1;
                 let idx = latest_idx.saturating_sub(delay);
-                (ring[idx], true)
+                ring[idx]
             } else {
-                (current, false)
+                current
             }
         } else {
-            (current, false)
+            current
         };
 
         let mut bbox = base_snap.bbox;
-        let mut pos = base_snap.pos;
         let vel = base_snap.velocity;
 
-        if !base_snap.is_crouching {
+        if current.is_player && !current.is_crouching {
             bbox = bbox.expand_towards([0.0, STANDING_TOP_EXPANSION_Y, 0.0]);
         }
 
-        if self.config.hitbox_offset.abs() > 1e-12 {
-            bbox = bbox.expand_towards([
-                vel[0] * self.config.hitbox_offset,
-                vel[1] * self.config.hitbox_offset,
-                vel[2] * self.config.hitbox_offset,
-            ]);
-        }
+        // `HitboxHelper.java:91`: expand by `1.0 * vec3`.
+        bbox = bbox.expand_towards(vel);
 
-        let mut shift_factor = 0.0;
-        if !self.config.latency_fix_enabled && !used_historical {
-            shift_factor += NO_LATENCY_VELOCITY_OFFSET;
+        let mut shift_factor = NO_LATENCY_VELOCITY_OFFSET;
+        if current.is_player {
+            if current.on_vehicle_or_target {
+                shift_factor += self.config.hitbox_offset * 0.5;
+            }
+            shift_factor += self.config.hitbox_offset;
         }
-        if base_snap.on_vehicle_or_target {
+        if current.on_vehicle_or_target {
             shift_factor += VEHICLE_VELOCITY_OFFSET;
         }
 
         if shift_factor.abs() > 1e-12 {
-            let delta = [
+            bbox = bbox.offset([
                 vel[0] * shift_factor,
                 vel[1] * shift_factor,
                 vel[2] * shift_factor,
-            ];
-            bbox = bbox.offset(delta);
-            pos = [pos[0] + delta[0], pos[1] + delta[1], pos[2] + delta[2]];
+            ]);
         }
 
+        // `EntityUtil.java:91`: headshot local vector is ALWAYS relative to `entity.position()`.
         ResolvedHitbox {
             bbox,
-            entity_pos: pos,
+            entity_pos: current.pos,
         }
     }
 }
@@ -389,16 +402,18 @@ mod tests {
         let mut helper = HitboxHelper::new(HitboxHelperConfig {
             latency_fix_enabled: true,
             max_save_ms: 250, // max 5 ticks
-            hitbox_offset: 0.0,
+            hitbox_offset: 3.0,
         });
         assert_eq!(helper.max_saved_ticks(), 5);
+        assert_eq!(HitboxHelperConfig::default().max_save_ms, 1_000);
+        assert_eq!(HitboxHelperConfig::default().hitbox_offset, 3.0);
 
         // Simulate player sprinting along +X by 1.0 block/tick over ticks 0..=6 (7 snapshots -> retains x = 2..=6).
         for tick in 0..=6 {
             let x = tick as f64;
             let pos = [x, 64.0, 0.0];
             let bbox = Aabb::from_feet_and_size(pos, 0.6, 1.8);
-            helper.record_motion(101, pos, bbox, false, false);
+            helper.record_motion(101, pos, bbox, true, false, false);
         }
 
         let current_pos = [6.0, 64.0, 0.0];
@@ -406,20 +421,23 @@ mod tests {
             pos: current_pos,
             bbox: Aabb::from_feet_and_size(current_pos, 0.6, 1.8),
             velocity: [1.0, 0.0, 0.0],
+            is_player: true,
             is_crouching: false,
             on_vehicle_or_target: false,
         };
 
-        // 150 ms ping = 3 ticks back from x = 6.0 -> x = 3.0, plus standing +0.0625 top expansion.
+        // 150 ms ping = 3 ticks back from x = 6.0 -> historical x = 3.0 (min=2.7, max=3.3),
+        // expand_towards(1.0*vel) -> max=4.3, shift (3.0 - 5.0) * 1.0 = -2.0 -> [0.7, 2.3].
+        // Headshot reference `entity_pos` stays at `current.pos` (`EntityUtil.java:91`)!
         let resolved_150 = helper.resolve_hitbox(101, current, 150);
-        assert!((resolved_150.entity_pos[0] - 3.0).abs() < 1e-9);
-        assert!((resolved_150.bbox.min[0] - 2.7).abs() < 1e-9);
-        assert!((resolved_150.bbox.max[0] - 3.3).abs() < 1e-9);
+        assert!((resolved_150.entity_pos[0] - 6.0).abs() < 1e-9);
+        assert!((resolved_150.bbox.min[0] - 0.7).abs() < 1e-9);
+        assert!((resolved_150.bbox.max[0] - 2.3).abs() < 1e-9);
         assert!((resolved_150.bbox.max[1] - (64.0 + 1.8 + 0.0625)).abs() < 1e-9);
 
-        // Ping exceeding max_save_ms (900 ms) clamps to oldest retained snapshot (x = 2.0, since x = 0,1 were evicted).
+        // Ping exceeding max_save_ms (900 ms) clamps to oldest retained snapshot (x = 2.0 -> shifted [-0.3, 1.3]).
         let resolved_clamped = helper.resolve_hitbox(101, current, 900);
-        assert!((resolved_clamped.entity_pos[0] - 2.0).abs() < 1e-9);
+        assert!((resolved_clamped.bbox.min[0] - (-0.3)).abs() < 1e-9);
     }
 
     #[test]
@@ -427,7 +445,7 @@ mod tests {
         let helper = HitboxHelper::new(HitboxHelperConfig {
             latency_fix_enabled: false,
             max_save_ms: 1_000,
-            hitbox_offset: 2.0,
+            hitbox_offset: 3.0,
         });
 
         let pos = [10.0, 64.0, 0.0];
@@ -435,18 +453,30 @@ mod tests {
             pos,
             bbox: Aabb::from_feet_and_size(pos, 0.6, 1.5),
             velocity: [0.4, 0.0, 0.0],
+            is_player: false,
             is_crouching: true,
             on_vehicle_or_target: true,
         };
 
-        // Crouching -> no +0.0625 Y expansion.
-        // hitbox_offset = 2.0 -> expand_towards(+0.8 on X, max_x from 10.3 to 11.1).
-        // latency_fix = false (-5.0) + on_vehicle (-2.5) = -7.5 * 0.4 = -3.0 X shift!
+        // Non-player -> no +0.0625 Y expansion and no `hitbox_offset` shift.
+        // expand_towards(+0.4 on X, max_x from 10.3 to 10.7).
+        // vehicle (-2.5) + base (-5.0) = -7.5 * 0.4 = -3.0 X shift!
+        // `entity_pos` stays at `10.0` per `EntityUtil.java:91`.
         let resolved = helper.resolve_hitbox(55, snap, 100);
         assert!((resolved.bbox.max[1] - (64.0 + 1.5)).abs() < 1e-9);
-        assert!((resolved.entity_pos[0] - 7.0).abs() < 1e-9);
+        assert!((resolved.entity_pos[0] - 10.0).abs() < 1e-9);
         assert!((resolved.bbox.min[0] - (9.7 - 3.0)).abs() < 1e-9);
-        assert!((resolved.bbox.max[0] - (11.1 - 3.0)).abs() < 1e-9);
+        assert!((resolved.bbox.max[0] - (10.7 - 3.0)).abs() < 1e-9);
+
+        // Non-crouching non-player ALSO omits +0.0625 (`HitboxHelper.java:89`).
+        let standing_mob = HitboxSnapshot {
+            is_crouching: false,
+            on_vehicle_or_target: false,
+            velocity: [0.0; 3],
+            ..snap
+        };
+        let mob_res = helper.resolve_hitbox(56, standing_mob, 0);
+        assert!((mob_res.bbox.max[1] - (64.0 + 1.5)).abs() < 1e-9);
     }
 
     #[test]
