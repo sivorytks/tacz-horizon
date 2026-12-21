@@ -1,7 +1,11 @@
 # TaCZ Horizon (`tacz-horizon`) — Alpha
 
+**English** | [Русский](README.ru.md)
+
 > [!WARNING]
 > **Alpha Release (`v0.1.0-alpha`)** — This project is an early, work-in-progress unofficial native Rust port of **Timeless and Classics Zero (TaCZ 1.2.0)** for the **Horizon** voxel engine. Expect bugs, visual quirks, and incomplete parity with the original Java mod.
+>
+> **Maintenance Status:** Active feature development is discontinued. Reported bugs in Issues will still be fixed when possible. Licensed under `GPL-3.0-only` — community forks are welcome.
 
 ![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)
 ![Status: Alpha](https://img.shields.io/badge/status-Alpha-orange.svg)
