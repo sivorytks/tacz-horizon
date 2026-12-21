@@ -58,6 +58,42 @@ pub fn is_bullet_ignore_tag_member(block_id: &str) -> bool {
         || base.ends_with("_leaves")
 }
 
+/// Matches a block ID (with optional `[props]`) against a TaCZ config entry (`AmmoBlockConfigRead`):
+/// supports exact IDs (`minecraft:glass`), bare paths (`glass`), and common glass tags
+/// (`#c:glass_blocks`, `#c:glass_panes`, `#forge:glass`, `#forge:glass_panes`).
+pub fn matches_block_rule(block_id: &str, rule: &str) -> bool {
+    let base = strip_block_properties(block_id);
+    let path = base.strip_prefix("minecraft:").unwrap_or(base);
+    match rule {
+        "#c:glass_blocks" | "#forge:glass" => {
+            matches!(path, "glass" | "tinted_glass") || path.ends_with("_stained_glass")
+        }
+        "#c:glass_panes" | "#forge:glass_panes" => {
+            path == "glass_pane" || path.ends_with("_stained_glass_pane")
+        }
+        other => base == other || (!other.contains(':') && path == other),
+    }
+}
+
+/// Evaluates `DestroyGlassBlock.java:20-26`: hardness must be in `[0.0, threshold]` and block
+/// must match at least one configured `DestroyBlocks` rule.
+pub fn can_destroy_block_with_rules(
+    block_id: &str,
+    hardness: f32,
+    hardness_threshold: f32,
+    rules: &[&str],
+) -> bool {
+    if hardness < 0.0 || hardness > hardness_threshold {
+        return false;
+    }
+    rules.iter().any(|r| matches_block_rule(block_id, r))
+}
+
+/// Evaluates `AmmoConfig.PASS_THROUGH_BLOCKS`.
+pub fn is_pass_through_block(block_id: &str, rules: &[&str]) -> bool {
+    rules.iter().any(|r| matches_block_rule(block_id, r))
+}
+
 /// Returns `true` if `block_id` is a fragile block destroyed by bullets when `destroy_glass` is
 /// enabled (`AmmoConfig.DEFAULT_DESTROY_BLOCKS`: `#c:glass_blocks`, `#c:glass_panes`, plus fragile
 /// pots/ice with hardness <= 1.0). Unbreakable blocks are never included.
@@ -682,5 +718,14 @@ mod tests {
         assert!(!is_fragile_destructible_block("minecraft:stone"));
         assert!(!is_fragile_destructible_block("minecraft:obsidian"));
         assert!(!is_fragile_destructible_block("minecraft:bedrock"));
+        // Configurable `DestroyBlocks` / `PassThroughBlocks` + hardness threshold (`DestroyGlassBlock.java:20-26`).
+        let rules = crate::config::DEFAULT_DESTROY_BLOCKS;
+        assert!(can_destroy_block_with_rules("minecraft:glass", 0.3, 1.0, rules));
+        assert!(can_destroy_block_with_rules("minecraft:red_stained_glass_pane[north=true]", 0.3, 1.0, rules));
+        assert!(!can_destroy_block_with_rules("minecraft:glass", 1.5, 1.0, rules));
+        assert!(!can_destroy_block_with_rules("minecraft:glass", -1.0, 1.0, rules));
+        assert!(!can_destroy_block_with_rules("minecraft:ice", 0.5, 1.0, rules));
+        assert!(is_pass_through_block("minecraft:iron_bars", &["minecraft:iron_bars"]));
+        assert!(!is_pass_through_block("minecraft:stone", &["minecraft:iron_bars"]));
     }
 }

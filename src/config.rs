@@ -93,6 +93,8 @@ pub const DEFAULT_CRAWL_MAX_DOWN_ANGLE: f32 = 30.0;
 pub const DEFAULT_BULLET_HIT_BLOCK_EFFECT_SEND_DISTANCE: i32 = 128;
 pub const DEFAULT_WEIGHT_SPEED_MULTIPLIER: f32 = 0.015;
 pub const DEFAULT_AMMO_BOX_STACK_SIZE: i32 = 3;
+pub const DEFAULT_DESTROY_BLOCK_HARDNESS_THRESHOLD: f32 = 1.0;
+pub const DEFAULT_DESTROY_BLOCKS: &[&str] = &["#c:glass_blocks", "#c:glass_panes"];
 
 pub static DEFAULT_TABLE_LIMIT: Flag = Flag::new("defaultTableLimit", true, GUN);
 pub static SERVER_SHOOT_NETWORK_CHECK: Flag = Flag::new("serverShootNetworkCheck", true, GUN);

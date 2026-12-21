@@ -52,7 +52,7 @@ use anim_fsm::GunAnimationStateContext;
 use animation::parse_bedrock_animations;
 use bedrock_geo::{BakedGeoModel, bake_model, parse_bedrock_geo};
 use display_data::{ClientAssetStore, DecodedTexture};
-use dynamics::{SecondOrderDynamics, TACZ_SPRING_RATE_SCALE};
+use dynamics::SecondOrderDynamics;
 use particles::WorldMuzzleFx;
 use recoil::RecoilController;
 use shells_decals::{BulletHolePool, HandShellPool, ShellPool};
@@ -297,20 +297,20 @@ impl Default for ClientRenderState {
             anim_fsm: GunAnimationStateContext::default(),
             recoil: RecoilController::default(),
             sway: WeaponSwayController::default(),
-            ads_dynamics: SecondOrderDynamics::new(
-                camera::AIMING_DYNAMICS_PARAMS.0 * TACZ_SPRING_RATE_SCALE,
+            ads_dynamics: SecondOrderDynamics::new_tacz_discrete(
+                camera::AIMING_DYNAMICS_PARAMS.0,
                 camera::AIMING_DYNAMICS_PARAMS.1,
                 camera::AIMING_DYNAMICS_PARAMS.2,
                 0.0,
             ),
-            world_fov_dynamics: SecondOrderDynamics::new(
-                camera::CAMERA_FOV_DYNAMICS_PARAMS.0 * TACZ_SPRING_RATE_SCALE,
+            world_fov_dynamics: SecondOrderDynamics::new_tacz_discrete(
+                camera::CAMERA_FOV_DYNAMICS_PARAMS.0,
                 camera::CAMERA_FOV_DYNAMICS_PARAMS.1,
                 camera::CAMERA_FOV_DYNAMICS_PARAMS.2,
                 70.0,
             ),
-            item_model_fov_dynamics: SecondOrderDynamics::new(
-                camera::CAMERA_FOV_DYNAMICS_PARAMS.0 * TACZ_SPRING_RATE_SCALE,
+            item_model_fov_dynamics: SecondOrderDynamics::new_tacz_discrete(
+                camera::CAMERA_FOV_DYNAMICS_PARAMS.0,
                 camera::CAMERA_FOV_DYNAMICS_PARAMS.1,
                 camera::CAMERA_FOV_DYNAMICS_PARAMS.2,
                 70.0,
@@ -724,20 +724,20 @@ impl ClientRenderState {
         self.muzzle_light_until_ms = 0;
         self.recoil.reset();
         self.sway.reset();
-        self.ads_dynamics = SecondOrderDynamics::new(
-            camera::AIMING_DYNAMICS_PARAMS.0 * TACZ_SPRING_RATE_SCALE,
+        self.ads_dynamics = SecondOrderDynamics::new_tacz_discrete(
+            camera::AIMING_DYNAMICS_PARAMS.0,
             camera::AIMING_DYNAMICS_PARAMS.1,
             camera::AIMING_DYNAMICS_PARAMS.2,
             0.0,
         );
-        self.world_fov_dynamics = SecondOrderDynamics::new(
-            camera::CAMERA_FOV_DYNAMICS_PARAMS.0 * TACZ_SPRING_RATE_SCALE,
+        self.world_fov_dynamics = SecondOrderDynamics::new_tacz_discrete(
+            camera::CAMERA_FOV_DYNAMICS_PARAMS.0,
             camera::CAMERA_FOV_DYNAMICS_PARAMS.1,
             camera::CAMERA_FOV_DYNAMICS_PARAMS.2,
             self.base_world_fov_deg.max(1.0),
         );
-        self.item_model_fov_dynamics = SecondOrderDynamics::new(
-            camera::CAMERA_FOV_DYNAMICS_PARAMS.0 * TACZ_SPRING_RATE_SCALE,
+        self.item_model_fov_dynamics = SecondOrderDynamics::new_tacz_discrete(
+            camera::CAMERA_FOV_DYNAMICS_PARAMS.0,
             camera::CAMERA_FOV_DYNAMICS_PARAMS.1,
             camera::CAMERA_FOV_DYNAMICS_PARAMS.2,
             70.0,

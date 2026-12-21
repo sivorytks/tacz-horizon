@@ -186,11 +186,17 @@ pub fn refit_camera(open: bool, now_ms: i64) -> Option<RefitCamera> {
         let u = 1.0 - t.clamp(0.0, 1.0);
         1.0 - u * u * u
     };
+    // Match `RefitTransform.java:51-64`: only advance slot-to-slot transform while fully open.
+    let raw_slot_t = if s.opening >= 1.0 - 1e-4 {
+        ((now_ms - s.changed_ms).clamp(0, TRANSFORM_MS as i64) as f32 / TRANSFORM_MS).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     (s.opening > 0.0).then(|| RefitCamera {
         weight: ease_out_cubic(s.opening),
         from: s.old_slot,
         to: s.slot,
-        progress: ease_out_cubic(((now_ms - s.changed_ms) as f32 / TRANSFORM_MS).clamp(0.0, 1.0)),
+        progress: ease_out_cubic(raw_slot_t),
     })
 }
 

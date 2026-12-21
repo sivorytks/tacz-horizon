@@ -11,8 +11,8 @@ use crate::gunpack::store::GunPackStore;
 pub const ITEM: &str = "tacz:ammo_box";
 /// What the creative boxes count as, as the HUD caps it.
 const ENDLESS: u32 = 9999;
-/// TaCZ `AmmoBoxStackSize`: stacks an iron box holds; gold holds twice, diamond thrice that.
-const STACKS: u32 = 3;
+/// Default `SyncConfig.AMMO_BOX_STACK_SIZE`: stacks an iron box holds; gold holds twice, diamond thrice.
+const DEFAULT_STACKS: u32 = crate::config::DEFAULT_AMMO_BOX_STACK_SIZE as u32;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BoxData {
@@ -25,7 +25,33 @@ pub struct BoxData {
 
 impl BoxData {
     pub fn capacity(&self, stack_size: u32) -> u32 {
-        stack_size * STACKS * (u32::from(self.level) + 1)
+        self.capacity_with_stacks(stack_size, DEFAULT_STACKS)
+    }
+
+    pub fn capacity_with_stacks(&self, stack_size: u32, stacks_per_level: u32) -> u32 {
+        stack_size * stacks_per_level.max(1) * (u32::from(self.level) + 1)
+    }
+
+    /// `AmmoBoxItem.java:175-180`.
+    pub fn bar_visible(&self) -> bool {
+        !self.all_types && !self.creative && self.ammo.is_some() && self.count > 0
+    }
+
+    /// `AmmoBoxItem.java:181-191`.
+    pub fn bar_width(&self, stack_size: u32) -> i32 {
+        let cap = self.capacity(stack_size).max(1) as f64;
+        let ratio = (self.count as f64) / cap;
+        (1.0 + 12.0 * ratio).min(13.0) as i32
+    }
+
+    /// `AmmoBoxItem.java:216-219`: `Mth.hsvToRgb(1/3, 1, 1)` = pure green `0x00FF00`.
+    pub const fn bar_color() -> u32 {
+        0x00FF00
+    }
+
+    /// `AmmoBoxItem.java:212-215`: creative ammo boxes show glint foil.
+    pub fn is_foil(&self) -> bool {
+        self.all_types || self.creative
     }
 
     /// Rounds of `ammo` the box can give.
@@ -110,11 +136,15 @@ impl BoxData {
         }
         let mut name = Compound::new();
         name.insert("translate".into(), Tag::String(self.name_key().into()));
-        let patch: Compound = [
+        let mut patch: Compound = [
             ("minecraft:custom_data".into(), Tag::Compound(data)),
             ("minecraft:item_name".into(), Tag::Compound(name)),
         ]
-        .into();
+        .into_iter()
+        .collect();
+        if self.is_foil() {
+            patch.insert("minecraft:enchantment_glint_override".into(), Tag::Byte(1));
+        }
         let _ = stack.apply_components(&patch);
     }
 }
@@ -196,12 +226,21 @@ mod tests {
         let nine = id("tacz:9mm");
         let mut data = BoxData { level: 2, ammo: Some(nine.clone()), count: 50, ..BoxData::default() };
         assert_eq!(data.capacity(60), 540);
+        assert_eq!(data.capacity_with_stacks(60, 5), 900);
+        assert!(data.bar_visible());
+        assert_eq!(BoxData::bar_color(), 0x00FF00);
+        assert_eq!(data.bar_width(60), 2);
+        assert!(!data.is_foil());
         assert_eq!(data.picture(), 5);
         assert_eq!(data.supplies(&id("tacz:556x45")), 0);
         assert_eq!(data.take(&nine, 80), 50);
+        assert!(!data.bar_visible());
         assert_eq!((data.ammo.clone(), data.count, data.picture()), (None, 0, 4));
         let mut endless = BoxData { creative: true, ammo: Some(nine.clone()), count: 1, ..BoxData::default() };
+        assert!(endless.is_foil());
+        assert!(!endless.bar_visible());
         assert_eq!((endless.take(&nine, 30), endless.count, endless.picture()), (30, 1, 7));
+        assert!(BoxData { all_types: true, ..BoxData::default() }.is_foil());
         assert_eq!(BoxData { all_types: true, ..BoxData::default() }.supplies(&nine), ENDLESS);
     }
 }

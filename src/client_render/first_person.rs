@@ -919,6 +919,34 @@ pub fn render_first_person_gun(
     root_m = root_m.mul(Mat::translation(origin_t));
     raw_draw.translate(origin_t);
 
+    // Apply `constraint` bone transform correction (`FirstPersonRenderGunEvent.java:343-418`, `P2-C3`).
+    if ads > 0.001
+        && let Some(c_corr) = evaluate_constraint_transform(model, anim, ads)
+    {
+        if c_corr.pivot_rot_deg[0].abs() > 1e-4
+            || c_corr.pivot_rot_deg[1].abs() > 1e-4
+            || c_corr.pivot_rot_deg[2].abs() > 1e-4
+        {
+            let p = c_corr.animated_pivot;
+            if c_corr.pivot_rot_deg[0].abs() > 1e-4 {
+                root_m = root_m.mul(Mat::translation(p)).mul(Mat::rotation([1.0, 0.0, 0.0], c_corr.pivot_rot_deg[0])).mul(Mat::translation([-p[0], -p[1], -p[2]]));
+                raw_draw.rotate_about([1.0, 0.0, 0.0], c_corr.pivot_rot_deg[0], p);
+            }
+            if c_corr.pivot_rot_deg[1].abs() > 1e-4 {
+                root_m = root_m.mul(Mat::translation(p)).mul(Mat::rotation([0.0, 1.0, 0.0], c_corr.pivot_rot_deg[1])).mul(Mat::translation([-p[0], -p[1], -p[2]]));
+                raw_draw.rotate_about([0.0, 1.0, 0.0], c_corr.pivot_rot_deg[1], p);
+            }
+            if c_corr.pivot_rot_deg[2].abs() > 1e-4 {
+                root_m = root_m.mul(Mat::translation(p)).mul(Mat::rotation([0.0, 0.0, 1.0], c_corr.pivot_rot_deg[2])).mul(Mat::translation([-p[0], -p[1], -p[2]]));
+                raw_draw.rotate_about([0.0, 0.0, 1.0], c_corr.pivot_rot_deg[2], p);
+            }
+        }
+        if c_corr.translation_corr != [0.0, 0.0, 0.0] {
+            root_m = root_m.mul(Mat::translation(c_corr.translation_corr));
+            raw_draw.translate(c_corr.translation_corr);
+        }
+    }
+
     let (flash_sprite, flash_real) = match flash_tex {
         Some((name, scale)) => (name, Some(scale)),
         None => ("block/white_concrete", None),
@@ -1030,9 +1058,167 @@ fn draw_particles_unscaled(
     }
 }
 
+/// Result of evaluating a firearm's `constraint` bone path
+/// (`FirstPersonRenderGunEvent.java:343-418`, `FirstPersonConstraintMath.java:12-20`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConstraintTransform {
+    pub animated_pivot: [f32; 3],
+    pub translation_corr: [f32; 3],
+    pub pivot_rot_deg: [f32; 3],
+}
+
+/// Walks the `constraint` bone chain from root down to `"constraint"` and computes the
+/// ADS stabilization correction matching `FirstPersonRenderGunEvent.java:343-418`.
+pub fn evaluate_constraint_transform(
+    model: &BakedGeoModel,
+    anim: &GunAnimationStateContext,
+    weight: f32,
+) -> Option<ConstraintTransform> {
+    if weight.abs() < 1e-5 {
+        return None;
+    }
+    let c_idx = model
+        .bones
+        .iter()
+        .position(|b| b.name.eq_ignore_ascii_case("constraint"))?;
+    let mut path = Vec::new();
+    let mut cur = Some(c_idx);
+    while let Some(idx) = cur {
+        path.push(idx);
+        cur = model.bones[idx].parent_idx;
+    }
+    path.reverse();
+
+    let c_tf = anim.sample_bone_idx_with_ads_constraint(c_idx, "constraint", 0.0);
+    // `ConstraintTranslateListener.java:15-28` & `ConstraintRotateListener.java:20-34`.
+    let t_const = [
+        c_tf.position[0].abs(),
+        c_tf.position[1].abs(),
+        c_tf.position[2].abs(),
+    ];
+    let r_const = [
+        c_tf.rotation[0].abs(),
+        c_tf.rotation[1].abs(),
+        c_tf.rotation[2].abs(),
+    ];
+
+    let mut m_anim = Mat::IDENTITY;
+    let mut m_orig = Mat::IDENTITY;
+    let mut rot_anim_deg = [0.0f32; 3];
+    let mut rot_orig_deg = [0.0f32; 3];
+
+    for (pos_in_path, &idx) in path.iter().enumerate() {
+        let bone = &model.bones[idx];
+        let is_leaf = pos_in_path + 1 == path.len();
+        let pivot_blk = to_horizon_pos(bone.pivot);
+        if !is_leaf {
+            let tf = anim.sample_bone_idx_with_ads_constraint(idx, &bone.name, 0.0);
+            let t_blk = to_horizon_pos(tf.position);
+            m_anim = m_anim.mul(Mat::translation(t_blk));
+            for k in 0..3 {
+                rot_anim_deg[k] += tf.rotation[k];
+            }
+        }
+        m_anim = m_anim.mul(Mat::translation(pivot_blk));
+        m_orig = m_orig.mul(Mat::translation(pivot_blk));
+        if !is_leaf {
+            let tf = anim.sample_bone_idx_with_ads_constraint(idx, &bone.name, 0.0);
+            m_anim = m_anim
+                .mul(Mat::rotation([0.0, 0.0, 1.0], tf.rotation[2]))
+                .mul(Mat::rotation([0.0, 1.0, 0.0], -tf.rotation[1]))
+                .mul(Mat::rotation([1.0, 0.0, 0.0], -tf.rotation[0]));
+        }
+        let [bx, by, bz] = bone.bind_rotation;
+        let bind_m = Mat::rotation([0.0, 0.0, 1.0], bz)
+            .mul(Mat::rotation([0.0, 1.0, 0.0], -by))
+            .mul(Mat::rotation([1.0, 0.0, 0.0], -bx));
+        m_anim = m_anim.mul(bind_m);
+        m_orig = m_orig.mul(bind_m);
+        for k in 0..3 {
+            rot_anim_deg[k] += bone.bind_rotation[k];
+            rot_orig_deg[k] += bone.bind_rotation[k];
+        }
+    }
+
+    let animated = [m_anim.0[12], m_anim.0[13], m_anim.0[14]];
+    let origin = [m_orig.0[12], m_orig.0[13], m_orig.0[14]];
+    // `FirstPersonConstraintMath.java:18`: `(origin - animated) * (1 - constraint) * weight`.
+    let translation_corr = [
+        (origin[0] - animated[0]) * (1.0 - t_const[0]) * weight,
+        (origin[1] - animated[1]) * (1.0 - t_const[1]) * weight,
+        (origin[2] - animated[2]) * (1.0 - t_const[2]) * weight,
+    ];
+    // `FirstPersonRenderGunEvent.java:405-410`: `(rot_anim - rot_orig) * (constraint_rot - 1) * weight`.
+    let pivot_rot_deg = [
+        -(rot_anim_deg[0] - rot_orig_deg[0]) * (r_const[0] - 1.0) * weight,
+        -(rot_anim_deg[1] - rot_orig_deg[1]) * (r_const[1] - 1.0) * weight,
+        (rot_anim_deg[2] - rot_orig_deg[2]) * (r_const[2] - 1.0) * weight,
+    ];
+
+    Some(ConstraintTransform {
+        animated_pivot: animated,
+        translation_corr,
+        pivot_rot_deg,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constraint_transform_cancels_root_motion_when_unconstrained_is_zero() {
+        use crate::client_render::animation::parse_bedrock_animations;
+        use crate::client_render::bedrock_geo::BakedBone;
+        let model = BakedGeoModel {
+            bones: vec![
+                BakedBone {
+                    name: "root".into(),
+                    parent_idx: None,
+                    pivot: [0.0, 0.0, 0.0],
+                    bind_rotation: [0.0, 0.0, 0.0],
+                    faces: Vec::new(),
+                    part: None,
+                    part_aim: None,
+                    bounds: None,
+                    children: vec![1],
+                },
+                BakedBone {
+                    name: "constraint".into(),
+                    parent_idx: Some(0),
+                    pivot: [0.0, 8.0, 0.0],
+                    bind_rotation: [0.0, 0.0, 0.0],
+                    faces: Vec::new(),
+                    part: None,
+                    part_aim: None,
+                    bounds: None,
+                    children: Vec::new(),
+                },
+            ],
+            root_bones: vec![0],
+            ..BakedGeoModel::default()
+        };
+        let anims = parse_bedrock_animations(
+            r#"{
+                "format_version": "1.8.0",
+                "animations": {
+                    "static_idle": {
+                        "loop": true,
+                        "bones": {
+                            "root": { "position": [1.6, 0.0, 0.0] },
+                            "constraint": { "position": [0.0, 0.0, 0.0] }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut fsm = GunAnimationStateContext::default();
+        fsm.set_clips(anims, None);
+        let c = evaluate_constraint_transform(&model, &fsm, 1.0).unwrap();
+        // `to_horizon_pos([1.6, 0, 0]) = [-0.1, 0, 0]`, so correction is `+0.1` to cancel it out.
+        assert!((c.translation_corr[0] - 0.1).abs() < 1e-4, "corr={:?}", c.translation_corr);
+    }
 
     #[test]
     fn view_model_is_not_shrunk_so_the_view_bob_stays_in_proportion() {

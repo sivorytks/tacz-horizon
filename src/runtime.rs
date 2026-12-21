@@ -1059,8 +1059,9 @@ impl TaczRuntime {
             b.age_ticks = b.age_ticks.saturating_add(1);
             if b.age_ticks >= 2
                 && let Some(tr) = b.trail
+                && tr.count > 0
             {
-                let steps = tr.count.clamp(1, 4);
+                let steps = tr.count.min(16);
                 let opts = ParticleOptions::simple(tr.key);
                 let delta = [tr.delta[0] as f64, tr.delta[1] as f64, tr.delta[2] as f64];
                 for i in 0..steps {
@@ -1078,6 +1079,20 @@ impl TaczRuntime {
                     .fluid_state(host, a.map(|v| v.floor() as i32))
                     .is_some_and(|f| !f.is_empty() && f.fluid == wk)
             });
+            if in_water
+                && let Some(&bubble_key) = TRAIL_PARTICLES.get().and_then(|m| m.get("bubble"))
+            {
+                let opts = ParticleOptions::simple(bubble_key);
+                for i in 0..4 {
+                    let frac = (i as f64) * 0.25;
+                    let pos = [
+                        a[0] + (c[0] - a[0]) * frac,
+                        a[1] + (c[1] - a[1]) * frac,
+                        a[2] + (c[2] - a[2]) * frac,
+                    ];
+                    let _ = b.level.send_particles(host, &opts, None, pos, [0.0; 3], 0.0, 1);
+                }
+            }
             let min = [a[0].min(c[0]) - 1.0, a[1].min(c[1]) - 1.0, a[2].min(c[2]) - 1.0];
             let max = [a[0].max(c[0]) + 1.0, a[1].max(c[1]) + 1.0, a[2].max(c[2]) + 1.0];
 
@@ -1665,13 +1680,14 @@ impl DamageTargetBackend for Damage<'_, '_> {
             && let Some((_, pos)) = self.tracked_hits.iter().find(|(id, _)| *id == target_id)
         {
             let mut h = self.shared.host.borrow_mut();
+            let pitch = 0.9 + self.shared.level.with_random(&mut **h, |r| r.next_float()).unwrap_or(0.5) * 0.1;
             let _ = self.shared.level.play_sound(
                 &mut **h,
                 "tacz:target_block_hit",
                 *pos,
                 SoundSource::Blocks,
-                1.0,
-                1.0,
+                8.0,
+                pitch,
             );
             return true;
         }
@@ -2107,12 +2123,26 @@ impl NetworkPacketDispatcher for TaczRuntime {
         let next_variant = (!msg.variant_id.is_empty())
             .then(|| ResourceId::parse(&msg.variant_id).ok())
             .flatten();
-        self.with_gun(host, player, |_s, _st, _gd, _c, item, _state| {
+        let changed = self.with_gun(host, player, |_s, _st, _gd, _c, item, _state| {
+            if item.attachment_lock {
+                return (false, Vec::new());
+            }
             if let Some(slot) = item.attachments.get_mut(&kind) {
                 slot.display_id = next_variant;
+                (true, Vec::new())
+            } else {
+                (false, Vec::new())
             }
-            ((), Vec::new())
         });
+        if changed == Some(true)
+            && let Some(net) = self.payloads.get()
+        {
+            let _ = net.s2c_refresh_refit_screen.send(
+                host,
+                player,
+                &crate::network::sync_packets::ServerMessageRefreshRefitScreen,
+            );
+        }
     }
 
     fn on_c2s_set_slot_adapter(
@@ -2125,12 +2155,26 @@ impl NetworkPacketDispatcher for TaczRuntime {
             return;
         };
         let next_adapter = (!msg.adapter_id.is_empty()).then_some(msg.adapter_id);
-        self.with_gun(host, player, |_s, _st, _gd, _c, item, _state| {
+        let changed = self.with_gun(host, player, |_s, _st, _gd, _c, item, _state| {
+            if item.attachment_lock {
+                return (false, Vec::new());
+            }
             if let Some(slot) = item.attachments.get_mut(&kind) {
                 slot.adapter_id = next_adapter;
+                (true, Vec::new())
+            } else {
+                (false, Vec::new())
             }
-            ((), Vec::new())
         });
+        if changed == Some(true)
+            && let Some(net) = self.payloads.get()
+        {
+            let _ = net.s2c_refresh_refit_screen.send(
+                host,
+                player,
+                &crate::network::sync_packets::ServerMessageRefreshRefitScreen,
+            );
+        }
     }
 
     fn on_c2s_laser_color(

@@ -961,8 +961,13 @@ impl TaczMod {
             .attachments
             .get(&crate::gunpack::item_data::AttachmentType::Muzzle)
             .is_some_and(|att| {
-                let id = att.attachment_id.path().to_ascii_lowercase();
-                id.contains("silence") || id.contains("suppress")
+                store
+                    .attachments_index
+                    .get(&att.attachment_id)
+                    .and_then(|idx| store.attachments_data.get(&idx.data))
+                    .or_else(|| store.attachments_data.get(&att.attachment_id))
+                    .and_then(|d| d.silence.as_ref())
+                    .is_some_and(|s| s.use_silence_sound)
             });
         let renew_flash = gun_disp
             .as_ref()
@@ -1960,6 +1965,12 @@ impl TaczMod {
                             let mut nbt = mod_api::Compound::new();
                             nbt.insert("Color".into(), mod_api::Tag::Int(rgb as i32));
                             let _ = be.merge_data(shost, nbt);
+                        }
+                        if player.has_infinite_materials(shost) != Some(true)
+                            && let Some(living) = shost.living(player.entity())
+                            && let Some(hand_stack) = living.hand_item(shost, Hand::Main)
+                        {
+                            let _ = living.set_hand_item(shost, Hand::Main, hand_stack.shrink(1));
                         }
                         return Flow::Cancel;
                     }

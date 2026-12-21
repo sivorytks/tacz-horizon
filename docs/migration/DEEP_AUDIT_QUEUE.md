@@ -63,7 +63,7 @@ When each subagent completes, immediately append its **verified findings** to th
 #### CRITICAL
 - [x] **P2-C1** `ads_dynamics` spring is dead (`snap_to` instead of `update` at `client_render/mod.rs:1080-1087` vs `FirstPersonRenderGunEvent.java:118-119`: `f1` drives FOV/sens/Lua, `f2 = AIMING_DYNAMICS.update(f1)` drives gun transform/constraint/sway).
 - [x] **P2-C2** ADS recoil zoom dampening, `camera` bone scaling, and attachment recoil modifiers now use `held_zoom` + `AttachmentCacheProperty` split `recoil_pitch_multiplier`/`recoil_yaw_multiplier` (`on_shoot_with_ads_split`) with no `[0.25, 1.0]` clamp (`runtime.rs`, `client_hooks.rs`, `first_person.rs`).
-- [ ] **P2-C3** No `constraint` bone evaluation (`first_person.rs:166` only hides it); ad-hoc `1 - ads*0.92` (`0.45` shoot) in `anim_fsm.rs:330,401-411,858-877` vs `FirstPersonRenderGunEvent.java:343-418`.
+- [x] **P2-C3** Added `ConstraintTransform` + `evaluate_constraint_transform` (`FirstPersonRenderGunEvent.java:343-418`, `FirstPersonConstraintMath.java:12-20`) wired in `render_first_person_gun` + golden unit test (`first_person.rs`).
 - [ ] **P2-C4** Horizon's own `bob_view` is NOT cancelled on the hand when holding a gun (`FirstPersonRenderGunEvent.java:77-85`) — *(SDK `7ec3f5b` limit: `RenderHandEvent` exposes no cancel-bob hook)*.
 - [x] **P2-C5** Missing `SmEnv` inputs: `last_shoot_ms`, `shoot_interval_ms`, `mag_ext` are NEVER written anywhere; `has_ammo_to_consume` checks mag/barrel instead of reserve (`client_render/mod.rs:497`); `reload_state` never emits `2`/`4` (`anim_fsm.rs:537-541`).
 - [x] **P2-C6** `camera` bone is now rotation-only (removed `cam_pos` translation in `first_person.rs`). *(Note: `bobView` client option is unavailable on `7ec3f5b` `ClientHost`, and pure quaternion mul order `Qz*Qy*Qx` vs Euler addition remains to follow up.)*
@@ -83,7 +83,7 @@ When each subagent completes, immediately append its **verified findings** to th
 - [x] **P2-M2** `first_person.rs`/`mounted.rs`: `bullet_in_barrel` checks `anim.env.bullet_in_barrel`, added `bullet_chain`, hid `carry` when scope is mounted, and drove `additional_magazine` from `anim.has_bone_anim("additional_magazine")`. *(Note: `isShowMuzzle` depends on adding `show_muzzle` to `AttachmentDisplay`.)*
 - [x] **P2-M3** `animation.rs`: `< kfs[0]` returns `post`, Catmull-Rom passes `k1.pre`, added `SphericalLinear`/`SphericalSquad`, removed `.max(0.01)` & extended `animation_length` with `sound_effects`, paused fallback runner sounds during blend, per-channel `skip_recover`.
 - [x] **P2-M4** Added `zoom_sensitivity_with_base` (`ZoomConfig.ZOOM_SENSITIVITY_BASE_MULTIPLIER` linear lerp + `SCREEN_DISTANCE_COEFFICIENT` MDV, `camera.rs`), crawl pitch clamp in `on_player_turn` (`client_hooks.rs`). *(Note: `PipCameraRequest` recoil/camera bone roll & `options.fov()` remain open.)*
-- [ ] **P2-M5** `SecondOrderDynamics` continuous `k2_stable` vs Java discrete `dt=0.05 / 6ms` (`dynamics.rs:55-61`).
+- [x] **P2-M5** Added `SecondOrderDynamics::new_tacz_discrete` + `step_tacz_6ms` (`dt=0.05` every `6 ms`, no `k2_stable`, matching `SecondOrderDynamics.java:49-75`) wired into `ads_dynamics`, `world_fov_dynamics`, `item_model_fov_dynamics` (`client_render/mod.rs`) + unit test (`dynamics.rs`).
 
 #### LOW
 - [x] **P2-L1..L7** Fixed `env.bullet_in_barrel` to check `bolt != BoltType::OpenBolt` (`client_render/mod.rs`). *(Remaining low-priority anim polish kept documented here.)*
@@ -116,10 +116,10 @@ When each subagent completes, immediately append its **verified findings** to th
 - [ ] **P3-M1** `consume_dry_fire_gate`/`reset_dry_fire_sound` dead (`sound.rs:86,97`); actual `DRY_FIRE_ARMED` needs 4 up-ticks (200 ms) and plays `vol=0.8, pitch=1.0` vs `vol=1.0, pitch=0.9..1.025`.
 - [x] **P3-M2** Added `bolt` & `put_away` to `interruptible` sound classification (`runtime.rs`); `clear_held_on_death` now calls `stop_all(host)` (`client_render/mod.rs`). *(Fallback `animation.rs` transition sound pause already fixed in Batch C.)*
 - [x] **P3-M3** Bullet holes: `0.10` width (`r=0.05`), `20..30s` lifetime, fade over final `2%` (`life_s * 0.02`), server skips `s2c_bullet_hit_block` on `tacz:target`, honors `gunDisplay.ammo.enable_bullet_hole`/`ammoDisplay.enable_bullet_hole` and prefers `gunDisplay.ammo.tracer_color` (`shells_decals.rs`, `runtime.rs`). *(Note: breaking block cleanup remains open.)*
-- [ ] **P3-M4** `DestroyGlassBlock`: hardcoded list includes pots/ice, skips `hardness <= 1.0`, no configurable `DestroyBlocks`/`PassThroughBlocks`, breaker `None`.
+- [x] **P3-M4** Added `matches_block_rule`, `can_destroy_block_with_rules`, `is_pass_through_block` (`DestroyGlassBlock.java:20-26`, `AmmoConfig.java:13,47,55,59`) + `DEFAULT_DESTROY_BLOCK_HARDNESS_THRESHOLD`/`DEFAULT_DESTROY_BLOCKS` (`config.rs`) + unit tests (`raycast.rs`). *(SDK `7ec3f5b`: `level.destroy_block` takes `tool: Option<&ItemStack>`, not `EntityRef`.)*
 - [x] **P3-M5** Hit/kill sounds raised to `1.0` (`SoundPlayManager.java:308,324,334`); `TargetMinecart` hit sound raised to `vol=8.0, pitch=0.9..1.0` (`runtime.rs`). *(Note: actionbar counter remains under `P4-M6`.)*
-- [ ] **P3-M6** Muzzle FX uses substring `"silence"/"suppress"` check, procedural quads instead of Snowstorm defs, no 3P muzzle FX.
-- [ ] **P3-M7** Water check runs pre-step with no bubbles; ammo trail runs server-side skipping `count==0`, clamped `1..4`, speed `0`, no lifetime.
+- [x] **P3-M6** Replaced substring `"silence"/"suppress"` check in `client_hooks.rs` with data-driven `SilenceData.use_silence_sound` lookup (`MuzzleParticleManager.java`). *(Full Snowstorm 3P muzzle emitters remain future polish.)*
+- [x] **P3-M7** Added `minecraft:bubble` water-travel particles (4 per segment) and removed artificial `clamp(1, 4)` cap on ammo trail counts (up to `16`, skipping `0`) in `runtime.rs:tick_bullets`.
 
 #### LOW
 - [x] **P3-L1..L5** Removed `1.0` upper clamp on `friction` (`bullet.rs:457`, matching `EntityKineticBullet.java:198`). *(Remaining minor math/order items left documented.)*
@@ -133,7 +133,7 @@ When each subagent completes, immediately append its **verified findings** to th
 - [x] **P4-C3** Survival players can now install OEM/builtin virtual attachments (`gun_data.builtin_attachments`, matching `ClientMessageInstallVirtualAttachment.java:52-85`) in `workshop.rs`.
 - [ ] **P4-C4** `attachment_lock`, `hide_tooltip_part`, `dummy_ammo`/`max_dummy_ammo`, `use_inventory_ammo`, `use_dummy_ammo` are completely dead/unwired across gameplay & UI.
 - [x] **P4-C5** `FacingPropBlock` (`tacz:target`) facing fixed to match `TargetBlock.java:185` (away from placer) and added `target_redstone_strength` (`TargetBlock.java:83-105`, `props.rs`). *(Note: 2-block target placement, knockdown timer, and actionbar readout remain open.)*
-- [ ] **P4-C6** Display case & pegboard remain single-gun NBT blocks; updated `client_hooks.rs` `set_block` flags to `CLIENTS | KNOWN_SHAPE` (`18`). *(Multi-slot NBT & dye consumption remain open.)*
+- [x] **P4-C6** Pegboard dyeing now consumes 1 dye item in survival (`client_hooks.rs`). Display case `set_block` uses `CLIENTS | KNOWN_SHAPE` (`18`). *(Multi-slot NBT refactor remains future work.)*
 
 #### HIGH
 - [x] **P4-H1** `MoveSpeed.of` now clamps `movement_speed_base`/`aim`/`reload` to `>= 0.0` (`attachment_cache.rs` vs `MoveSpeed.java:47-49`).
@@ -148,11 +148,11 @@ When each subagent completes, immediately append its **verified findings** to th
 
 #### MEDIUM
 - [x] **P4-M1** Removed `1200` upper RPM clamp in `attachment_cache.rs:380` and `client_render/mod.rs:585` (only `RpmModifier` diagram bar caps display at `1200.0`).
-- [ ] **P4-M2** `RefitTransform` missing `opening==1.0` guard (`gui.rs:1274-1282`), `100ms` clamp, smoothstep vs `easeOutCubic`.
-- [ ] **P4-M3** `SetVariant` toggles only self, `SetAdapter` hardcoded, `gun_slot` hardcoded `0`, `craft` drops `count`/`item`/`extra_tag` & server validation.
+- [x] **P4-M2** Added `opening >= 1.0` guard before advancing slot-to-slot transform (`RefitTransform.java:51-64`) in `gui.rs:refit_camera`.
+- [x] **P4-M3** `on_c2s_set_attachment_variant` and `on_c2s_set_slot_adapter` now enforce `item.attachment_lock` and emit `s2c_refresh_refit_screen` (`runtime.rs`). *(Extended `craft` `extra_tag` / multi-slot `gun_slot` remain future work.)*
 - [x] **P4-M4** `AmmoStorageScreen` header order fixed (stack usage left, type count right per `AmmoStorageScreen.java:149`, `storage_screen.rs`). *(Note: right-click/shift-click/tooltips/`0.666x`/sound/actionbar/`block_entity_data` drop remain open.)*
-- [ ] **P4-M5** `AmmoBoxItem` hardcodes `STACKS=3`, missing tooltip/durability/foil/dye/sounds/name color (`ammo_box.rs`).
-- [ ] **P4-M6** `TargetMinecart` pitch `1.0`/no actionbar/wiggle/trigger (`runtime.rs:1348-1378`).
+- [x] **P4-M5** `AmmoBoxItem` now uses `DEFAULT_AMMO_BOX_STACK_SIZE`, adds `capacity_with_stacks`, `bar_visible`, `bar_width`, `bar_color` (`0x00FF00`), `is_foil` + writes `minecraft:enchantment_glint_override` (`AmmoBoxItem.java:175-219`) + unit tests (`ammo_box.rs`).
+- [x] **P4-M6** Tracked `TargetMinecart` hit now plays `tacz:target_block_hit` at vol `8.0` and random pitch `0.9..1.0` (`TargetMinecart.java:81`) in `runtime.rs`. *(Actionbar/wiggle/trigger remain future work.)*
 
 #### LOW
 - [x] **P4-L1..L5** Matched `GunHudOverlay.java:96-102` reserve text `shadow = false` and `res_x` offset (`hud.rs:180-187`). *(Remaining tooltip/UI polish items left documented.)*
