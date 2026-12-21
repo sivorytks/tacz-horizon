@@ -81,9 +81,9 @@ cargo +1.99.1-x86_64-pc-windows-gnu test --lib
 
 ### Credits & License
 
-- **Original Mod:** [Timeless and Classics Zero (TaCZ)](https://github.com/MCModderAnchor/TACZ) by **MCModderAnchor** (`GPL-3.0`). Not affiliated with or endorsed by the original TaCZ team.
+- **Original Mod:** [Timeless and Classics Zero (TaCZ)](https://github.com/MCModderAnchor/TACZ) by **MCModderAnchor** (code: `GPL-3.0`; artwork/assets: [CC BY-NC-ND 4.0](https://creativecommons.org/licenses/by-nc-nd/4.0/)). Not affiliated with or endorsed by the original TaCZ team.
 - **Horizon Port:** **sivorytks**, with AI assistance from **Claude (Anthropic)** and **Gemini (Google)**.
-- **License:** [GPL-3.0-only](LICENSE)
+- **Licenses:** Code under [GPL-3.0-only](LICENSE); bundled upstream TaCZ base assets under [CC BY-NC-ND 4.0](https://creativecommons.org/licenses/by-nc-nd/4.0/) (see [NOTICE](NOTICE)).
 
 ---
 
@@ -137,6 +137,6 @@ cargo +1.99.1-x86_64-pc-windows-gnu test --lib
 
 ### Авторы и лицензия
 
-- **Оригинальный мод:** [Timeless and Classics Zero (TaCZ)](https://github.com/MCModderAnchor/TACZ) от **MCModderAnchor** (`GPL-3.0`). Порт является неофициальным и не связан с командой TaCZ.
+- **Оригинальный мод:** [Timeless and Classics Zero (TaCZ)](https://github.com/MCModderAnchor/TACZ) от **MCModderAnchor** (код: `GPL-3.0`; ассеты/арт: [CC BY-NC-ND 4.0](https://creativecommons.org/licenses/by-nc-nd/4.0/)). Порт является неофициальным и не связан с командой TaCZ.
 - **Порт на Horizon:** **sivorytks** при помощи **Claude (Anthropic)** и **Gemini (Google)**.
-- **Лицензия:** [GPL-3.0-only](LICENSE)
+- **Лицензии:** исходный код — [GPL-3.0-only](LICENSE); встроенные базовые ассеты TaCZ — [CC BY-NC-ND 4.0](https://creativecommons.org/licenses/by-nc-nd/4.0/) (подробнее в [NOTICE](NOTICE)).

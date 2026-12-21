@@ -1,0 +1,32 @@
+Timeless and Classics Zero — Horizon Port (tacz-horizon)
+========================================================
+
+This project is an unofficial native Rust port of Timeless and Classics Zero (TaCZ 1.2.0)
+for the Horizon voxel engine. It is not affiliated with or endorsed by the original TaCZ team.
+
+1. Source Code License (GPL-3.0-only)
+-------------------------------------
+All Rust source code in this repository (`src/`) is licensed under the GNU General Public License
+v3.0 only (`GPL-3.0-only`, see `LICENSE`), derived from the Java source code of
+Timeless and Classics Zero (TaCZ) by MCModderAnchor:
+  - Upstream repository: https://github.com/MCModderAnchor/TACZ
+  - Upstream code license: GNU General Public License v3.0 (GPL-3.0)
+
+Horizon port contributors:
+  - sivorytks (with AI assistance from Claude / Anthropic and Gemini / Google)
+
+2. Upstream Artwork & Assets License (CC BY-NC-ND 4.0)
+------------------------------------------------------
+Bundled base mod assets under `assets/tacz/` (textures, UI sprites, crosshair reticles,
+block textures, sound effects, and default animation/display assets) and the mod icon
+are original assets from Timeless and Classics Zero (TaCZ) by MCModderAnchor / TaCZ Team.
+
+These upstream assets are licensed separately from the source code under the
+Creative Commons Attribution-NonCommercial-NoDerivatives 4.0 International License
+(CC BY-NC-ND 4.0):
+  - License text: https://creativecommons.org/licenses/by-nc-nd/4.0/
+  - Upstream repository: https://github.com/MCModderAnchor/TACZ
+
+They are redistributed unmodified and strictly for non-commercial use with attribution to
+the original authors. Any external gunpacks (such as `tacz_default_gun`) are NOT bundled
+inside `tacz.hmod` and retain their own respective licenses from their upstream authors.
