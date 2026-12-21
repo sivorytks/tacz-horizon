@@ -1343,10 +1343,10 @@ mod all_guns_tests {
     /// Every gun of the reference gunpack must bake a model, find its texture, animations and slot icon.
     #[test]
     fn every_reference_gun_bakes_a_model() {
-        let dir = Path::new(r"C:\Users\admin\AppData\Roaming\ModrinthApp\profiles\NeoForge 1.21.1\tacz");
-        if !dir.is_dir() {
+        let Some(dir) = crate::gunpack::installer::ref_tacz_dir() else {
             return;
-        }
+        };
+        let dir = dir.as_path();
         let store = GunPackStore::load_from_dir(dir, &Version::parse("1.21.1").unwrap()).unwrap();
         let mut cr = ClientRenderState::default();
         cr.assets.load_from_dir(dir);
@@ -1380,8 +1380,11 @@ mod display_parse_debug {
     use crate::gunpack::jsonc::from_jsonc_str;
     #[test]
     fn parse_displays_of_failing_guns() {
-        let base = r"C:\Users\admin\AppData\Roaming\ModrinthApp\profiles\NeoForge 1.21.1\tacz\tacz_default_gun\assets\tacz\display\guns";
-        if !std::path::Path::new(base).is_dir() { return; }
+        let Some(ref_dir) = crate::gunpack::installer::ref_tacz_dir() else {
+            return;
+        };
+        let base = ref_dir.join("tacz_default_gun/assets/tacz/display/guns");
+        if !base.is_dir() { return; }
         let mut errs = Vec::new();
         for e in std::fs::read_dir(base).unwrap().flatten() {
             let t = std::fs::read_to_string(e.path()).unwrap();
@@ -1400,8 +1403,11 @@ mod ammo_display_tests {
 
     #[test]
     fn ammo_displays_parse_with_hit_particles() {
-        let base = r"C:\Users\admin\AppData\Roaming\ModrinthApp\profiles\NeoForge 1.21.1\tacz\tacz_default_gun\assets\tacz\display\ammo";
-        if !std::path::Path::new(base).is_dir() {
+        let Some(ref_dir) = crate::gunpack::installer::ref_tacz_dir() else {
+            return;
+        };
+        let base = ref_dir.join("tacz_default_gun/assets/tacz/display/ammo");
+        if !base.is_dir() {
             return;
         }
         let mut with = 0;

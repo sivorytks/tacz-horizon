@@ -933,15 +933,16 @@ mod tests {
 
     #[test]
     fn loads_reference_tacz_default_gun_pack() {
-        let default_pack = Path::new(
-            r"C:\Users\admin\AppData\Roaming\ModrinthApp\profiles\NeoForge 1.21.1\tacz\tacz_default_gun",
-        );
+        let Some(ref_dir) = crate::gunpack::installer::ref_tacz_dir() else {
+            return;
+        };
+        let default_pack = ref_dir.join("tacz_default_gun");
         if !default_pack.is_dir() {
             return;
         }
 
         let v121 = Version::parse("1.21.1").unwrap();
-        let loaded = GunPackLoader::load_pack_dir(default_pack, &v121).unwrap();
+        let loaded = GunPackLoader::load_pack_dir(&default_pack, &v121).unwrap();
 
         assert_eq!(loaded.guns_index.len(), 70);
         assert_eq!(loaded.guns_data.len(), 70);

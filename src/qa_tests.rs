@@ -21,7 +21,6 @@ use crate::gunpack::jsonc::from_jsonc_str;
 use crate::gunpack::meta::Version;
 use crate::gunpack::store::GunPackStore;
 
-const REF_TACZ_DIR: &str = r"C:\Users\admin\AppData\Roaming\ModrinthApp\profiles\NeoForge 1.21.1\tacz";
 
 #[test]
 fn all_extracted_crosshair_and_hud_pngs_decode() {
@@ -86,10 +85,10 @@ fn closed_bolt_chamber_30_plus_1_and_reload_cancel() {
 
 #[test]
 fn qa_all_70_guns_load_bake_animate_and_shoot() {
-    let tacz_dir = Path::new(REF_TACZ_DIR);
-    if !tacz_dir.is_dir() {
+    let Some(tacz_dir) = crate::gunpack::installer::ref_tacz_dir() else {
         return;
-    }
+    };
+    let tacz_dir = tacz_dir.as_path();
     let guns_txt = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/guns.txt"))
         .expect("tools/guns.txt must exist");
     let gun_names: Vec<&str> = guns_txt

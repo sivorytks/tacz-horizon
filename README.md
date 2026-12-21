@@ -1,28 +1,92 @@
-# TaCZ Horizon (`tacz-horizon`) — 1.0.0
+# TaCZ Horizon (`tacz-horizon`) — Alpha
 
-Native Rust port of **Timeless and Classics Zero (TaCZ 1.2.0)** for the **Horizon** voxel engine (`GPL-3.0-only`).
+> [!WARNING]
+> **Alpha Release (`v0.1.0-alpha`)** — This project is an early, work-in-progress unofficial native Rust port of **Timeless and Classics Zero (TaCZ 1.2.0)** for the **Horizon** voxel engine. Expect bugs, visual quirks, and incomplete parity with the original Java mod.
 
-## Features
-- **Gunpacks at runtime:** loads unpacked folders and `.zip` archives (with overlay support and fault-tolerant JSONC parsing) from `<instance>/tacz/`. Zero external gunpacks are embedded inside `tacz.hmod`.
-- **Ballistics & World Interaction:** fast-projectile sub-segment raycasting, `bullet_ignore.json` pass-through (`iron_bars`, fences, fence gates, leaves), fragile block shattering (`destroy_glass` for glass/panes/pots/ice), two-phase `armor_ignore` damage, explosives, and `tacz:target` block with 7 hit sounds.
-- **Weapon Mechanics & Attachments:** `30+1` closed-bolt chambering, burst/auto/semi, manual bolt cycling, overheat (`heat`), `builtin_attachments`, `exclusive_attachments` stat overrides, Creative mode matching TaCZ (`creative_player_consume_ammo = true`, infinite reserve `∞`), `allow_ammo_unload`, gun smith / ammo / attachment workbenches, and ammo storage crates.
-- **Rendering & Optics:** `ModelPart`-batched Bedrock models, GPU PiP scopes (including thermal imaging with cooling bullet-hole heat spots), `text_show` ammo counters on weapon bodies, 3rd-person player gun rendering with remote UV caching, 3D positional audio (`MAX_CONCURRENT_SOUNDS = 16`), `empty.ogg`, 22 `CrosshairType` reticles, original HUD fire-mode/heat icons, `hit_marker.png`, and `KillAmountOverlay` (`☠ x 01`...).
+![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)
+![Status: Alpha](https://img.shields.io/badge/status-Alpha-orange.svg)
+![Horizon: 7ec3f5b](https://img.shields.io/badge/Horizon-nightly--2026--12--13%20(7ec3f5b)-purple.svg)
 
-## Installing the Default Gunpack (`tacz_default_gun`)
-Horizon's HTTP sandbox blocks silent downloads over `8 MiB`, and `tacz_default_gun` is ~`98 MiB`. Run the bundled 1-click installer outside the game:
-- **Double-click:** `install_default_pack.bat`
-- **PowerShell:** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\install_default_pack.ps1 [-InstanceDir "<path>"] [-Force]`
+---
 
-The script automatically locates your Horizon instance (`%APPDATA%\horizon\instances\`), searches local Modrinth / CurseForge / Downloads folders for TaCZ 1.2.0 (or downloads it via the official Modrinth API into a temporary file), atomically extracts clean `assets/tacz/custom/tacz_default_gun/` into `<instance>/tacz/tacz_default_gun/`, and removes temporary files. Base mod UI, ammo-box, ammo-storage, and default-animation assets are bundled directly inside `tacz.hmod`.
+## Screenshots
 
-In-game commands: `/tacz download_default` (status/install hint) and `/tacz reload` (hot-reload gunpacks without restarting).
+### Desert Eagle (Gold)
+| Inspect | Firing & Shell Ejection |
+| :---: | :---: |
+| ![Desert Eagle Inspect](docs/screenshots/deagle_inspect.jpg) | ![Desert Eagle Fire](docs/screenshots/deagle_fire.jpg) |
 
-## Development & Build
-- **Unit tests (including 70-gun QA suite):**
-  ```powershell
-  $env:RUSTUP_TOOLCHAIN=""; cargo +1.99.1-x86_64-pc-windows-gnu test --lib
-  ```
-- **Quiet build & `.hmod` packaging (`mod-port/tacz.hmod`, `<= 64 MiB`, `0` gunpacks):**
-  ```powershell
-  powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File tools\build_quiet.ps1
-  ```
+### AWM
+| Magazine Reload | Inspect & Optics |
+| :---: | :---: |
+| ![AWM Reload](docs/screenshots/awm_reload.jpg) | ![AWM Inspect](docs/screenshots/awm_inspect.jpg) |
+
+### AKM
+| Inspect | Magazine View |
+| :---: | :---: |
+| ![AKM Inspect](docs/screenshots/akm_inspect.jpg) | ![AKM Reload](docs/screenshots/akm_reload.jpg) |
+
+---
+
+## Installation (Single `.hmod` File)
+
+Only **one file (`tacz.hmod`)** is needed:
+
+1. Download **`tacz.hmod`** from the [Releases](../../releases) page.
+2. Add `tacz.hmod` to your Horizon instance (**Horizon Nightly `2026-12-13` / `7ec3f5b`**).
+3. Click **Build and play** in Horizon Launcher.
+4. **Automatic default gunpack setup:** On first launch, `tacz.hmod` automatically installs the official **`tacz_default_gun`** gunpack into `<instance>/tacz/tacz_default_gun/` (reusing a local TaCZ 1.2.0 `.jar` if found in Modrinth/CurseForge/Downloads, or downloading it from the official Modrinth API). No external scripts or manual extraction are required.
+5. **Custom gunpacks:** Drop any compatible TaCZ gunpack folder or `.zip` into `<instance>/tacz/` and run `/tacz reload` (and `F3+T` for icons).
+
+> [!NOTE]
+> If you launch offline for the first time before `tacz_default_gun` is installed, you can trigger the built-in installer later with `/tacz download_default` once you have an internet connection.
+
+---
+
+## Features (Alpha)
+
+- **Runtime Gunpack Loader:** Loads unpacked gunpack folders and `.zip` archives (with overlay priority and fault-tolerant JSONC parsing) from `<instance>/tacz/`. Zero external gunpacks are bundled inside `tacz.hmod`.
+- **Weapon Mechanics:** Closed-bolt `30+1` chambering, semi/burst/full-auto fire modes, manual bolt cycling, weapon overheating, `builtin_attachments` & `exclusive_attachments` stat overrides, Creative mode (`creative_player_consume_ammo`, infinite reserve `∞`), ammo unloading, gun/ammo/attachment workbenches, and ammo storage crates.
+- **Ballistics & World Interaction:** Sub-segment projectile raycasting, pass-through materials (`iron_bars`, fences, leaves), fragile block shattering (glass, panes, pots, ice), two-phase `armor_ignore` damage, explosives, and `tacz:target` blocks with hit sounds.
+- **Rendering, Optics & Audio:** Bedrock model batching, GPU Picture-in-Picture (PiP) scopes (including night-vision and thermal imaging modes), weapon-body `text_show` ammo counters, 3rd-person weapon rendering, 3D positional audio, 22 crosshair reticles, HUD fire-mode/heat indicators, hit markers, and kill counter overlay.
+
+---
+
+## Controls & Commands
+
+| Input / Command | Action |
+| :--- | :--- |
+| `LMB` / `RMB` | Shoot / Aim Down Sights (ADS) |
+| `R` | Reload |
+| `B` | Switch fire mode |
+| `H` | Inspect weapon |
+| `Z` | Open attachment refit screen |
+| `V` | Melee |
+| `/tacz download_default` | Manually trigger built-in default gunpack installer |
+| `/tacz reload` | Hot-reload gunpacks from `<instance>/tacz/` |
+| `/tacz list_pack` | List loaded gunpacks and item counts |
+
+---
+
+## Known Alpha Limitations
+
+- **Pinned Horizon version:** Currently targets **Horizon Nightly `2026-12-13` (`7ec3f5b`)**. Newer Horizon builds (`2026-12-20`+) will be supported once upstream Horizon's release pin for `horizon-mixins` is updated.
+- **Work-in-progress parity:** Some animations, camera transitions, optics edge cases, and secondary UI/world details are still being refined toward 1:1 parity with TaCZ 1.2.0.
+
+---
+
+## Development & Building from Source
+
+```powershell
+# Run unit tests
+$env:RUSTUP_TOOLCHAIN = ""
+cargo +1.99.1-x86_64-pc-windows-gnu test --lib
+```
+
+---
+
+## Credits & License
+
+- **Original Mod:** [Timeless and Classics Zero (TaCZ)](https://github.com/MCModderAnchor/TACZ) by **MCModderAnchor** (`GPL-3.0`). Not affiliated with or endorsed by the original TaCZ team.
+- **Horizon Port:** **sivorytks**, with AI assistance from **Claude (Anthropic)** and **Gemini (Google)**.
+- **License:** [GPL-3.0-only](LICENSE)

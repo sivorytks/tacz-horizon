@@ -182,11 +182,28 @@ pub(crate) fn handle_mod_command(
         "download_default" => {
             let store = runtime.store.load_full();
             if store.guns_index.is_empty() {
-                format!(
-                    "[TaCZ] Ганпаки не найдены в '{}'. Тихая HTTP-загрузка ограничена песочницей Horizon (лимит 8 MiB, tacz_default_gun ~98 MiB). Запустите install_default_pack.bat (или tools/install_default_pack.ps1), либо поместите tacz_default_gun.zip вручную в '{}'. После установки выполните /tacz reload.",
-                    tacz_dir.display(),
-                    tacz_dir.display(),
-                )
+                let dir_clone = tacz_dir.clone();
+                let started = crate::gunpack::installer::spawn_background_install(dir_clone, move |res| {
+                    match res {
+                        Ok(crate::gunpack::installer::InstallOutcome::AlreadyPresent) => {
+                            log::info!("[tacz] Default gunpack already present.");
+                        }
+                        Ok(crate::gunpack::installer::InstallOutcome::Installed { files, source_label }) => {
+                            log::info!("[tacz] Installed tacz_default_gun ({files} files) from {source_label}.");
+                        }
+                        Err(err) => {
+                            log::warn!("[tacz] /tacz download_default failed: {err}");
+                        }
+                    }
+                });
+                if started {
+                    format!(
+                        "[TaCZ] Запущена автоматическая установка tacz_default_gun в '{}'. Ганпак подгрузится автоматически через несколько секунд (для принудительного обновления: /tacz reload и F3+T).",
+                        tacz_dir.display(),
+                    )
+                } else {
+                    "[TaCZ] Установка стандартного ганпака уже выполняется в фоне...".to_owned()
+                }
             } else {
                 format!(
                     "[TaCZ] Загружено стволов: {} из '{}'.",

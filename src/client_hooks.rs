@@ -90,7 +90,7 @@ impl TaczMod {
         };
         if show_hint {
             let msg = format!(
-                "[TaCZ] Папка ганпаков '{}' пуста. Запустите install_default_pack.bat (tools/install_default_pack.ps1) для установки tacz_default_gun в 1 клик или положите .zip туда. Команда: /tacz download_default",
+                "[TaCZ] Папка ганпаков '{}' пуста. Выполните `/tacz download_default` для автоматической загрузки стандартного ганпака TaCZ или поместите свой .zip в эту папку.",
                 tacz_dir.display()
             );
             let _ = host.chat_line(Text::literal(msg));

@@ -1,6 +1,7 @@
 //! Gunpack loading, JSONC parsing, manifest/overlay resolution, and data schemas.
 
 pub mod gun_data;
+pub mod installer;
 pub mod item_data;
 pub mod lang;
 pub mod jsonc;

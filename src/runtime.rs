@@ -233,6 +233,7 @@ impl TaczRuntime {
         if let Some(instance) = dir.parent() {
             crate::config::load_server_file(instance);
         }
+        crate::gunpack::installer::ensure_default_pack_if_missing(&dir);
         let _ = self.reload_gunpacks(&dir);
     }
 

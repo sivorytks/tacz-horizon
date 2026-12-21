@@ -821,11 +821,12 @@ impl WorldMuzzleFx {
 mod tests {
     use super::*;
 
-    const REF: &str = r"C:\Users\admin\AppData\Roaming\ModrinthApp\profiles\NeoForge 1.21.1\tacz\tacz_default_gun\assets\tacz\particle_definitions";
-
     #[test]
     fn reference_muzzle_effects_parse_and_emit() {
-        let dir = std::path::Path::new(REF);
+        let Some(ref_dir) = crate::gunpack::installer::ref_tacz_dir() else {
+            return;
+        };
+        let dir = ref_dir.join("tacz_default_gun/assets/tacz/particle_definitions");
         if !dir.is_dir() {
             return;
         }

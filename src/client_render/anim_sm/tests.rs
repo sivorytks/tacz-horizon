@@ -5,7 +5,6 @@ use crate::gunpack::meta::Version;
 use crate::gunpack::store::GunPackStore;
 use std::path::Path;
 
-const REF: &str = r"C:\Users\admin\AppData\Roaming\ModrinthApp\profiles\NeoForge 1.21.1\tacz";
 
 fn load_scripts(dir: &Path) -> BTreeMap<ResourceId, String> {
     let mut out = BTreeMap::new();
@@ -54,10 +53,10 @@ fn clip_lengths(assets: &mut ClientAssetStore, anim: Option<&ResourceId>, kind: 
 /// Every reference gun's own state machine script must load and run on the Lua host.
 #[test]
 fn every_reference_gun_state_machine_runs() {
-    let dir = Path::new(REF);
-    if !dir.is_dir() {
+    let Some(dir) = crate::gunpack::installer::ref_tacz_dir() else {
         return;
-    }
+    };
+    let dir = dir.as_path();
     let store = GunPackStore::load_from_dir(dir, &Version::parse("1.21.1").unwrap()).unwrap();
     let mut assets = ClientAssetStore::default();
     assets.load_from_dir(dir);
@@ -121,10 +120,10 @@ fn every_reference_gun_state_machine_runs() {
 
 #[test]
 fn debug_one_gun() {
-    let dir = Path::new(REF);
-    if !dir.is_dir() {
+    let Some(dir) = crate::gunpack::installer::ref_tacz_dir() else {
         return;
-    }
+    };
+    let dir = dir.as_path();
     let Ok(which) = std::env::var("SM_GUN") else { return };
     let store = GunPackStore::load_from_dir(dir, &Version::parse("1.21.1").unwrap()).unwrap();
     let mut assets = ClientAssetStore::default();
@@ -150,10 +149,10 @@ fn debug_one_gun() {
 #[test]
 fn inspect_interruptions_and_edge_cases() {
     use crate::client_render::anim_fsm::{GunAnimState, GunAnimationStateContext};
-    let dir = Path::new(REF);
-    if !dir.is_dir() {
+    let Some(dir) = crate::gunpack::installer::ref_tacz_dir() else {
         return;
-    }
+    };
+    let dir = dir.as_path();
     let store = GunPackStore::load_from_dir(dir, &Version::parse("1.21.1").unwrap()).unwrap();
     let mut assets = ClientAssetStore::default();
     assets.load_from_dir(dir);

@@ -498,6 +498,7 @@ impl Hooks for TaczMod {
         let Some(path) = instance_dir_to_path(inst_dir) else {
             return;
         };
+        crate::gunpack::installer::ensure_default_pack_if_missing(&path.join("tacz"));
         event
             .output
             .extend(crate::client_render::slot_icon::collect_atlas_slot_outputs(&path));
