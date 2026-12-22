@@ -4,7 +4,7 @@
 
 ![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)
 ![Status: Alpha](https://img.shields.io/badge/status-Alpha-orange.svg)
-![Horizon: 7ec3f5b](https://img.shields.io/badge/Horizon-nightly--2026--12--13%20(7ec3f5b)-purple.svg)
+![Horizon: c666da0](https://img.shields.io/badge/Horizon-nightly--2026--12--20%20(c666da0)-purple.svg)
 
 ---
 
@@ -37,7 +37,7 @@
 Only **one file (`tacz.hmod`)** is needed:
 
 1. Download **`tacz.hmod`** from the [Releases](../../releases) page.
-2. Add `tacz.hmod` to your Horizon instance (**Horizon Nightly `2026-12-13` / `7ec3f5b`**).
+2. Add `tacz.hmod` to your Horizon instance (**Horizon Nightly `2026-12-20` / `c666da0`**).
 3. Click **Build and play** in Horizon Launcher.
 4. **Automatic default gunpack setup:** On first launch, `tacz.hmod` automatically installs the official **`tacz_default_gun`** gunpack into `<instance>/tacz/tacz_default_gun/` (reusing a local TaCZ 1.2.0 `.jar` if found in Modrinth/CurseForge/Downloads, or downloading it from the official Modrinth API). No external scripts or manual extraction are required.
 5. **Custom gunpacks:** Drop any compatible TaCZ gunpack folder or `.zip` into `<instance>/tacz/` and run `/tacz reload` (and `F3+T` for icons).
@@ -68,7 +68,7 @@ Only **one file (`tacz.hmod`)** is needed:
 
 ### Known Alpha Limitations
 
-- **Pinned Horizon version:** Currently targets **Horizon Nightly `2026-12-13` (`7ec3f5b`)**. Newer Horizon builds (`2026-12-20`+) will be supported once upstream Horizon's release pin for `horizon-mixins` is updated.
+- **Pinned Horizon version:** Currently targets **Horizon Nightly `2026-12-20` (`c666da0`)** (requires Horizon Launcher `0.2.112`+).
 - **Work-in-progress parity:** Some animations, camera transitions, optics edge cases, and secondary UI/world details are still being refined toward 1:1 parity with TaCZ 1.2.0.
 
 ### Development & Building from Source
@@ -101,7 +101,7 @@ cargo +1.99.1-x86_64-pc-windows-gnu test --lib
 Нужен всего **один файл (`tacz.hmod`)**:
 
 1. Скачайте **`tacz.hmod`** со страницы [Releases](../../releases).
-2. Добавьте `tacz.hmod` в ваш инстанс Horizon (**Horizon Nightly `2026-12-13` / `7ec3f5b`**).
+2. Добавьте `tacz.hmod` в ваш инстанс Horizon (**Horizon Nightly `2026-12-20` / `c666da0`**).
 3. Нажмите **Build and play** в Horizon Launcher.
 4. **Автоматическая установка стандартного ганпака:** при первом запуске `tacz.hmod` сам установит официальный ганпак **`tacz_default_gun`** в `<инстанс>/tacz/tacz_default_gun/` (возьмёт локальный `.jar` TaCZ 1.2.0 из Modrinth/CurseForge/Downloads, если он уже есть на ПК, или скачает его через официальный Modrinth API). Внешние скрипты и ручная распаковка не требуются.
 5. **Сторонние ганпаки:** положите совместимую папку или `.zip`-архив ганпака TaCZ в `<инстанс>/tacz/` и выполните `/tacz reload` (и `F3+T` для обновления иконок).
@@ -132,7 +132,7 @@ cargo +1.99.1-x86_64-pc-windows-gnu test --lib
 
 ### Известные ограничения Alpha
 
-- **Версия Horizon:** сборка привязана к **Horizon Nightly `2026-12-13` (`7ec3f5b`)**. Более свежие сборки (`2026-12-20`+) пока не поддерживаются из-за пина `horizon-mixins` на стороне Horizon.
+- **Версия Horizon:** сборка привязана к **Horizon Nightly `2026-12-20` (`c666da0`)** (требуется Horizon Launcher `0.2.112`+).
 - **Неполный паритет:** часть анимаций, переходов камеры, оптики, UI и второстепенных механик отличается от оригинального Java TaCZ 1.2.0.
 
 ### Авторы и лицензия

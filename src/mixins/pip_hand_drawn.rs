@@ -228,15 +228,28 @@ fn pip_hand_drawn(hand: &mut HandDrawn<'_>) {
             };
 
             // Determine linear<->sRGB transfer mode if view and hand formats differ.
+            let fmt_is_srgb = |f: wgpu::TextureFormat| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Rgba8UnormSrgb
+                        | wgpu::TextureFormat::Bgra8UnormSrgb
+                        | wgpu::TextureFormat::Bc1RgbaUnormSrgb
+                        | wgpu::TextureFormat::Bc2RgbaUnormSrgb
+                        | wgpu::TextureFormat::Bc3RgbaUnormSrgb
+                        | wgpu::TextureFormat::Bc7RgbaUnormSrgb
+                )
+            };
+            let view_is_srgb = fmt_is_srgb(*view_format);
+            let hand_is_srgb = fmt_is_srgb(hand.color_format);
             let view_linear_hdr = matches!(
                 view_format,
                 wgpu::TextureFormat::Rgba16Float
                     | wgpu::TextureFormat::Rgba32Float
                     | wgpu::TextureFormat::Rg11b10Ufloat
-            ) || (!view_format.is_srgb() && hand.color_format.is_srgb());
-            let tone_mode = if view_linear_hdr && !hand.color_format.is_srgb() {
+            ) || (!view_is_srgb && hand_is_srgb);
+            let tone_mode = if view_linear_hdr && !hand_is_srgb {
                 1.0
-            } else if view_format.is_srgb() && !hand.color_format.is_srgb() {
+            } else if view_is_srgb && !hand_is_srgb {
                 2.0
             } else {
                 0.0
@@ -282,7 +295,7 @@ fn pip_hand_drawn(hand: &mut HandDrawn<'_>) {
             if let ::core::option::Option::Some(ret) = &payload.draw.reticle {
                 if ret.tex_w > 0 && ret.tex_h > 0 && !ret.quads.is_empty() {
                     if gpu.cached_ret_id != ret.tex_id || gpu.reticle_bg.is_none() {
-                        let tex_format = if hand.color_format.is_srgb() {
+                        let tex_format = if hand_is_srgb {
                             wgpu::TextureFormat::Rgba8UnormSrgb
                         } else {
                             wgpu::TextureFormat::Rgba8Unorm
@@ -302,6 +315,7 @@ fn pip_hand_drawn(hand: &mut HandDrawn<'_>) {
                             usage: wgpu::TextureUsages::TEXTURE_BINDING
                                 | wgpu::TextureUsages::COPY_DST,
                             view_formats: &[],
+                            texture_binding_view_dimension: ::core::option::Option::None,
                         });
                         hand.queue.write_texture(
                             tex.as_image_copy(),
