@@ -124,11 +124,10 @@ fn load(host: &mut dyn ClientHost, cr: &mut ClientRenderState, name: &str) -> Op
         })
         .collect();
     let tex = cr.assets.get_texture(&ResourceId::parse(&format!("tacz:block/uv/{name}")).ok()?)?;
-    let sprite = format!("tacz:bench/{name}");
+    let sprite = super::world_atlas::sprite(&format!("bench/{name}"));
     let textures = [(tex.rgba.clone(), tex.width as usize, tex.height as usize)];
     let picture = icon(&quads, &textures, 35.0);
-    (upload(host, &sprite, tex.width, tex.height, &tex.rgba)
-        && upload(host, &format!("{sprite}_icon"), ICON as u32, ICON as u32, &picture))
+    upload(host, &format!("tacz:bench/{name}_icon"), ICON as u32, ICON as u32, &picture)
     .then_some(Bench { sprites: vec![sprite], quads })
 }
 
@@ -249,10 +248,7 @@ fn load_elements(host: &mut dyn ClientHost, cr: &mut ClientRenderState, rel: &st
         while tex.width > 256 || tex.height > 256 {
             tex = super::downscale_rgba_2x(&tex);
         }
-        let sprite = format!("tacz:box/{}", name.trim_start_matches("tacz:"));
-        if !upload(host, &sprite, tex.width, tex.height, &tex.rgba) {
-            return None;
-        }
+        let sprite = super::world_atlas::sprite(&format!("box/{}", name.trim_start_matches("tacz:")));
         textures.push((tex.rgba.clone(), tex.width as usize, tex.height as usize));
         sprites.push(sprite);
     }

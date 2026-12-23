@@ -1,0 +1,21 @@
+{
+  "sources": [
+    { "type": "tacz:gunpack_world" },
+    { "type": "minecraft:single", "resource": "tacz:block/target", "sprite": "tacz:prop/target" },
+    { "type": "minecraft:single", "resource": "tacz:block/statue", "sprite": "tacz:prop/statue" },
+    { "type": "minecraft:single", "resource": "tacz:block/pegboard", "sprite": "tacz:prop/pegboard" },
+    { "type": "minecraft:single", "resource": "tacz:block/pegboard_grayscale", "sprite": "tacz:prop/pegboard_gray" },
+    { "type": "minecraft:single", "resource": "tacz:block/glow_pegboard", "sprite": "tacz:prop/glow_pegboard" },
+    { "type": "minecraft:single", "resource": "tacz:block/glow_pegboard_grayscale", "sprite": "tacz:prop/glow_pegboard_gray" },
+    { "type": "minecraft:single", "resource": "tacz:block/display_case_all", "sprite": "tacz:prop/display_case" },
+    { "type": "minecraft:single", "resource": "tacz:item/ammo_box", "sprite": "tacz:box/item/ammo_box" },
+    { "type": "minecraft:single", "resource": "tacz:item/ammo_box/creative_unitary_ring", "sprite": "tacz:box/item/ammo_box/creative_unitary_ring" },
+    { "type": "minecraft:single", "resource": "tacz:item/ammo_box/creative_universal_ring", "sprite": "tacz:box/item/ammo_box/creative_universal_ring" },
+    { "type": "minecraft:single", "resource": "tacz:item/ammo_box/upgrade_ring_diamond", "sprite": "tacz:box/item/ammo_box/upgrade_ring_diamond" },
+    { "type": "minecraft:single", "resource": "tacz:item/ammo_box/upgrade_ring_gold", "sprite": "tacz:box/item/ammo_box/upgrade_ring_gold" },
+    { "type": "minecraft:single", "resource": "tacz:item/ammo_box/upgrade_ring_iron", "sprite": "tacz:box/item/ammo_box/upgrade_ring_iron" },
+    { "type": "minecraft:single", "resource": "tacz:block/ammo_storage", "sprite": "tacz:box/block/ammo_storage" },
+    { "type": "minecraft:single", "resource": "tacz:block/ammo_storage_diamond", "sprite": "tacz:box/block/ammo_storage_diamond" },
+    { "type": "minecraft:single", "resource": "tacz:block/ammo_storage_gold", "sprite": "tacz:box/block/ammo_storage_gold" }
+  ]
+}

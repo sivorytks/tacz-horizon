@@ -471,30 +471,20 @@ impl TaczMod {
                     let slot_specs = [
                         (0u8, "tacz:hud_active", disp.hud.clone()),
                         (1u8, "tacz:hud_empty_active", disp.hud_empty.clone()),
-                        (
-                            2u8,
-                            "tacz:fx/muzzle_flash_active",
-                            disp.muzzle_flash.as_ref().and_then(|m| m.texture.clone()),
-                        ),
                     ];
                     for (kind, slot_sprite, tex_opt) in slot_specs {
                         let Some(tex_res) = tex_opt else {
                             match kind {
                                 0 => cr.active_hud_slot_source = None,
-                                1 => cr.active_hud_empty_slot_source = None,
-                                _ => cr.active_flash_slot_source = None,
+                                _ => cr.active_hud_empty_slot_source = None,
                             }
                             continue;
                         };
                         let (already_loaded, slot_ready) = match kind {
                             0 => (cr.active_hud_slot_source.as_ref() == Some(&tex_res), cr.active_hud_slot_ready),
-                            1 => (
+                            _ => (
                                 cr.active_hud_empty_slot_source.as_ref() == Some(&tex_res),
                                 cr.active_hud_empty_slot_ready,
-                            ),
-                            _ => (
-                                cr.active_flash_slot_source.as_ref() == Some(&tex_res),
-                                cr.active_flash_slot_ready,
                             ),
                         };
                         if already_loaded {
@@ -508,7 +498,7 @@ impl TaczMod {
                         }
                         let Some(mut tex) = cr.assets.get_texture(&tex_res).cloned() else {
                             log::warn!(
-                                "[tacz] hud/flash texture '{}' not found or failed to decode for '{}'",
+                                "[tacz] hud texture '{}' not found or failed to decode for '{}'",
                                 tex_res,
                                 item.gun_id
                             );
@@ -542,14 +532,9 @@ impl TaczMod {
                                         cr.active_hud_slot_source = Some(tex_res);
                                         cr.active_hud_slot_ready = true;
                                     }
-                                    1 => {
+                                    _ => {
                                         cr.active_hud_empty_slot_source = Some(tex_res);
                                         cr.active_hud_empty_slot_ready = true;
-                                    }
-                                    _ => {
-                                        cr.active_flash_slot_source = Some(tex_res);
-                                        cr.active_flash_slot_ready = true;
-                                        cr.cached_flash_tex = None;
                                     }
                                 }
                             }
@@ -729,7 +714,6 @@ impl TaczMod {
                     cr.anim_fsm.env.real_now_ms = now_millis() as f64;
                 }
             }
-            cr.ensure_remote_gun_uv_textures(host, &store, Some(player.entity().id()));
             cr.tick(Some(host), &store, now_millis());
             let _shoot_interval_adj = std::mem::take(&mut cr.anim_fsm.shoot_interval_adjust_ms);
             // Apply real aim-moving camera recoil (1:1 with TaCZ `CameraSetupEvent.applyCameraRecoil`)
@@ -996,9 +980,9 @@ impl TaczMod {
                 .and_then(|d| d.muzzle_flash.as_ref())
                 .and_then(|m| {
                     let wanted = m.texture.as_ref()?;
-                    (cr.active_flash_slot_source.as_ref() == Some(wanted)
-                        && cr.active_flash_slot_ready)
-                        .then(|| ("tacz:fx/muzzle_flash_active".to_owned(), m.scale))
+                    let sprite = crate::client_render::world_atlas::flash_skin(wanted);
+                    crate::client_render::world_atlas::stitched(host, &sprite)
+                        .then_some((sprite, m.scale))
                 });
             cr.cached_flash_tex = Some((item.gun_id.clone(), uploaded_len, computed));
         }
@@ -1466,12 +1450,10 @@ impl TaczMod {
         let gun_sprite = if event.who.local {
             cr.active_gun_uv_sprite.clone()
         } else {
-            let spr = cr.resolve_remote_gun_sprite(&store, &item.gun_id);
-            if spr.is_none() {
-                // Wait one tick for `ensure_remote_gun_uv_textures` instead of flashing white.
+            let Some(skin) = cr.resolve_remote_gun_sprite(&store, &item.gun_id) else {
                 return;
-            }
-            spr
+            };
+            Some(skin)
         };
         let Some(baked) = cr.get_or_bake_gun_model(&store, &item.gun_id).cloned() else {
             return;

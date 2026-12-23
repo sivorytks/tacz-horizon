@@ -19,7 +19,7 @@ use serde::Deserialize;
 const PACK_PREFIX: &str = "assets/tacz/custom/tacz_default_gun/";
 const PACK_MARKER: &str = "assets/tacz/custom/tacz_default_gun/gunpack.meta.json";
 const MODRINTH_API_URL: &str = "https://api.modrinth.com/v2/project/SzzJttH8/version?loaders=%5B%22neoforge%22%5D&game_versions=%5B%221.21.1%22%5D";
-const USER_AGENT: &str = "tacz-horizon/0.1.0 (https://github.com/sivorytks/tacz-horizon)";
+const USER_AGENT: &str = "tacz-horizon/0.1.1 (https://github.com/sivorytks/tacz-horizon)";
 
 static STARTUP_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 static INSTALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);

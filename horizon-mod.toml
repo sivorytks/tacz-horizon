@@ -1,6 +1,6 @@
 id = "tacz"
 name = "Timeless and Classics Zero (Horizon Port)"
-version = "0.1.0"
+version = "0.1.1"
 description = "Unofficial native Horizon port of Timeless and Classics Zero (TaCZ 1.2.0)."
 authors = ["sivorytks", "Claude", "Gemini"]
 license = "GPL-3.0-only AND CC-BY-NC-ND-4.0"

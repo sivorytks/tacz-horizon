@@ -11,7 +11,7 @@
 ## English
 
 > [!WARNING]
-> **Alpha Release (`v0.1.0-alpha`)** — This project is an early, work-in-progress unofficial native Rust port of **Timeless and Classics Zero (TaCZ 1.2.0)** for the **Horizon** voxel engine. Expect bugs, visual quirks, and incomplete parity with the original Java mod.
+> **Alpha Release (`v0.1.1-alpha`)** — This project is an early, work-in-progress unofficial native Rust port of **Timeless and Classics Zero (TaCZ 1.2.0)** for the **Horizon** voxel engine. Expect bugs, visual quirks, and incomplete parity with the original Java mod.
 >
 > **Maintenance Status:** Active feature development is discontinued. Reported bugs in Issues will still be fixed when possible. Licensed under `GPL-3.0-only` — community forks are welcome.
 
@@ -40,7 +40,7 @@ Only **one file (`tacz.hmod`)** is needed:
 2. Add `tacz.hmod` to your Horizon instance (**Horizon Nightly `2026-12-20` / `c666da0`**).
 3. Click **Build and play** in Horizon Launcher.
 4. **Automatic default gunpack setup:** On first launch, `tacz.hmod` automatically installs the official **`tacz_default_gun`** gunpack into `<instance>/tacz/tacz_default_gun/` (reusing a local TaCZ 1.2.0 `.jar` if found in Modrinth/CurseForge/Downloads, or downloading it from the official Modrinth API). No external scripts or manual extraction are required.
-5. **Custom gunpacks:** Drop any compatible TaCZ gunpack folder or `.zip` into `<instance>/tacz/` and run `/tacz reload` (and `F3+T` for icons).
+5. **Custom gunpacks:** Drop any compatible TaCZ gunpack folder or `.zip` into `<instance>/tacz/` and run `/tacz reload`, then press `F3+T` so the new textures and icons get into the game atlas.
 
 > [!NOTE]
 > If you launch offline for the first time before `tacz_default_gun` is installed, you can trigger the built-in installer later with `/tacz download_default` once you have an internet connection.
@@ -92,7 +92,7 @@ cargo +1.99.1-x86_64-pc-windows-gnu test --lib
 [Наверх / English](#english)
 
 > [!WARNING]
-> **Alpha-релиз (`v0.1.0-alpha`)** — это ранний неофициальный нативный Rust-порт **Timeless and Classics Zero (TaCZ 1.2.0)** для воксельного движка **Horizon**. В текущей версии много багов, визуальных шероховатостей и неполное соответствие оригинальному Java-моду.
+> **Alpha-релиз (`v0.1.1-alpha`)** — это ранний неофициальный нативный Rust-порт **Timeless and Classics Zero (TaCZ 1.2.0)** для воксельного движка **Horizon**. В текущей версии много багов, визуальных шероховатостей и неполное соответствие оригинальному Java-моду.
 >
 > **Статус поддержки:** активная разработка новых функций прекращена. При обнаружении багов — пишите в Issues, по возможности они будут исправляться. Исходный код открыт по лицензии `GPL-3.0-only`, приветствуются форки и доработки от сообщества.
 
@@ -104,7 +104,7 @@ cargo +1.99.1-x86_64-pc-windows-gnu test --lib
 2. Добавьте `tacz.hmod` в ваш инстанс Horizon (**Horizon Nightly `2026-12-20` / `c666da0`**).
 3. Нажмите **Build and play** в Horizon Launcher.
 4. **Автоматическая установка стандартного ганпака:** при первом запуске `tacz.hmod` сам установит официальный ганпак **`tacz_default_gun`** в `<инстанс>/tacz/tacz_default_gun/` (возьмёт локальный `.jar` TaCZ 1.2.0 из Modrinth/CurseForge/Downloads, если он уже есть на ПК, или скачает его через официальный Modrinth API). Внешние скрипты и ручная распаковка не требуются.
-5. **Сторонние ганпаки:** положите совместимую папку или `.zip`-архив ганпака TaCZ в `<инстанс>/tacz/` и выполните `/tacz reload` (и `F3+T` для обновления иконок).
+5. **Сторонние ганпаки:** положите совместимую папку или `.zip`-архив ганпака TaCZ в `<инстанс>/tacz/` и выполните `/tacz reload`, затем нажмите `F3+T`, чтобы новые текстуры и иконки попали в атлас игры.
 
 > [!NOTE]
 > Если первый запуск произошёл без интернета, можно запустить встроенный установщик позже командой `/tacz download_default`.

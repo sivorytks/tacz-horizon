@@ -76,9 +76,6 @@ fn load_bedrock_prop(
         })
         .collect();
     let tex = read_png_res(host, tex_res)?;
-    if !upload(host, sprite_id, tex.width, tex.height, &tex.rgba) {
-        return None;
-    }
     if let Some(icon_sprite) = icon_id {
         let textures = [(tex.rgba.clone(), tex.width as usize, tex.height as usize)];
         let img = icon(&q, &textures, yaw);
@@ -88,7 +85,7 @@ fn load_bedrock_prop(
     }
     Some((
         Arc::new(Bench {
-            sprites: vec![sprite_id.to_owned()],
+            sprites: vec![super::world_atlas::sprite(sprite_id)],
             quads: q,
         }),
         tex,
@@ -124,9 +121,6 @@ fn load_element_prop(
         return None;
     }
     let tex = read_png_res(host, tex_res)?;
-    if !upload(host, sprite_id, tex.width, tex.height, &tex.rgba) {
-        return None;
-    }
     if let Some(icon_sprite) = icon_id {
         let textures = [(tex.rgba.clone(), tex.width as usize, tex.height as usize)];
         let img = icon(&all_quads, &textures, yaw);
@@ -134,7 +128,7 @@ fn load_element_prop(
             return None;
         }
     }
-    let sprites = vec![sprite_id.to_owned(); names.len().max(1)];
+    let sprites = vec![super::world_atlas::sprite(sprite_id); names.len().max(1)];
     Some(Arc::new(Bench {
         sprites,
         quads: all_quads,
@@ -286,14 +280,6 @@ pub fn prepare(host: &mut dyn ClientHost, cr: &mut ClientRenderState) {
         let _ = upload(host, "tacz:prop/target_minecart_icon", img.width, img.height, &img.rgba);
     }
 
-    // Upload grayscale pegboard textures for dyed variants.
-    if let Some(img) = read_png_res(host, "tacz:textures/block/pegboard_grayscale.png") {
-        let _ = upload(host, "tacz:prop/pegboard_gray", img.width, img.height, &img.rgba);
-    }
-    if let Some(img) = read_png_res(host, "tacz:textures/block/glow_pegboard_grayscale.png") {
-        let _ = upload(host, "tacz:prop/glow_pegboard_gray", img.width, img.height, &img.rgba);
-    }
-
     cr.props = Some(PropsCache {
         target,
         statue,
@@ -439,7 +425,7 @@ impl BlockEntityPart for PegboardRender {
         draw.push();
         draw.translate([0.5, 0.0, 0.5]);
         draw.rotate_about([0.0, 1.0, 0.0], PROP_TURNS[facing], [0.0, 0.0, 0.0]);
-        draw_tinted_quads(draw, &model, sprite, color);
+        draw_tinted_quads(draw, &model, &super::world_atlas::sprite(sprite), color);
         if let Some(gun_id) = crate::props::read_displayed_gun_id(&event.entity.nbt) {
             draw_mounted_gun(&self.runtime, &gun_id, draw, [0.0, 0.52, -0.34], 0.36);
         }

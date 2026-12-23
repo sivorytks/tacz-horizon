@@ -486,10 +486,15 @@ impl Hooks for TaczMod {
         event
             .sources
             .push(crate::client_render::slot_icon::SLOT_SPRITE_SOURCE_ID.to_owned());
+        event
+            .sources
+            .push(crate::client_render::world_atlas::WORLD_SPRITE_SOURCE_ID.to_owned());
     }
 
     fn sprite_source(&self, cx: &RegistrationContext, event: &mut SpriteSourceEvent<'_>) {
-        if event.source != crate::client_render::slot_icon::SLOT_SPRITE_SOURCE_ID {
+        use crate::client_render::{slot_icon, world_atlas};
+        let world = event.source == world_atlas::WORLD_SPRITE_SOURCE_ID;
+        if !world && event.source != slot_icon::SLOT_SPRITE_SOURCE_ID {
             return;
         }
         let Ok(inst_dir) = cx.instance_dir() else {
@@ -499,9 +504,11 @@ impl Hooks for TaczMod {
             return;
         };
         crate::gunpack::installer::ensure_default_pack_if_missing(&path.join("tacz"));
-        event
-            .output
-            .extend(crate::client_render::slot_icon::collect_atlas_slot_outputs(&path));
+        event.output.extend(if world {
+            world_atlas::collect_world_outputs(&path)
+        } else {
+            slot_icon::collect_atlas_slot_outputs(&path)
+        });
     }
 
     fn register_texture_atlases(
@@ -512,6 +519,7 @@ impl Hooks for TaczMod {
         for raw in [
             crate::client_render::slot_icon::UI_ATLAS_ID,
             crate::client_render::slot_icon::SLOT_ATLAS_ID,
+            crate::client_render::world_atlas::WORLD_ATLAS_ID,
         ] {
             if let Ok(id) = Identifier::parse(raw) {
                 event.atlases.push(TextureAtlasRegistration {

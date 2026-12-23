@@ -28,10 +28,10 @@ pub mod recoil;
 pub mod reticle;
 
 /// Gradient drawn for laser beams.
-pub const LASER_SPRITE: &str = "tacz:fx/laser_beam";
+pub const LASER_SPRITE: &str = "tacz:gui/atlases/world/tacz/fx/laser_beam";
 /// Scope glass: a faint tint and the soft black edge of the view.
-pub const LENS_SPRITE: &str = "tacz:fx/scope_glass";
-pub const THERMAL_SPRITE: &str = "tacz:fx/thermal_glass";
+pub const LENS_SPRITE: &str = "tacz:gui/atlases/world/tacz/fx/scope_glass";
+pub const THERMAL_SPRITE: &str = "tacz:gui/atlases/world/tacz/fx/thermal_glass";
 pub mod shells_decals;
 pub mod slot_icon;
 pub mod sound;
@@ -39,6 +39,7 @@ pub mod state;
 pub mod sway;
 pub mod third_person;
 pub mod workbench_gui;
+pub mod world_atlas;
 pub mod world_effects;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -46,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use mod_api::{ClientHost, DynamicTextureError, Identifier, PipelineQuad, RenderPipelineRef, WorldQuad};
+use mod_api::{ClientHost, Identifier, PipelineQuad, RenderPipelineRef, WorldQuad};
 
 use anim_fsm::GunAnimationStateContext;
 use animation::parse_bedrock_animations;
@@ -128,10 +129,6 @@ pub struct ClientRenderState {
     /// Per-remote-entity cached `mounted_on(...)` output (avoids reusing local player's cache or
     /// recomputing every frame).
     pub remote_mounted_cache: HashMap<u32, (MountedCacheKey, Vec<mounted::Mounted>)>,
-    /// Bounded persistent 256×256 gun UV slots (`tacz:gun_uv_3p/<slot>`) for remote players.
-    pub remote_gun_uv_sprites: HashMap<ResourceId, String>,
-    pub remote_gun_uv_slots: Vec<Option<ResourceId>>,
-    pub remote_gun_uv_cursor: usize,
     /// Cached decoded attachment reticle textures keyed by texture `ResourceId`
     /// (`(monotonic_id, width, height, rgba_arc)`), shared across zoom switches.
     pub reticle_textures: HashMap<ResourceId, (u64, u32, u32, Arc<Vec<u8>>)>,
@@ -158,10 +155,8 @@ pub struct ClientRenderState {
     /// so cycling through all weapons never leaks unbounded entries into the 4 MiB dynamic pool.
     pub active_hud_slot_source: Option<ResourceId>,
     pub active_hud_empty_slot_source: Option<ResourceId>,
-    pub active_flash_slot_source: Option<ResourceId>,
     pub active_hud_slot_ready: bool,
     pub active_hud_empty_slot_ready: bool,
-    pub active_flash_slot_ready: bool,
     pub hud_retry_after_ms: HashMap<String, i64>,
     pub synced_reload_gen: u64,
     pub active_gun_uv_sprite: Option<String>,
@@ -267,9 +262,6 @@ impl Default for ClientRenderState {
             cached_mounted_key: None,
             cached_mounted: Vec::new(),
             remote_mounted_cache: HashMap::new(),
-            remote_gun_uv_sprites: HashMap::new(),
-            remote_gun_uv_slots: Vec::new(),
-            remote_gun_uv_cursor: 0,
             reticle_textures: HashMap::new(),
             next_reticle_tex_id: 1,
             cached_flash_tex: None,
@@ -285,10 +277,8 @@ impl Default for ClientRenderState {
             atlas_sprites_indexed: false,
             active_hud_slot_source: None,
             active_hud_empty_slot_source: None,
-            active_flash_slot_source: None,
             active_hud_slot_ready: false,
             active_hud_empty_slot_ready: false,
-            active_flash_slot_ready: false,
             hud_retry_after_ms: HashMap::new(),
             synced_reload_gen: 0,
             active_gun_uv_sprite: None,
@@ -397,45 +387,6 @@ impl ClientRenderState {
     pub fn upload_fx_textures(&mut self, host: &mut dyn ClientHost) {
         self.ensure_fx_defs();
         self.upload_shell_textures(host);
-        // Plain glass, and a thermal sight's dull grey screen (no post effect to repaint the world).
-        for (name, glass, veil) in [(LENS_SPRITE, [12, 10, 4], 34.0), (THERMAL_SPRITE, [58, 58, 60], 196.0)] {
-            if self.uploaded_hud_textures.contains(name) {
-                continue;
-            }
-            let Ok(ident) = Identifier::parse(name) else { continue };
-            const SIDE: u32 = 64;
-            let mut rgba = Vec::with_capacity((SIDE * SIDE * 4) as usize);
-            for y in 0..SIDE {
-                for x in 0..SIDE {
-                    let d = |v: u32| (v as f32 + 0.5) / SIDE as f32 * 2.0 - 1.0;
-                    let r = d(x).hypot(d(y));
-                    // Clear to 0.82 of the radius, black from 0.97, nothing past the tube.
-                    let edge = ((r - 0.82) / 0.15).clamp(0.0, 1.0);
-                    let edge = edge * edge;
-                    let alpha = if r > 1.06 { 0.0 } else { veil + edge * (255.0 - veil) };
-                    let [cr, cg, cb] = glass.map(|c: u8| (c as f32 * (1.0 - edge) + 6.0 * edge) as u8);
-                    rgba.extend([cr, cg, cb, alpha as u8]);
-                }
-            }
-            if matches!(
-                host.create_dynamic_texture(&ident, SIDE, SIDE, &rgba),
-                Ok(()) | Err(DynamicTextureError::NameTaken)
-            ) {
-                self.uploaded_hud_textures.insert(name.into());
-            }
-        }
-        if !self.uploaded_hud_textures.contains(LASER_SPRITE)
-            && let Ok(ident) = Identifier::parse(LASER_SPRITE)
-        {
-            // White, opaque at the emitter (bottom row) and gone at the far end.
-            let rgba: Vec<u8> = (0..16u8).flat_map(|row| [255, 255, 255, 12 + row * 14].repeat(2)).collect();
-            if matches!(
-                host.create_dynamic_texture(&ident, 2, 16, &rgba),
-                Ok(()) | Err(DynamicTextureError::NameTaken)
-            ) {
-                self.uploaded_hud_textures.insert(LASER_SPRITE.into());
-            }
-        }
         let uploaded = |i: usize| {
             self.fx_sprites.contains_key(&(i, 0)) || self.fx_sprites.contains_key(&(i, usize::MAX))
         };
@@ -451,35 +402,19 @@ impl ClientRenderState {
                 self.fx_sprites.insert((i, usize::MAX), (String::new(), 0.0, 0.0));
                 continue;
             };
-            // Horizon `c666da0+` standalone GPU textures have no 4 MiB atlas cap; allow native strips.
             while tex.width > 1024 || tex.height > 128 {
                 tex = downscale_rgba_2x(&tex);
             }
-            for (lvl, alpha) in FX_ALPHA_LEVELS.iter().enumerate() {
-                let mut rgba = tex.rgba.clone();
-                for px in rgba.chunks_exact_mut(4) {
-                    if def.additive {
-                        // Additive blending saturates towards white over bright scenes; the draw API
-                        // only alpha-blends, so lift the colour to match the original's look.
-                        for c in &mut px[..3] {
-                            *c = (*c as f32 + (255.0 - *c as f32) * 0.6) as u8;
-                        }
-                    }
-                    px[3] = (px[3] as f32 * alpha) as u8;
-                }
-                let id = format!("tacz:fx/{}_{lvl}", def.identifier.replace(':', "_"));
-                let Ok(ident) = Identifier::parse(&id) else { continue };
-                match host.create_dynamic_texture(&ident, tex.width, tex.height, &rgba) {
-                    Ok(()) | Err(DynamicTextureError::NameTaken) => {
-                        self.fx_sprites.insert((i, lvl), (id, tex.width as f32, tex.height as f32));
-                    }
-                    Err(e) => log::warn!("[tacz] particle texture '{id}' upload failed: {e:?}"),
+            for lvl in 0..FX_ALPHA_LEVELS.len() {
+                let id = world_atlas::particle(&def.identifier, lvl);
+                if world_atlas::stitched(host, &id) {
+                    self.fx_sprites.insert((i, lvl), (id, tex.width as f32, tex.height as f32));
                 }
             }
         }
     }
 
-    /// Casing textures are a few pixels wide, so all of them are uploaded once.
+    /// Remembers which casing skins the atlas holds.
     fn upload_shell_textures(&mut self, host: &mut dyn ClientHost) {
         let wanted: Vec<ResourceId> = self
             .assets
@@ -489,15 +424,10 @@ impl ClientRenderState {
             .filter(|t| !self.uploaded_shells.contains(t))
             .collect();
         for res in wanted {
-            let Some(tex) = self.assets.get_texture(&res) else { continue };
-            let id = format!("tacz:shell/{}", res.to_string().replace([':', '/'], "_"));
-            let Ok(ident) = Identifier::parse(&id) else { continue };
-            match host.create_dynamic_texture(&ident, tex.width, tex.height, &tex.rgba) {
-                Ok(()) | Err(DynamicTextureError::NameTaken) => {
-                    self.shell_sprites.insert(res.to_string(), id);
-                    self.uploaded_shells.insert(res);
-                }
-                Err(e) => log::warn!("[tacz] shell texture '{id}' upload failed: {e:?}"),
+            let id = world_atlas::shell_skin(&res);
+            if world_atlas::stitched(host, &id) {
+                self.shell_sprites.insert(res.to_string(), id);
+                self.uploaded_shells.insert(res);
             }
         }
     }
@@ -811,7 +741,6 @@ impl ClientRenderState {
                 self.active_gun_uv_source = None;
                 self.active_hud_slot_source = None;
                 self.active_hud_empty_slot_source = None;
-                self.active_flash_slot_source = None;
                 self.hud_retry_after_ms.clear();
                 self.failed_hud_textures.clear();
                 self.gun_icons_ready = false;
@@ -830,6 +759,15 @@ impl ClientRenderState {
         self.atlas_ui_sprites.clear();
         self.atlas_slot_sprites.clear();
         self.atlas_sprites_indexed = false;
+        // The world atlas was stitched again: look every skin up anew.
+        self.active_gun_uv_source = None;
+        self.failed_gun_uv_textures.clear();
+        self.fx_sprites.clear();
+        self.shell_sprites.clear();
+        self.uploaded_shells.clear();
+        self.uploaded_hud_textures.retain(|s| !s.starts_with("tacz:gui/atlases/world/"));
+        self.cached_flash_tex = None;
+        self.cached_mounted_key = None;
     }
 
     /// Looks up a static UI/HUD/crosshair sprite in the stitched `tacz:ui` atlas.
@@ -939,141 +877,23 @@ impl ClientRenderState {
             return;
         }
 
-        // One persistent 512x512 image, updated on every gun change. Creating and freeing a new
-        // image per gun fragments the mod's half of the atlas page until `NoSlot` leaves guns white.
-        let sprite_id = "tacz:gun_uv_active".to_owned();
-        let Ok(ident) = Identifier::parse(&sprite_id) else {
+        let sprite_id = world_atlas::gun_skin(&tex_res);
+        if !world_atlas::stitched(host, &sprite_id) {
+            log::warn!(
+                "[tacz] gun skin '{tex_res}' is not in the atlas; reload resources (F3+T) after adding gunpacks"
+            );
+            self.active_gun_uv_sprite = None;
             self.failed_gun_uv_textures.insert(tex_res);
             return;
-        };
-        let Some(tex) = self.assets.get_texture(&tex_res).cloned() else {
-            log::warn!("[tacz] gun uv texture '{tex_res}' not found or failed to decode");
-            self.failed_gun_uv_textures.insert(tex_res);
-            return;
-        };
-        // UVs are normalised, so any texture can be resampled (nearest) onto the fixed canvas.
-        let canvas = resample_nearest(&tex, GUN_UV_CANVAS, GUN_UV_CANVAS);
-
-        let result = if self.active_gun_uv_sprite.is_some() {
-            host.update_dynamic_texture(&ident, canvas.width, canvas.height, &canvas.rgba)
-        } else {
-            host.create_dynamic_texture(&ident, canvas.width, canvas.height, &canvas.rgba)
-        };
-        match result {
-            Ok(()) | Err(DynamicTextureError::NameTaken) => {
-                self.active_gun_uv_sprite = Some(sprite_id);
-                self.active_gun_uv_source = Some(tex_res);
-            }
-            Err(e) => {
-                log::warn!("[tacz] gun uv texture upload for '{tex_res}' failed: {e:?}");
-                // No room right now: retry on a later tick instead of giving up for good.
-                if !matches!(e, DynamicTextureError::NoSlot | DynamicTextureError::OverBudget) {
-                    self.failed_gun_uv_textures.insert(tex_res);
-                }
-            }
         }
+        self.active_gun_uv_sprite = Some(sprite_id);
+        self.active_gun_uv_source = Some(tex_res);
     }
 
-    /// Resolves a third-person UV sprite for a remote player's gun, reusing the local player's
-    /// active 512×512 slot when both share the same gun texture.
+    /// The third-person skin of a remote player's gun.
     pub fn resolve_remote_gun_sprite(&self, store: &GunPackStore, gun_id: &ResourceId) -> Option<String> {
         let tex_res = self.assets.resolve_gun_display(store, gun_id)?.texture.as_ref()?;
-        if self.active_gun_uv_source.as_ref() == Some(tex_res) {
-            return self.active_gun_uv_sprite.clone();
-        }
-        self.remote_gun_uv_sprites.get(tex_res).cloned()
-    }
-
-    /// Ensures up to [`MAX_REMOTE_GUN_UV_SLOTS`] distinct gun UV textures seen on remote players
-    /// are uploaded into persistent 256×256 dynamic atlas slots (`tacz:gun_uv_3p/<slot>`).
-    pub fn ensure_remote_gun_uv_textures(
-        &mut self,
-        host: &mut dyn ClientHost,
-        store: &GunPackStore,
-        local_entity_id: Option<u32>,
-    ) {
-        self.remote_mounted_cache
-            .retain(|id, _| self.third_person_held.contains_key(id));
-        let mut active_remote_tex: HashSet<ResourceId> = HashSet::new();
-        let mut wanted: Vec<ResourceId> = Vec::new();
-        for (&ent_id, (item, _)) in &self.third_person_held {
-            if Some(ent_id) == local_entity_id {
-                continue;
-            }
-            let Some(tex_res) = self
-                .assets
-                .resolve_gun_display(store, &item.gun_id)
-                .and_then(|d| d.texture.clone())
-            else {
-                continue;
-            };
-            if self.active_gun_uv_source.as_ref() == Some(&tex_res)
-                || self.failed_gun_uv_textures.contains(&tex_res)
-            {
-                continue;
-            }
-            if active_remote_tex.insert(tex_res.clone())
-                && !self.remote_gun_uv_sprites.contains_key(&tex_res)
-            {
-                wanted.push(tex_res);
-            }
-        }
-        for tex_res in wanted {
-            let Some(tex) = self.assets.get_texture(&tex_res).cloned() else {
-                self.failed_gun_uv_textures.insert(tex_res);
-                continue;
-            };
-            let canvas = resample_nearest(&tex, REMOTE_GUN_UV_CANVAS, REMOTE_GUN_UV_CANVAS);
-            let slot_idx = if let Some(empty) = self
-                .remote_gun_uv_slots
-                .iter()
-                .position(|s| s.is_none())
-            {
-                empty
-            } else if self.remote_gun_uv_slots.len() < MAX_REMOTE_GUN_UV_SLOTS {
-                self.remote_gun_uv_slots.push(None);
-                self.remote_gun_uv_slots.len() - 1
-            } else {
-                let len = self.remote_gun_uv_slots.len();
-                let evict = (0..len)
-                    .map(|off| (self.remote_gun_uv_cursor + off) % len)
-                    .find(|&idx| {
-                        self.remote_gun_uv_slots[idx]
-                            .as_ref()
-                            .is_none_or(|old| !active_remote_tex.contains(old))
-                    });
-                let Some(idx) = evict else {
-                    break;
-                };
-                self.remote_gun_uv_cursor = (idx + 1) % len;
-                idx
-            };
-            let sprite_id = format!("tacz:gun_uv_3p/{slot_idx}");
-            let Ok(ident) = Identifier::parse(&sprite_id) else {
-                self.failed_gun_uv_textures.insert(tex_res);
-                continue;
-            };
-            let is_existing = self.remote_gun_uv_slots[slot_idx].is_some();
-            let result = if is_existing {
-                host.update_dynamic_texture(&ident, canvas.width, canvas.height, &canvas.rgba)
-            } else {
-                host.create_dynamic_texture(&ident, canvas.width, canvas.height, &canvas.rgba)
-            };
-            match result {
-                Ok(()) | Err(DynamicTextureError::NameTaken) => {
-                    if let Some(old) = self.remote_gun_uv_slots[slot_idx].replace(tex_res.clone()) {
-                        self.remote_gun_uv_sprites.remove(&old);
-                    }
-                    self.remote_gun_uv_sprites.insert(tex_res, sprite_id);
-                }
-                Err(e) => {
-                    log::warn!("[tacz] remote gun uv upload for '{tex_res}' failed: {e:?}");
-                    if !matches!(e, DynamicTextureError::NoSlot | DynamicTextureError::OverBudget) {
-                        self.failed_gun_uv_textures.insert(tex_res);
-                    }
-                }
-            }
-        }
+        Some(world_atlas::gun_skin(tex_res))
     }
 
     /// Loads animations for `gun_id` into `self.anim_fsm` when the held gun changes.
@@ -1278,14 +1098,8 @@ impl ClientRenderState {
     }
 }
 
-/// Side of the fixed gun-skin canvas (raised to 1024 on Horizon `c666da0+` standalone GPU textures).
-const GUN_UV_CANVAS: u32 = 1024;
-/// Side and maximum persistent slot count for remote-player third-person gun skins.
-const REMOTE_GUN_UV_CANVAS: u32 = 512;
-const MAX_REMOTE_GUN_UV_SLOTS: usize = 4;
-
 /// Nearest-neighbour resample of `tex` to `w` x `h` (exact for integer factors).
-fn resample_nearest(tex: &DecodedTexture, w: u32, h: u32) -> DecodedTexture {
+pub(crate) fn resample_nearest(tex: &DecodedTexture, w: u32, h: u32) -> DecodedTexture {
     let mut rgba = vec![0u8; (w * h * 4) as usize];
     for y in 0..h {
         let sy = ((y as u64 * tex.height as u64) / h as u64) as u32;
@@ -1338,7 +1152,6 @@ mod all_guns_tests {
     use super::*;
     use crate::gunpack::meta::Version;
     use crate::gunpack::store::GunPackStore;
-    use std::path::Path;
 
     /// Every gun of the reference gunpack must bake a model, find its texture, animations and slot icon.
     #[test]

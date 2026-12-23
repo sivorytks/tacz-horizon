@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use mod_api::{ClientHost, DynamicTextureError, Identifier};
+use mod_api::ClientHost;
 
 use super::ClientRenderState;
 use super::bedrock_geo::{BakedGeoModel, to_horizon_pos};
@@ -188,7 +188,7 @@ fn display_of<'a>(
 }
 
 fn sprite_id(texture: &crate::gunpack::ResourceId) -> String {
-    format!("tacz:att/{}/{}", texture.namespace(), texture.path().trim_start_matches('/'))
+    super::world_atlas::attachment_skin(texture)
 }
 
 /// What to draw on `item`. Models are baked once and cached; textures come from [`upload`].
@@ -310,67 +310,16 @@ pub fn mounted_on(cr: &mut ClientRenderState, store: &GunPackStore, item: &GunIt
     out
 }
 
-/// Uploads the textures of the held gun's attachments (client tick: needs a mutable host).
+/// Notes which of the held gun's attachment skins the atlas holds (client tick).
 pub fn upload(host: &mut dyn ClientHost, cr: &mut ClientRenderState, store: &GunPackStore, item: &GunItemState) {
-    // The atlas half a mod gets holds a few dozen of these: give back what the held gun lost.
-    let wanted: Vec<String> = item
-        .attachments
-        .values()
-        .filter_map(|s| display_of(cr, store, &s.attachment_id)?.texture.as_ref().map(sprite_id))
-        .collect();
-    let stale: Vec<String> = cr
-        .uploaded_hud_textures
-        .iter()
-        .filter(|s| s.starts_with("tacz:att/") && !wanted.contains(s))
-        .cloned()
-        .collect();
-    for sprite in stale {
-        if let Ok(ident) = Identifier::parse(&sprite) {
-            let _ = host.free_dynamic_texture(&ident);
-        }
-        cr.uploaded_hud_textures.remove(&sprite);
-        cr.uploaded_textures_gen = cr.uploaded_textures_gen.wrapping_add(1);
-        cr.cached_mounted_key = None;
-    }
     for stack in item.attachments.values() {
         let Some(display) = display_of(cr, store, &stack.attachment_id) else { continue };
-        // Horizon `c666da0+` allocates standalone GPU textures without the old 4 MiB atlas budget:
-        // upload attachment textures at full native resolution (safety-capped at 2048 px).
-        let side = 2048;
-        let Some(texture) = display.texture.clone() else { continue };
-        let sprite = sprite_id(&texture);
-        if cr.uploaded_hud_textures.contains(&sprite) || cr.failed_hud_textures.contains(&sprite) {
-            continue;
-        }
-        let Some(mut tex) = cr.assets.get_texture(&texture).cloned() else {
-            cr.failed_hud_textures.insert(sprite);
-            continue;
-        };
-        while tex.width > side || tex.height > side {
-            tex = super::downscale_rgba_2x(&tex);
-        }
-        let Ok(ident) = Identifier::parse(&sprite) else {
-            cr.failed_hud_textures.insert(sprite);
-            continue;
-        };
-        let mut created = host.create_dynamic_texture(&ident, tex.width, tex.height, &tex.rgba);
-        // The mod's atlas room is shared: take half the size rather than no texture.
-        while matches!(created, Err(DynamicTextureError::OverBudget | DynamicTextureError::NoSlot))
-            && tex.width.max(tex.height) > 64
-        {
-            tex = super::downscale_rgba_2x(&tex);
-            created = host.create_dynamic_texture(&ident, tex.width, tex.height, &tex.rgba);
-        }
-        match created {
-            Ok(()) | Err(DynamicTextureError::NameTaken) => {
-                cr.uploaded_hud_textures.insert(sprite);
-                cr.uploaded_textures_gen = cr.uploaded_textures_gen.wrapping_add(1);
-                cr.cached_mounted_key = None;
-            }
-            Err(e) => {
-                log::warn!("[tacz] attachment texture '{sprite}' upload failed: {e:?}");
-                cr.failed_hud_textures.insert(sprite);
-            }
+        let Some(texture) = display.texture.as_ref() else { continue };
+        let sprite = sprite_id(texture);
+        if !cr.uploaded_hud_textures.contains(&sprite) && super::world_atlas::stitched(host, &sprite) {
+            cr.uploaded_hud_textures.insert(sprite);
+            cr.uploaded_textures_gen = cr.uploaded_textures_gen.wrapping_add(1);
+            cr.cached_mounted_key = None;
         }
     }
 }
